@@ -8,14 +8,14 @@
 # ============================================================
 
 # sing-box 版本钉死（升级只改这一处；已装同版本时复用二进制，不重复下载）
-OC_SINGBOX_VER="${OC_SINGBOX_VER:-1.14.4}"
+OC_SINGBOX_VER="${OC_SINGBOX_VER:-1.14.7}"
 
 # 钉死版本的资产 SHA256（官方 release 不发布校验文件，故在代码内固定）。
 # 升级 OC_SINGBOX_VER 时必须同步更新本表，否则会退回结构校验。
 declare -gA OC_SINGBOX_SHA256=(
-    [sing-box-1.14.4-linux-amd64.tar.gz]=699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968
-    [sing-box-1.14.4-linux-arm64.tar.gz]=436441f76ee2f7fe21b5b2d426d3cb261a480455a704865789ad533e4273ec26
-    [sing-box-1.14.4-linux-armv7.tar.gz]=fd164ed45ebc784f657a3e1d0e0ad0f68afdcff864ee57122c2cfed3ddb80a00
+    [sing-box-1.14.7-linux-amd64.tar.gz]=f75e976ec0159c7d4734708d66247303a3f5c923614aa37c5764bfd82e57b97a
+    [sing-box-1.14.7-linux-arm64.tar.gz]=281d1ac13395622b14c79db146403fdae6d16b1eb7ac421dfbc29e55a6e0d54a
+    [sing-box-1.14.7-linux-armv7.tar.gz]=3695bf5b0aad5479743337f300fe561c4334ea185ba83d4ac7579422386143d6
 )
 
 # ---------- 内部辅助 ----------

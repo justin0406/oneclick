@@ -16,12 +16,22 @@ its own official release page.
 | Hysteria2 | [Misaka-blog/hysteria-install](https://github.com/Misaka-blog/hysteria-install) | official install flow, self-signed cert + port hopping |
 | Hysteria2 official installer | [apernet/hysteria](https://github.com/apernet/hysteria) — served at `https://get.hy2.sh/` (`bash <(curl -fsSL https://get.hy2.sh/)`) | systemd unit sandbox, upgrade restart semantics, version update API |
 | Snell v6 | 翠花 Snell.sh (`git.io/Snell.sh`) | systemd unit, PSK / mode / version handling |
+| Snell v6 (second reference) | [passeway/Snell](https://github.com/passeway/Snell) — **AGPL-3.0** | dual-stack `listen` for Snell v6, `dns-ip-preference` / `mode` key confirmation, keeping randomly chosen ports out of the kernel ephemeral range |
 | SS-Rust | [xOS/Shadowsocks-Rust](https://github.com/xOS/Shadowsocks-Rust) + [shadowsocks/shadowsocks-rust](https://github.com/shadowsocks/shadowsocks-rust) | SS2022 config, ShadowTLS v3 |
 | Menu layering | [jinqians](https://menu.jinqians.com) | common library / channel layering idea |
 | Multi-protocol + subscription | [mozisen/surge](https://github.com/mozisen/surge) | protocol registry, Clash / Surge / sing-box subscription shapes |
+| VLESS XHTTP transport | [XTLS/Xray-core](https://github.com/XTLS/Xray-core) `xhttpSettings` docs + [mihomo](https://github.com/MetaCubeX/mihomo) `xhttp-opts` | server field names, share-link query shape (`type=xhttp` / `path` / `mode`), per-client parameter naming |
+| Mieru server | [enfein/mieru](https://github.com/enfein/mieru) (Apache-2.0) | `mita` release assets, server config JSON schema (`portBindings` / `users` / `mtu`), `mita run` + RPC `start` lifecycle, `mierus://` link format |
 
 At the time of writing (November 2026) **none of the upstream repositories
-declared a license**. No source code from them is vendored here — they were
+declared a license, except [passeway/Snell](https://github.com/passeway/Snell)
+(AGPL-3.0)**. That project is read as a reference only: no code was copied from
+it, because AGPL-3.0 code cannot be relicensed under this repository's MIT terms.
+What was taken is the behaviour described in its comments — Snell v6 accepts a
+comma-separated `listen` (so `0.0.0.0:p,[::]:p` gives dual-stack), and a random
+listener port should stay outside `/proc/sys/net/ipv4/ip_local_port_range`
+— both re-implemented here against this project's own helpers (`oc_ipv6_ready`,
+`net_port_random`). No source code from them is vendored here — they were
 read as reference for install flows and default parameters, and everything in
 `src/` is a reimplementation.
 
@@ -47,7 +57,7 @@ upstream attribution travels with the code.
 ## Runtime components
 
 `xray-core`, `hysteria`, `snell-server`, `ssserver` (shadowsocks-rust),
-`shadow-tls` and `sing-box` are **not** included in this repository. The
+`shadow-tls`, `sing-box` and `mita` are **not** included in this repository. The
 installer downloads them from their official GitHub / vendor release URLs at
 install time and leaves them under their respective licenses:
 
@@ -56,6 +66,7 @@ install time and leaves them under their respective licenses:
 - shadowsocks-rust — MIT
 - shadow-tls — MIT
 - sing-box — GPL-3.0-or-later (only used as the AnyTLS server)
+- mita (Mieru) — Apache-2.0
 - Snell — proprietary, distributed by Surge (dl.nssurge.com)
 
 ## Disclaimer

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # =============================================================================
 # OneClick —— 一键多协议代理安装器
-# 支持：VLESS-Reality / Hysteria2 / Snell v6 / SS-Rust(+ShadowTLS v3) / AnyTLS
+# 支持：VLESS-Reality（TCP/XHTTP）/ Hysteria2 / Snell v6 / SS-Rust(+ShadowTLS v3)
+#       / AnyTLS / Mieru
 # 仓库：https://github.com/justin0406/oneclick
 # 说明：单用户设计。融合自 hysteria-install / Snell.sh / Shadowsocks-Rust /
 #       jinqians menu / surge，署名与授权边界见 NOTICE.md。
@@ -17,7 +18,7 @@ if (( BASH_VERSINFO[0] < 4 )); then
     exit 1
 fi
 
-OC_VERSION="0.9.2"
+OC_VERSION="0.10.0"
 OC_ROOT="${OC_ROOT:-/etc/oneclick}"
 OC_DB="${OC_DB:-$OC_ROOT/db.json}"
 OC_CERT_DIR="$OC_ROOT/certs"
@@ -52,13 +53,15 @@ OC_ARG_CERT_MODE=""
 OC_ARG_FORMAT=""
 OC_ARG_VERSION=""
 OC_ARG_SNELL_MAJOR=""
+OC_ARG_SNELL_DNS=""
+OC_ARG_TRANSPORT=""
 OC_CLI_ACTION=""
 OC_CLI_KEY=""
 # 原始参数（自动更新后 exec 自身时复用）
 OC_ARGV=()
 
 # 协议注册表：key 用下划线（函数名可用），展示名与 unit 用连字符
-OC_PROTOS=(vless_reality hysteria2 snell ss_rust anytls)
+OC_PROTOS=(vless_reality hysteria2 snell ss_rust anytls mieru)
 
 declare -gA OC_PROTO_TITLE=(
     [vless_reality]="VLESS-Reality"
@@ -66,6 +69,7 @@ declare -gA OC_PROTO_TITLE=(
     [snell]="Snell"
     [ss_rust]="SS-Rust"
     [anytls]="AnyTLS"
+    [mieru]="Mieru"
 )
 declare -gA OC_PROTO_ORDER=(
     [vless_reality]=10
@@ -73,6 +77,7 @@ declare -gA OC_PROTO_ORDER=(
     [snell]=30
     [ss_rust]=40
     [anytls]=50
+    [mieru]=60
 )
 
 # 协议 key -> unit 名：vless_reality -> oneclick-vless-reality

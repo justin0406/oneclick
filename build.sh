@@ -37,6 +37,7 @@ FILES=(
     proto/snell.sh
     proto/ss_rust.sh
     proto/anytls.sh
+    proto/mieru.sh
     99-menu.sh
 )
 

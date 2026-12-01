@@ -126,12 +126,27 @@ share_render_uri() {
     "$fn"
 }
 
+# 客户端本身没有该协议的实现（不是渲染失败）：聚合时静默跳过，
+# 否则「Surge/sing-box 不支持 Mieru」「sing-box 不支持 XHTTP」会被误报成
+# 「缺公网 IP 或状态库字段不全」，每次生成订阅都刷一遍假故障。
+_share_unsupported() {
+    local key="$1" fmt="$2"
+    case "$key:$fmt" in
+        snell:loon|mieru:surge|mieru:singbox) return 0 ;;
+        vless_reality:singbox)
+            [[ "$(db_get vless_reality transport tcp)" == "xhttp" ]] && return 0
+            ;;
+    esac
+    return 1
+}
+
 # share_render_clash [outfile|stdout] —— 只输出节点片段（可直接粘到已有 proxies: 下）
 share_render_clash() {
     local out="${1:-stdout}" key fn frag body
     local -a frags=()
     for key in "${OC_PROTOS[@]}"; do
         db_is_installed "$key" || continue
+        _share_unsupported "$key" clash && continue
         if ! frag="$(share_dual "$key" clash)"; then
             oc_warn "跳过 $key：Clash 片段生成失败（缺公网 IP 或状态库字段不全）"
             continue
@@ -152,6 +167,7 @@ share_render_surge() {
     local -a frags=()
     for key in "${OC_PROTOS[@]}"; do
         db_is_installed "$key" || continue
+        _share_unsupported "$key" surge && continue
         if ! frag="$(share_dual "$key" surge)"; then
             oc_warn "跳过 $key：Surge 节点生成失败（缺公网 IP 或状态库字段不全）"
             continue
@@ -173,7 +189,7 @@ share_render_loon() {
     local -a frags=()
     for key in "${OC_PROTOS[@]}"; do
         db_is_installed "$key" || continue
-        [[ "$key" == "snell" ]] && continue
+        _share_unsupported "$key" loon && continue
         if ! frag="$(share_dual "$key" loon)"; then
             oc_warn "跳过 $key：Loon 节点生成失败（缺公网 IP 或状态库字段不全）"
             continue
@@ -195,6 +211,7 @@ share_render_singbox() {
     local -a frags=() tags=()
     for key in "${OC_PROTOS[@]}"; do
         db_is_installed "$key" || continue
+        _share_unsupported "$key" singbox && continue
         if ! frag="$(share_dual "$key" singbox)"; then
             oc_warn "跳过 $key：sing-box 片段生成失败（缺公网 IP 或状态库字段不全）"
             continue
@@ -341,11 +358,16 @@ share_print_info() {
                 ;;
             surge)
                 oc_info "Surge："
-                if out="$(share_dual "$key" surge 2>/dev/null)" && [[ -n "$out" ]]; then
-                    printf '%s\n' "$out" | sed 's/^/  /'
-                else
-                    oc_warn "生成失败"
-                fi
+                case "$key" in
+                    mieru) printf '  不支持（Surge 没有 Mieru 协议，请用官方客户端 / mihomo / Loon）\n' ;;
+                    *)
+                        if out="$(share_dual "$key" surge 2>/dev/null)" && [[ -n "$out" ]]; then
+                            printf '%s\n' "$out" | sed 's/^/  /'
+                        else
+                            oc_warn "生成失败"
+                        fi
+                        ;;
+                esac
                 ;;
             loon)
                 oc_info "Loon："

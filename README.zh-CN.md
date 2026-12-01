@@ -4,12 +4,12 @@
 
 **一键多协议代理安装器** — 一个脚本、一个入口、一套证书与状态管理。
 
-把 VLESS-Reality、Hysteria2、Snell、SS-Rust、AnyTLS 五种服务端收进同一个命令行工具：
+把 VLESS-Reality、Hysteria2、Snell、SS-Rust、AnyTLS、Mieru 六种服务端收进同一个命令行工具：
 安装、改端口、换凭据、升级内核、生成客户端配置、备份恢复、卸载，都在一个菜单里完成，不依赖任何面板。
 
 - 单文件发行：`dist/oneclick.sh`，下载后即可运行
 - Debian 13 / Ubuntu 22.04+ 优先，CentOS Stream / RHEL 9 兼容
-- x86_64 / aarch64 / armv7l（AnyTLS 的 sing-box 不提供 i386）
+- x86_64 / aarch64 / armv7l（AnyTLS 的 sing-box 不提供 i386；Mieru 只提供 amd64 / arm64）
 
 ## 快速开始
 
@@ -37,11 +37,31 @@ sudo oc --link snell --format surge
 
 | 协议 | 服务端 | 端口 | 证书 | 说明 |
 |---|---|---|---|---|
-| VLESS-Reality | xray-core | 默认 443（可选随机） | 不需要 | REALITY + x25519，抗主动探测最强，建议作为主协议。Xray ≥26.9.9 要求客户端带 ML-KEM，见下方说明 |
+| VLESS-Reality | xray-core | 默认 443（可选随机） | 不需要 | REALITY + x25519，抗主动探测最强，建议作为主协议。可选 **TCP + Vision** 或 **XHTTP** 传输（Xray ≥24.10.31）。Xray ≥26.9.9 要求客户端带 ML-KEM，见下方说明 |
 | Hysteria2 | hysteria | 随机高位 UDP | 自签 / ACME / 已有 | QUIC，高丢包网络表现好，支持 salamander 混淆与端口跳跃 |
 | Snell v5 / v6 | snell-server 5.0.1 / 6.0.0 | 随机高位 | 不需要 | 单端口、PSK 认证，Surge 生态原生支持；v5 是 QUIC（TCP+UDP），且是 armv7l 上的唯一选择 |
 | SS-Rust | ssserver | 随机高位 TCP + UDP | 仅 ShadowTLS 需要 | 默认 SS2022；ShadowTLS v3（strict）伪装可选、默认关闭，客户端需支持 v3（如 mihomo / Clash Meta） |
 | AnyTLS | sing-box | 随机高位 TCP | **必须**自签 / ACME / 已有 | 低特征 TLS 代理，Surge、Loon、sing-box 客户端均可使用 |
+| Mieru | mita | 随机高位 TCP | 不需要 | 全加密 + 可插拔流量混淆，无 TLS 也可抗主动探测；客户端仅官方 App / mihomo（v1.19.0+）/ Loon |
+
+> **VLESS 的 XHTTP 传输。** 安装时询问一次（默认 TCP + Vision；非交互模式沿用既有选择）：
+> 选是则用 XHTTP，路径随机生成并写进状态库（形如 `/a1b2c3d4`），XHTTP 下不带 `flow`
+> （Vision 只对 RAW/TCP 生效）。XHTTP 抗主动探测更强，但客户端侧要跟上：
+>
+> - **mihomo：** v1.19.22+ 才认 `network: xhttp`；片段里带 `xhttp-opts.path` 与 `mode: auto`。
+> - **Surge：** 行内用 `xhttp=true, xhttp-path=...`；Surge 的 VLESS 策略类型需要 iOS 6.0.0+ / Mac 6.12.0+。
+> - **Loon：** `transport=xhttp,path=...,alpn=h2`；REALITY 下 alpn 只能是 h2。
+> - **sing-box：** 没有 xhttp 传输，`--format singbox` 会直接报错说明，而不是生成一份起不来的配置。
+>
+> 想换回 TCP + Vision：重装该协议并在提问时选 N（或 `--install vless_reality --transport tcp`）。
+
+> **Mieru 的两个坑。** 服务端 `mita` 的 `run` 会读已保存的配置自动拉起代理（`mita status` 应为
+> `RUNNING`，配置写坏时才停在 `IDLE`）；脚本仍用 `ExecStartPost` 兜底一次——真到不了 `RUNNING`
+> 就把服务标成 failed，而不是静默空转。另外没有 `mita` 系统用户时，
+> 守护进程会因「无法把 UDS chown 给 mita:mita」直接退出，所以 unit 里设 `MITA_INSECURE_UDS=1`
+> 跳过该加固，改用 `UMask=0077` + `RuntimeDirectoryMode=0700` 把 socket 收紧到只允许 root。
+> 分享用官方 `mierus://` 链接；它不带 `socks5Port`，全新设备直接导入会要求补本地端口，
+> 因此安装时另写一份可直接导入的客户端模板 `/etc/oneclick/mieru/client.json`。
 
 端口默认在 `20000-60000` 内随机选取（TCP 与 UDP 都确认空闲），重装保持原值；
 VLESS-Reality 例外：安装时询问是否用 443（Y，伪装最优），选 N 才用随机高位端口；
@@ -58,6 +78,22 @@ SS-Rust 固定使用 SS2022（`2022-blake3-aes-128-gcm`），安装时不再询�
 >   mihomo v1.19.31+；更老的版本会忽略该字段（连 ≥26.9.9 的服务端会失败）。
 > - **Surge：** 自动处理——官方手册明确说明，Xray 26.9.9 及以上的服务端始终收到未修改的
 >   ClientHello。无需任何配置。
+
+> **REALITY 的伪装目标（`dest`）。** 默认 `www.debian.org`。有三条硬约束：
+> ① Xray 源码 `infra/conf/transport_security.go` 对 `.ru` / `.ir` / `.cn` 结尾、以及含
+> `apple` / `icloud` / `microsoft` 的目标会告警「会提高服务器 IP 被墙的概率」，所以不用
+> `www.microsoft.com`（旧默认）；② `transports/reality` 文档警告——目标在 Cloudflare 之类
+> CDN 后面时，服务器会变成 CDN 的端口转发器、可能被扫滥用；③ 目标必须是真站、TLS 1.3、
+> 支持 h2（脚本默认 alpn h2），并且既然链接带 `support-x25519mlkem768`，最好也支持
+> X25519MLKEM768。
+>
+> 实测同时满足三条的备选（`openssl s_client -connect <真实 IP> -servername <域名>` 逐个验过
+> TLS1.3 + h2 + X25519MLKEM768）：`www.debian.org`（MIT 源站，AS3）、
+> `www.postgresql.org`（conova 源站，AS5404）、`www.tesla.com`（Akamai）、
+> `www.python.org`（Fastly）——后两个是 anycast，离 VPS 近、握手更快。
+> 不支持的：`www.gnu.org`、`www.kernel.org`、`www.yahoo.co.jp` 没有 PQ 组，`www.swift.org` 无 ALPN。
+> 自己挑的话，Xray 的「最佳实践」是借用**同一 ASN** 的证书；装完可用 `xray tls ping <域名>`
+> 复核（会打印 TLS 版本、ALPN 和证书总长）。
 > - **sing-box：** 目前连不上（SagerNet/sing-box#4520，仍 open）。sing-box 片段仍按标准格式
 >   输出，上游修复后即可用；现阶段请改用 Surge / Loon / mihomo。
 > - **Loon：** 尚未验证，请以你自己的版本实测为准。
@@ -91,7 +127,7 @@ ACME 需要一个**你自己拥有、且已解析到本机**的域名——没�
 `Cache-Control: no-cache`（防止缓存镜像返回旧版本二进制）、失败自动回滚不留下半截文件。
 校验按优先级依次尝试：上游发布的校验文件（Xray `.dgst`、Hysteria2 `hashes.txt`、
 shadowsocks-rust `.sha256`）→ GitHub release API 的逐资产 `digest`（不发校验文件的项目也能覆盖）→
-代码内记录的 Snell / sing-box 钉死版本 SHA-256 表。
+代码内记录的 Snell / sing-box / mita 钉死版本 SHA-256 表。
 **都拿不到哈希时区分对待**：直连 GitHub / 官方站只做结构校验（合法的 zip/gzip/xz 或 ELF，
 能挡镜像错误页）；一旦本次下载经第三方镜像，则默认**拒绝安装**——镜像可以替换二进制，
 没有哈希就没有依据。确认镜像可信时用 `OC_ALLOW_UNVERIFIED=1` 显式放行。
@@ -125,6 +161,11 @@ v5 是 **QUIC** 代理，需要 TCP 和 UDP 入站都放行，且是唯一提供
 注意 sing-box 的 snell outbound 支持 v4/v6 但**不支持 v5**——`--format singbox` 会直接报错说明，
 而不是生成一份起不来的配置；v5 请用 Surge / Clash。
 
+
+**Snell 的 DNS 解析偏好。** `dns-ip-preference` 控制 Snell 服务端解析目标域名时用哪个地址族，
+取值 `default` / `prefer-ipv4` / `prefer-ipv6` / `ipv4-only` / `ipv6-only`（Surge 手册
+`policies/snell.html`）。用 `--snell-dns ipv4-only` 或菜单「节点管理 → Snell → DNS 解析偏好」
+修改，改完自动重写配置并重启。服务器没有 IPv6 出口时选 `ipv4-only`，能省掉一次 AAAA 连接超时。
 **单用户。** 不做多用户、流量统计、到期时间、Telegram 机器人 —— 这些交给面板，本脚本只负责把单机代理装好、管好。
 
 ## 目录结构
@@ -137,7 +178,7 @@ v5 是 **QUIC** 代理，需要 TCP 和 UDP 入站都放行，且是唯一提供
 └── <协议 key>/            # 各协议配置（600）
 
 /usr/local/bin/oneclick    # 只放入口（oc 为简写），彻底卸载时删除
-/opt/oneclick/bin/{xray,hysteria,snell-server,ssserver,shadow-tls,sing-box}   # 私有内核目录
+/opt/oneclick/bin/{xray,hysteria,snell-server,ssserver,shadow-tls,sing-box,mita}   # 私有内核目录
 /etc/systemd/system/oneclick-<协议>.service
 ```
 
@@ -148,8 +189,17 @@ sing-box 输出中第二份的 tag 会加 `-v6` 后缀，因为那里的 tag 是
 注意这是"报告地址"，不验证入站流量是否可达——上游挡 IPv6 入站时，IPv6 节点照样输出但连不上。
 运营商 IPv6 可用性不确定时请自行测试可达性。
 
-**监听双栈。** 机器有 IPv6 栈时，SS-Rust、ShadowTLS、VLESS-Reality、AnyTLS 绑 `::`（Linux 默认双栈，
-IPv4 仍可连）；没有 IPv6 栈时自动退回 `0.0.0.0`。Hysteria2 默认双栈；Snell v6 只监听 IPv4。
+**IPv6 的写法差异（按客户端逐条验证）。** 同一个 IPv6 地址，链接与节点行写法不同：
+订阅**链接**（`vless://`、`hysteria2://`、`ss://`、`anytls://`、`mierus://`）属于 URI 的
+authority，按 RFC 3986 必须写成 `@[2400:...]:端口`；**Surge / Loon 节点行**的服务器列却必须
+裸写 `2400:...`：写成 `[2400:...]` 时 Surge 直接判 `The value of \`hostname\` is invalid`，
+裸写才是 `valid: true`；Loon 沿用同一写法（没有可用的离线校验器，未单独验证）。
+这两种写法都用 Surge 官方校验服务（`services.nssurge.com/v1/config/validate`）逐条验过：
+IPv4/IPv6 × 五种协议的节点行全部 `valid: true`。脚本已按格式分别渲染，不需要手改。
+
+**监听双栈。** 机器有 IPv6 栈时，SS-Rust、ShadowTLS、VLESS-Reality、AnyTLS、Mieru 绑 `::`（Linux 默认双栈，
+IPv4 仍可连）；没有 IPv6 栈时自动退回 `0.0.0.0`。Hysteria2 默认双栈；Snell v6 有 IPv6 栈时写
+`0.0.0.0:p,[::]:p`（v6 支持逗号分隔多地址），否则只写 `0.0.0.0:p`。
 
 ## 订阅
 
@@ -157,8 +207,8 @@ IPv4 仍可连）；没有 IPv6 栈时自动退回 `0.0.0.0`。Hysteria2 默认�
 需要落文件时用 `oc --sub`，只生成节点片段，方便粘进你已有的配置，而不是替换整份配置：
 
 - `sub/oneclick-clash.yaml` — Clash / mihomo 节点项（粘到 `proxies:` 下；mihomo 仅支持 Snell v1–v5，v6 请用 Surge）
-- `sub/oneclick-surge.conf` — Surge 节点行（粘到 `[Proxy]` 段；五种协议都支持——Surge 的 VLESS 策略类型需要 iOS 6.0.0+ / Mac 6.12.0+）
-- `sub/oneclick-loon.conf` — Loon 节点行（粘到 `[Proxy]` 段；不含 Snell：Loon 不支持 Snell）
+- `sub/oneclick-surge.conf` — Surge 节点行（粘到 `[Proxy]` 段；不含 Mieru：Surge 没有该协议。Surge 的 VLESS 策略类型需要 iOS 6.0.0+ / Mac 6.12.0+）
+- `sub/oneclick-loon.conf` — Loon 节点行（粘到 `[Proxy]` 段；不含 Snell：Loon 不支持 Snell。含 Mieru）
 - `sub/oneclick-uri.txt` — 通用 URI 列表，可生成二维码
 - sing-box 默认不生成，需要时用 `oneclick --sub --format singbox`
 
@@ -168,6 +218,8 @@ IPv4 仍可连）；没有 IPv6 栈时自动退回 `0.0.0.0`。Hysteria2 默认�
 oneclick                                        交互菜单
 oneclick --install <key> [--port N] [--domain D] [--sni S] [--cert-mode M] [--yes]
 oneclick --install ss_rust [--method chacha20-ietf-poly1305]   老客户端兼容加密方式
+oneclick --install vless_reality --transport tcp|xhttp
+                                                选择 VLESS 传输方式（默认 tcp = TCP + Vision）
 oneclick --install snell --snell-version 5|6    选择 Snell 大版本
 oneclick --uninstall <key> [--yes]
 oneclick --regen <key>                          从状态库重写配置
@@ -175,6 +227,8 @@ oneclick --upgrade <key|all> [--kernel-version X.Y.Z]
                                                 升级内核（备份 / 自检 / 失败回滚）
 oneclick --upgrade snell --kernel-version X.Y.Z snell 无版本接口，需显式指定
 oneclick --upgrade snell --snell-version 5|6    切换 Snell 大版本
+oneclick --install snell --snell-dns PREF       Snell 的 DNS 解析偏好（default/prefer-ipv4/
+                                                prefer-ipv6/ipv4-only/ipv6-only）
 oneclick --link <key> [--format uri|clash|surge|loon|singbox|qr]
 oneclick --status [--format json]
 oneclick --list
@@ -186,7 +240,7 @@ oneclick --purge                                彻底卸载（输入 PURGE 确�
 oneclick --version | --help
 ```
 
-协议 key：`vless_reality hysteria2 snell ss_rust anytls`。双栈主机上所有格式都会按地址各输出一份节点（见下文「目录结构」）。
+协议 key：`vless_reality hysteria2 snell ss_rust anytls mieru`。双栈主机上所有格式都会按地址各输出一份节点（见下文「目录结构」）。
 
 ## 构建与测试
 
@@ -194,7 +248,7 @@ oneclick --version | --help
 ./build.sh
 ```
 
-按 16 个模块拼成 `dist/oneclick.sh`，并执行四项校验：`bash -n`、`shellcheck -S warning`、
+按 17 个模块拼成 `dist/oneclick.sh`，并执行四项校验：`bash -n`、`shellcheck -S warning`、
 未定义函数扫描（只扫命令位，避免 jq 字段误报）、重复函数定义。产物先写入临时文件，四项检查
 全部通过后才原子替换 `dist/oneclick.sh`——构建失败不会留下半截或损坏的发布产物。
 改代码只改 `src/`，不要改 `dist/`。
@@ -217,7 +271,7 @@ bats tests/
 ```
 src/00-header.sh            常量、协议注册表
 src/lib/{os,ui,store,dl,net,cert,svc,share,upgrade}.sh
-src/proto/{vless_reality,hysteria2,snell,ss_rust,anytls}.sh
+src/proto/{vless_reality,hysteria2,snell,ss_rust,anytls,mieru}.sh
 src/99-menu.sh              菜单、CLI、main
 ```
 
@@ -227,7 +281,9 @@ src/99-menu.sh              菜单、CLI、main
 
 设计参考了 [Misaka-blog/hysteria-install](https://github.com/Misaka-blog/hysteria-install)、
 翠花 Snell.sh、[xOS/Shadowsocks-Rust](https://github.com/xOS/Shadowsocks-Rust)、
-[jinqians 一键菜单](https://menu.jinqians.com)、[mozisen/surge](https://github.com/mozisen/surge)，
+[jinqians 一键菜单](https://menu.jinqians.com)、[mozisen/surge](https://github.com/mozisen/surge)、
+[enfein/mieru](https://github.com/enfein/mieru)（Mieru 服务端）、
+[passeway/Snell](https://github.com/passeway/Snell)（AGPL-3.0，仅参考：Snell 双栈监听、端口避开临时端口段），
 以及官方 [get.hy2.sh](https://github.com/apernet/hysteria) 安装脚本——
 Hysteria2 的 unit 沙箱、升级重启语义与版本查询接口来自它。
 没有复制上游代码（它们均未声明许可证，只作设计参考），本仓库的代码是重写的。

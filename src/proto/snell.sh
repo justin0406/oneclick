@@ -15,8 +15,10 @@
 #   "无害但无效"的遗留项。故本文件不写 obfs 键、不做 obfs 交互。
 #   psk 官方要求 12–255 字节；上游脚本按 16–255 校验，这里沿用更严的 16 下限。
 #
-# 监听只写 0.0.0.0：v6 支持逗号分隔多地址，但 [::] 在无 IPv6 栈的机器上会导致
-# 启动失败；ipv6 键已 deprecated，保留成注释行，需要时用户自己打开。
+# 监听：v6 支持逗号分隔多地址。有 IPv6 栈时写 "0.0.0.0:p,[::]:p"（一份配置同时吃
+# IPv4/IPv6，订阅里的 IPv6 节点才连得上）；没有 IPv6 栈只写 0.0.0.0——[::] 在无栈
+# 机器上会直接启动失败。探测复用 lib/net.sh 的 oc_ipv6_ready。
+# ipv6 键已 deprecated，保留成注释行，需要时用户自己打开。
 # ============================================================
 
 # 支持的大版本（v5 / v6）。默认 v6；v5 是 QUIC 代理，需要 TCP+UDP 双协议入站，
@@ -240,6 +242,23 @@ ocp_snell_psk() {
     printf '%s' "$psk"
 }
 
+# DNS 解析偏好（Surge 手册 policies/snell.html 的可选值：default / prefer-ipv4 /
+# prefer-ipv6 / ipv4-only / ipv6-only）。服务器 IPv6 出口不通时，Snell 解析目标域名
+# 若优先拿到 AAAA 会白等一个连接超时，写成 ipv4-only 能明显改善首包延迟。
+ocp_snell_dns_valid() {
+    case "${1:-}" in
+        default|prefer-ipv4|prefer-ipv6|ipv4-only|ipv6-only) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+ocp_snell_dns() {
+    local v
+    v="$(db_get snell dns default)"
+    ocp_snell_dns_valid "$v" || v="default"
+    printf '%s' "$v"
+}
+
 # 写配置：600；先写临时文件再原子替换，中断不会留下半截配置
 # 写配置。v5 与 v6 的配置键不同：
 #   v6：mode(default|unshaped|unsafe-raw) 取代了 obfs，二进制里没有 obfs 键；
@@ -247,7 +266,7 @@ ocp_snell_psk() {
 # 所以按版本分别生成，不写对方不认识的键。
 ocp_snell_write_config() {
     local port="$1" psk="$2" major="${3:-$OC_SNELL_MAJOR}" obfs="${4:-off}" obfs_host="${5:-}"
-    local dir cfg tmp
+    local dns="${6:-default}" dir cfg tmp
     dir="$(ocp_snell_dir)"
     cfg="$(ocp_snell_cfg)"
     mkdir -p "$dir" || {
@@ -259,17 +278,21 @@ ocp_snell_write_config() {
     {
         printf '# OneClick 生成（Snell v%s）；改动后执行 oneclick --regen snell 让服务重载\n' "$major"
         printf '[snell-server]\n'
-        printf 'listen = 0.0.0.0:%s\n' "$port"
+        if oc_ipv6_ready; then
+            printf 'listen = 0.0.0.0:%s,[::]:%s\n' "$port" "$port"
+        else
+            printf 'listen = 0.0.0.0:%s\n' "$port"
+        fi
         printf 'psk = %s\n' "$psk"
         if [[ "$major" == "5" ]]; then
             if [[ "$obfs" == "http" || "$obfs" == "tls" ]]; then
                 printf 'obfs = %s\n' "$obfs"
                 [[ -n "$obfs_host" ]] && printf 'obfs-host = %s\n' "$obfs_host"
             fi
-            printf 'dns-ip-preference = default\n'
+            printf "dns-ip-preference = %s\n" "$dns"
         else
-            printf 'mode = default\n'
-            printf 'dns-ip-preference = default\n'
+            printf "mode = default\n"
+            printf "dns-ip-preference = %s\n" "$dns"
         fi
         printf '# ipv6 = false\n'
     } > "$tmp" || {
@@ -290,7 +313,8 @@ ocp_snell_write_config() {
 ocp_snell_cfg_port() {
     local cfg="$1"
     [[ -f "$cfg" ]] || return 0
-    sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*0\.0\.0\.0:\([0-9][0-9]*\).*/\1/p' "$cfg" | head -n1
+    # listen 可能是 "0.0.0.0:p" 或 "0.0.0.0:p,[::]:p"（双栈）：取第一个端点的端口。
+    sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*[^,]*:\([0-9][0-9]*\).*/\1/p' "$cfg" | head -n1
 }
 
 ocp_snell_ip() {
@@ -330,7 +354,7 @@ proto_snell_meta() {
 }
 
 proto_snell_install() {
-    local unit bin cfg port psk ver arch asset url tmp cur old_port ip major release
+    local unit bin cfg port psk ver arch asset url tmp cur old_port ip major release dns
     local prev_major=""
 
     oc_require_root
@@ -430,9 +454,17 @@ proto_snell_install() {
     [[ -n "$psk" ]] || oc_die "PSK 为空，已中止"
 
     # 5. 配置（600）。先记下旧配置端口，成功后撤旧端口规则
+    #    --snell-dns 优先；否则沿用已装值的，都没写就 default（Surge 官方默认）。
+    if [[ -n "${OC_ARG_SNELL_DNS:-}" ]]; then
+        ocp_snell_dns_valid "$OC_ARG_SNELL_DNS" || oc_die "--snell-dns 只能是 default / prefer-ipv4 / prefer-ipv6 / ipv4-only / ipv6-only（收到：$OC_ARG_SNELL_DNS）"
+        dns="$OC_ARG_SNELL_DNS"
+    else
+        dns="$(ocp_snell_dns)"
+    fi
     cfg="$(ocp_snell_cfg)"
     old_port="$(ocp_snell_cfg_port "$cfg")"
-    ocp_snell_write_config "$port" "$psk" "$major" || oc_die "写入 Snell 配置失败"
+    ocp_snell_write_config "$port" "$psk" "$major" \
+        "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$dns" || oc_die "写入 Snell 配置失败"
     oc_ok "配置已写入：$cfg"
 
     # 6. systemd：重装时先 stop。svc_start 对已运行的服务是空操作，
@@ -458,6 +490,7 @@ proto_snell_install() {
     else
         db_set snell mode "default"
     fi
+    db_set snell dns "$dns"
     db_set snell version "$ver"
     db_set snell created "$(os_now)"
     db_mark_installed snell
@@ -596,7 +629,7 @@ proto_snell_upgrade() {
     port="$(db_get snell port "")"
     psk="$(db_get snell psk "")"
     ocp_snell_write_config "$port" "$psk" "$major" \
-        "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" || {
+        "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$(ocp_snell_dns)" || {
         oc_upgrade_rollback "$bak" "$bin"
         oc_err "按新版本重写配置失败，已回滚"
         return 1
@@ -608,7 +641,7 @@ proto_snell_upgrade() {
         oc_upgrade_rollback "$bak" "$bin"
         # 配置也要回滚到旧版本格式
         ocp_snell_write_config "$port" "$psk" "$prev_major" \
-            "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" >/dev/null 2>&1
+            "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$(ocp_snell_dns)" >/dev/null 2>&1
         oc_upgrade_service_restart "$unit" "$was_active"
         oc_err "已回滚到 ${cur:-旧版本}"
         return 1
@@ -699,7 +732,7 @@ proto_snell_regen() {
     old_port="$(ocp_snell_cfg_port "$cfg")"
     major="$(ocp_snell_db_major)"
     ocp_snell_write_config "$port" "$psk" "$major" \
-        "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" || {
+        "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$(ocp_snell_dns)" || {
         oc_err "写入配置失败：$cfg"
         return 1
     }

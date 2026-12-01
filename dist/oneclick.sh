@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # =============================================================================
 # OneClick —— 一键多协议代理安装器
-# 支持：VLESS-Reality / Hysteria2 / Snell v6 / SS-Rust(+ShadowTLS v3) / AnyTLS
+# 支持：VLESS-Reality（TCP/XHTTP）/ Hysteria2 / Snell v6 / SS-Rust(+ShadowTLS v3)
+#       / AnyTLS / Mieru
 # 仓库：https://github.com/justin0406/oneclick
 # 说明：单用户设计。融合自 hysteria-install / Snell.sh / Shadowsocks-Rust /
 #       jinqians menu / surge，署名与授权边界见 NOTICE.md。
@@ -17,7 +18,7 @@ if (( BASH_VERSINFO[0] < 4 )); then
     exit 1
 fi
 
-OC_VERSION="0.9.2"
+OC_VERSION="0.10.0"
 OC_ROOT="${OC_ROOT:-/etc/oneclick}"
 OC_DB="${OC_DB:-$OC_ROOT/db.json}"
 OC_CERT_DIR="$OC_ROOT/certs"
@@ -52,13 +53,15 @@ OC_ARG_CERT_MODE=""
 OC_ARG_FORMAT=""
 OC_ARG_VERSION=""
 OC_ARG_SNELL_MAJOR=""
+OC_ARG_SNELL_DNS=""
+OC_ARG_TRANSPORT=""
 OC_CLI_ACTION=""
 OC_CLI_KEY=""
 # 原始参数（自动更新后 exec 自身时复用）
 OC_ARGV=()
 
 # 协议注册表：key 用下划线（函数名可用），展示名与 unit 用连字符
-OC_PROTOS=(vless_reality hysteria2 snell ss_rust anytls)
+OC_PROTOS=(vless_reality hysteria2 snell ss_rust anytls mieru)
 
 declare -gA OC_PROTO_TITLE=(
     [vless_reality]="VLESS-Reality"
@@ -66,6 +69,7 @@ declare -gA OC_PROTO_TITLE=(
     [snell]="Snell"
     [ss_rust]="SS-Rust"
     [anytls]="AnyTLS"
+    [mieru]="Mieru"
 )
 declare -gA OC_PROTO_ORDER=(
     [vless_reality]=10
@@ -73,6 +77,7 @@ declare -gA OC_PROTO_ORDER=(
     [snell]=30
     [ss_rust]=40
     [anytls]=50
+    [mieru]=60
 )
 
 # 协议 key -> unit 名：vless_reality -> oneclick-vless-reality
@@ -1066,7 +1071,9 @@ net_port_in_use() {
         if [[ "$proto" == "udp" ]]; then
             ss -lun 2>/dev/null | awk -v p=":$port" '$4 ~ (p "$") { f = 1 } END { exit !f }'
         else
-            ss -ltn 2>/dev/null | awk -v p=":$port" '$4 ~ (p "$") { f = 1 } END { exit !f }'
+            # -tan 而不是 -ltn：TIME_WAIT / FIN_WAIT 这类非监听套接字同样会让 bind 失败，
+            # 只看 LISTEN 会把这种端口当空闲，安装后立刻 EADDRINUSE。
+            ss -tan 2>/dev/null | awk -v p=":$port" '$4 ~ (p "$") { f = 1 } END { exit !f }'
         fi
         return
     fi
@@ -1074,7 +1081,7 @@ net_port_in_use() {
         if [[ "$proto" == "udp" ]]; then
             netstat -lnu 2>/dev/null | awk -v p=":$port" '$4 ~ (p "$") { f = 1 } END { exit !f }'
         else
-            netstat -lnt 2>/dev/null | awk -v p=":$port" '$4 ~ (p "$") { f = 1 } END { exit !f }'
+            netstat -tan 2>/dev/null | awk -v p=":$port" '$4 ~ (p "$") { f = 1 } END { exit !f }'
         fi
         return
     fi
@@ -1082,16 +1089,35 @@ net_port_in_use() {
 }
 
 # net_port_random：在 OC_PORT_MIN..OC_PORT_MAX 内随机挑一个 tcp/udp 都空闲的端口
+# 内核临时端口段（Linux 出站连接会从这里随机占端口）。随机挑监听端口时必须避开，
+# 否则服务 bind 时可能正好撞上别人正在用的临时端口——表现为"装完随机起不来"，
+# 而且这种失败不可复现。读不到（macOS / 受限容器）就输出空，调用方跳过排除。
+_net_ephemeral_range() {
+    local low high
+    [[ -r /proc/sys/net/ipv4/ip_local_port_range ]] || return 0
+    read -r low high < /proc/sys/net/ipv4/ip_local_port_range 2>/dev/null || return 0
+    [[ "$low" =~ ^[0-9]+$ && "$high" =~ ^[0-9]+$ ]] || return 0
+    printf '%s %s' "$low" "$high"
+}
+
 net_port_random() {
     local min="${OC_PORT_MIN:-20000}" max="${OC_PORT_MAX:-60000}"
-    local i p span
+    local i p span low high attempt
     span=$((max - min + 1))
-    for ((i = 0; i < 50; i++)); do
-        p=$(( (RANDOM * 32768 + RANDOM) % span + min ))
-        if ! net_port_in_use "$p" tcp && ! net_port_in_use "$p" udp; then
-            printf '%s' "$p"
-            return 0
-        fi
+    read -r low high <<< "$(_net_ephemeral_range)"
+    # 两轮：第一轮避开临时端口段，第二轮（回退）不再排除——端口区间被临时段整段
+    # 覆盖的机器上宁可冒小概率冲突，也不能直接报"找不到端口"。
+    for attempt in 1 2; do
+        for ((i = 0; i < 50; i++)); do
+            p=$(( (RANDOM * 32768 + RANDOM) % span + min ))
+            if [[ "$attempt" -eq 1 && -n "$low" && "$p" -ge "$low" && "$p" -le "$high" ]]; then
+                continue
+            fi
+            if ! net_port_in_use "$p" tcp && ! net_port_in_use "$p" udp; then
+                printf '%s' "$p"
+                return 0
+            fi
+        done
     done
     return 1
 }
@@ -2267,12 +2293,27 @@ share_render_uri() {
     "$fn"
 }
 
+# 客户端本身没有该协议的实现（不是渲染失败）：聚合时静默跳过，
+# 否则「Surge/sing-box 不支持 Mieru」「sing-box 不支持 XHTTP」会被误报成
+# 「缺公网 IP 或状态库字段不全」，每次生成订阅都刷一遍假故障。
+_share_unsupported() {
+    local key="$1" fmt="$2"
+    case "$key:$fmt" in
+        snell:loon|mieru:surge|mieru:singbox) return 0 ;;
+        vless_reality:singbox)
+            [[ "$(db_get vless_reality transport tcp)" == "xhttp" ]] && return 0
+            ;;
+    esac
+    return 1
+}
+
 # share_render_clash [outfile|stdout] —— 只输出节点片段（可直接粘到已有 proxies: 下）
 share_render_clash() {
     local out="${1:-stdout}" key fn frag body
     local -a frags=()
     for key in "${OC_PROTOS[@]}"; do
         db_is_installed "$key" || continue
+        _share_unsupported "$key" clash && continue
         if ! frag="$(share_dual "$key" clash)"; then
             oc_warn "跳过 $key：Clash 片段生成失败（缺公网 IP 或状态库字段不全）"
             continue
@@ -2293,6 +2334,7 @@ share_render_surge() {
     local -a frags=()
     for key in "${OC_PROTOS[@]}"; do
         db_is_installed "$key" || continue
+        _share_unsupported "$key" surge && continue
         if ! frag="$(share_dual "$key" surge)"; then
             oc_warn "跳过 $key：Surge 节点生成失败（缺公网 IP 或状态库字段不全）"
             continue
@@ -2314,7 +2356,7 @@ share_render_loon() {
     local -a frags=()
     for key in "${OC_PROTOS[@]}"; do
         db_is_installed "$key" || continue
-        [[ "$key" == "snell" ]] && continue
+        _share_unsupported "$key" loon && continue
         if ! frag="$(share_dual "$key" loon)"; then
             oc_warn "跳过 $key：Loon 节点生成失败（缺公网 IP 或状态库字段不全）"
             continue
@@ -2336,6 +2378,7 @@ share_render_singbox() {
     local -a frags=() tags=()
     for key in "${OC_PROTOS[@]}"; do
         db_is_installed "$key" || continue
+        _share_unsupported "$key" singbox && continue
         if ! frag="$(share_dual "$key" singbox)"; then
             oc_warn "跳过 $key：sing-box 片段生成失败（缺公网 IP 或状态库字段不全）"
             continue
@@ -2482,11 +2525,16 @@ share_print_info() {
                 ;;
             surge)
                 oc_info "Surge："
-                if out="$(share_dual "$key" surge 2>/dev/null)" && [[ -n "$out" ]]; then
-                    printf '%s\n' "$out" | sed 's/^/  /'
-                else
-                    oc_warn "生成失败"
-                fi
+                case "$key" in
+                    mieru) printf '  不支持（Surge 没有 Mieru 协议，请用官方客户端 / mihomo / Loon）\n' ;;
+                    *)
+                        if out="$(share_dual "$key" surge 2>/dev/null)" && [[ -n "$out" ]]; then
+                            printf '%s\n' "$out" | sed 's/^/  /'
+                        else
+                            oc_warn "生成失败"
+                        fi
+                        ;;
+                esac
                 ;;
             loon)
                 oc_info "Loon："
@@ -2699,8 +2747,35 @@ ocp_vless_reality_port() {
 # 不用 $(...) 包住提问：提示与 read 都在当前 shell 里直接执行，
 # 终端上一定看得见；以前写成 read ... <<< "$(ocp_vless_reality_dest)" 时，
 # 子壳里的提示会丢，表现成"安装无声卡住、按一次回车才继续"。
+# 默认伪装目标：www.debian.org。
+# 依据（2026-12 实测）：
+#   1) Xray 源码 infra/conf/transport_security.go 对 sn 以 .ru/.ir/.cn 结尾、或含 apple/
+#      icloud/microsoft 的目标直接告警「会提高服务器 IP 被墙的概率」——所以不能用
+#      www.microsoft.com（旧默认）和一切 Apple 域名；
+#   2) Xray 文档 transports/reality 明确警告：目标在 Cloudflare 这类 CDN 后面时，服务器
+#      会变成 CDN 的端口转发器，可能被扫滥用——所以不用 www.cloudflare.com 这类；
+#   3) 它必须是真站点、TLS 1.3、支持 h2、且（我们的链接带 support-x25519mlkem768）
+#      最好支持 X25519MLKEM768：www.debian.org 实测 TLSv1.3 + h2 + X25519MLKEM768 全中，
+#      且是 MIT 自己的源站（AS3），不经 CDN。
+ocp_vless_reality_dest_default() {
+    printf '%s' "${OC_ARG_SNI:-www.debian.org}"
+}
+
+# Xray 会告警的目标特征（命中只提示，不拦——用户可能就是要用某个大站）
+ocp_vless_reality_dest_warn() {
+    local sn="${1%%:*}"
+    local low; low="$(printf '%s' "$sn" | tr '[:upper:]' '[:lower:]')"
+    case "$low" in
+        *.ru|*.ir|*.cn)
+            oc_warn "Xray 对 .ru/.ir/.cn 结尾的 dest 会告警：这类目标更容易让服务器 IP 被墙" ;;
+        *apple*|*icloud*|*microsoft*)
+            oc_warn "Xray 对含 apple/icloud/microsoft 的 dest 会告警：这类目标更容易让服务器 IP 被墙" ;;
+    esac
+}
+
 ocp_vless_reality_dest() {
-    local def="${OC_ARG_SNI:-www.microsoft.com}" input sni dest
+    local def input sni dest
+    def="$(ocp_vless_reality_dest_default)"
     VLR_SNI=""
     VLR_DEST=""
     oc_info "REALITY 需要一个未过 CDN 的真实站点做伪装目标（dest）"
@@ -2716,6 +2791,7 @@ ocp_vless_reality_dest() {
     fi
     [[ "$sni" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || oc_die "域名格式不合法：$sni"
     [[ "$sni" == *.* ]] || oc_die "域名格式不合法（需要含点）：$sni"
+    ocp_vless_reality_dest_warn "$dest"
     VLR_SNI="$sni"
     VLR_DEST="$dest"
 }
@@ -2732,10 +2808,14 @@ ocp_vless_reality_asset() {
 }
 
 # 写 inbounds[0] + 基本 direct/block 出站；600；先写临时文件再 mv。
-# 第 7 个参数可指定目标文件（regen 用它先写 staging 验证，验不过就不动在线配置）。
+# 第 7/8 个参数是传输方式与 XHTTP 路径（tcp 时 path 传空），第 9 个参数可指定目标文件
+# （regen 用它先写 staging 验证，验不过就不动在线配置）。
+# XHTTP 下 clients 的 flow 必须为空串：xtls-rprx-vision 只适用于 RAW/TCP，
+# 配上 XHTTP 会被 Xray 拒绝启动（REALITY only supports RAW, XHTTP and gRPC for now）。
 ocp_vless_reality_cfg_write() {
-    local port="$1" uuid="$2" priv="$3" sni="$4" sid="$5" dest="$6" out="${7:-}"
-    local dir cfg tmp
+    local port="$1" uuid="$2" priv="$3" sni="$4" sid="$5" dest="$6" transport="$7" path="$8" out="${9:-}"
+    local dir cfg tmp xhttp=0
+    [[ "$transport" == "xhttp" ]] && xhttp=1
     dir="$(oc_proto_dir vless_reality)"
     cfg="${out:-$dir/config.json}"
     mkdir -p "$dir"
@@ -2748,6 +2828,8 @@ ocp_vless_reality_cfg_write() {
         --arg sni "$sni" \
         --arg sid "$sid" \
         --arg dest "$dest" \
+        --arg path "${path:-/}" \
+        --argjson xhttp "$xhttp" \
         --arg bind "$(oc_listen_host)" \
         '{
             log: {loglevel: "warning"},
@@ -2756,11 +2838,14 @@ ocp_vless_reality_cfg_write() {
                 port: $port,
                 protocol: "vless",
                 settings: {
-                    clients: [{id: $uuid, flow: "xtls-rprx-vision"}],
+                    clients: [{
+                        id: $uuid,
+                        flow: (if $xhttp == 1 then "" else "xtls-rprx-vision" end)
+                    }],
                     decryption: "none"
                 },
-                streamSettings: {
-                    network: "tcp",
+                streamSettings: ({
+                    network: (if $xhttp == 1 then "xhttp" else "tcp" end),
                     security: "reality",
                     realitySettings: {
                         show: false,
@@ -2770,7 +2855,10 @@ ocp_vless_reality_cfg_write() {
                         privateKey: $priv,
                         shortIds: [$sid]
                     }
-                },
+                } + (if $xhttp == 1
+                     then {xhttpSettings: {path: $path, mode: "auto"}}
+                     else {}
+                     end)),
                 sniffing: {enabled: true, destOverride: ["http", "tls"]}
             }],
             outbounds: [
@@ -2815,6 +2903,46 @@ ocp_vless_reality_host() {
     printf '%s' "$ip"
 }
 
+# 传输方式：tcp（TCP + xtls-rprx-vision，默认）或 xhttp（Xray ≥24.10.31）。
+# 老版本状态库里没有 transport 字段，一律按 tcp 处理，保证既有安装行为不变。
+ocp_vless_reality_transport() {
+    case "$(db_get vless_reality transport tcp)" in
+        xhttp) printf 'xhttp' ;;
+        *)     printf 'tcp' ;;
+    esac
+}
+
+# XHTTP 路径：安装时随机生成并落库，渲染时只读；拿不到就退回根路径（Xray 默认值）
+ocp_vless_reality_path() {
+    local p
+    p="$(db_get vless_reality xhttp_path "")"
+    printf '%s' "${p:-/}"
+}
+
+# 传输方式协商：OC_ARG_TRANSPORT > 已装选择（重装沿用）/ --yes 默认 > 交互（默认 tcp）
+ocp_vless_reality_decide_transport() {
+    local arg="${OC_ARG_TRANSPORT:-}" def
+    case "$arg" in
+        tcp|xhttp) printf '%s' "$arg"; return 0 ;;
+        '') ;;
+        *) oc_err "无效的传输方式：${arg}（可选 tcp / xhttp）"; return 1 ;;
+    esac
+    def="$(ocp_vless_reality_transport)"
+    # --yes 非交互：沿用既有选择（新装即 tcp），绝不擅自换传输方式
+    if [[ "$OC_YES" == "1" ]]; then
+        printf '%s' "$def"
+        return 0
+    fi
+    # 重装时默认值跟着既有选择走，连按回车的操作不会把 xhttp 悄悄降级成 tcp
+    local hint="n"
+    [[ "$def" == "xhttp" ]] && hint="y"
+    if oc_confirm "使用 XHTTP 传输（需 Xray ≥24.10.31，抗主动探测更强；N 则用 TCP + Vision，兼容性最好）？" "$hint"; then
+        printf 'xhttp'
+    else
+        printf 'tcp'
+    fi
+}
+
 proto_vless_reality_meta() {
     local port
     port="$(db_get vless_reality port "")"
@@ -2827,7 +2955,7 @@ proto_vless_reality_meta() {
 
 proto_vless_reality_install() {
     local key="vless_reality"
-    local dir unit bin cfg port uuid sid sni dest priv pub ip
+    local dir unit bin cfg port uuid sid sni dest priv pub ip transport path
     local ver="" asset tmp kp
 
     oc_require_root
@@ -2857,6 +2985,17 @@ proto_vless_reality_install() {
     dest="$VLR_DEST"
     [[ -n "$sni" && -n "$dest" ]] || oc_die "REALITY dest 获取失败"
     oc_kv "伪装目标" "$dest"
+
+    # 传输方式与 dest 一起在下载前问完，避免"下载完才突然要输入"
+    transport="$(ocp_vless_reality_decide_transport)" || return 1
+    path=""
+    if [[ "$transport" == "xhttp" ]]; then
+        path="/$(os_random_hex 4)"
+        [[ "$path" == /* && ${#path} -gt 1 ]] || oc_die "生成 XHTTP 路径失败"
+        oc_kv "传输方式" "XHTTP（path=${path}）"
+    else
+        oc_kv "传输方式" "TCP + Vision"
+    fi
 
     bin="$OC_BIN_DIR/xray"
     if [[ -x "$bin" ]] && "$bin" version >/dev/null 2>&1; then
@@ -2893,6 +3032,12 @@ proto_vless_reality_install() {
         oc_ok "xray 已安装：$("$bin" version 2>/dev/null | head -n1)"
     fi
 
+    # XHTTP 传输自 Xray v24.10.31 才有；老内核会在配置自检时报
+    # "unknown transport protocol: xhttp"，这里提前给出可执行的结论
+    if [[ "$transport" == "xhttp" && -n "$ver" ]] && oc_version_gt 24.10.31 "$ver"; then
+        oc_die "XHTTP 传输需要 Xray ≥24.10.31，当前 ${ver}；请先升级内核（--upgrade vless_reality）或改用 --transport tcp"
+    fi
+
     uuid="$(os_uuid)"
     sid="$(os_random_hex 4)"
     sid="${sid:0:8}"
@@ -2910,7 +3055,7 @@ proto_vless_reality_install() {
     db_set "$key" short_id "$sid"
 
     dir="$(oc_proto_dir "$key")"
-    if ! cfg="$(ocp_vless_reality_cfg_write "$port" "$uuid" "$priv" "$sni" "$sid" "$dest")"; then
+    if ! cfg="$(ocp_vless_reality_cfg_write "$port" "$uuid" "$priv" "$sni" "$sid" "$dest" "$transport" "$path")"; then
         oc_die "写入配置失败（目录：$dir）"
     fi
     oc_ok "配置已写入：$cfg"
@@ -2939,7 +3084,13 @@ proto_vless_reality_install() {
     db_set "$key" port "$port"
     db_set "$key" server_name "$sni"
     db_set "$key" dest "$dest"
-    db_set "$key" flow "xtls-rprx-vision"
+    db_set "$key" transport "$transport"
+    db_set "$key" xhttp_path "$path"
+    if [[ "$transport" == "xhttp" ]]; then
+        db_set "$key" flow ""
+    else
+        db_set "$key" flow "xtls-rprx-vision"
+    fi
     db_set "$key" version "$ver"
     db_set "$key" created "$(os_now)"
     db_mark_installed "$key"
@@ -2952,6 +3103,7 @@ proto_vless_reality_install() {
     oc_kv "配置文件" "$cfg"
     oc_kv "监听端口" "$port"
     oc_kv "UUID" "$uuid"
+    oc_kv "传输方式" "$([[ "$transport" == "xhttp" ]] && printf 'XHTTP（path=%s）' "$path" || printf 'TCP + Vision')"
     oc_kv "SNI / dest" "$sni / $dest"
     oc_kv "ShortId" "$sid"
     oc_kv "公钥 (pbk)" "$pub"
@@ -3092,16 +3244,18 @@ proto_vless_reality_status() {
 }
 
 proto_vless_reality_link() {
-    local key="vless_reality" uuid ip port sni sid pub name
+    local key="vless_reality" uuid ip port sni sid pub name transport path qpath
     if ! db_has "$key"; then
         oc_err "VLESS-Reality 未安装"
         return 1
     fi
     uuid="$(db_get "$key" uuid "")"
     port="$(db_get "$key" port "")"
-    sni="$(db_get "$key" server_name "www.microsoft.com")"
+    sni="$(db_get "$key" server_name "www.debian.org")"
     sid="$(db_get "$key" short_id "")"
     pub="$(db_get "$key" public_key "")"
+    transport="$(ocp_vless_reality_transport)"
+    path="$(ocp_vless_reality_path)"
     if [[ -z "$uuid" || -z "$sid" || -z "$pub" ]]; then
         oc_err "状态库缺少 uuid / short_id / public_key，请重新安装"
         return 1
@@ -3115,12 +3269,19 @@ proto_vless_reality_link() {
     # support-x25519mlkem768=true：Xray >= 26.9.9 的 REALITY 服务端强制要求
     # ClientHello 带 X25519MLKEM768；mihomo v1.19.31+ 从链接读取该开关，
     # 未识别该参数的老客户端会直接忽略，不影响兼容性。
+    # XHTTP 的 flow 必须缺省（只对 RAW/TCP 生效），路径按 RFC3986 编码后再进 query。
+    if [[ "$transport" == "xhttp" ]]; then
+        qpath="${path//\//%2F}"
+        printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&support-x25519mlkem768=true&type=xhttp&path=%s&mode=auto#%s\n' \
+            "$uuid" "$ip" "$port" "$sni" "$pub" "$sid" "$qpath" "$name"
+        return 0
+    fi
     printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&support-x25519mlkem768=true&type=tcp&flow=xtls-rprx-vision#%s\n' \
         "$uuid" "$ip" "$port" "$sni" "$pub" "$sid" "$name"
 }
 
 proto_vless_reality_regen() {
-    local key="vless_reality" port uuid priv pub sni sid dest cfg unit bin
+    local key="vless_reality" port uuid priv pub sni sid dest cfg unit bin transport path
     oc_require_root
     if ! db_has "$key"; then
         oc_err "VLESS-Reality 未安装，无法重生成配置"
@@ -3133,6 +3294,8 @@ proto_vless_reality_regen() {
     sni="$(db_get "$key" server_name "")"
     sid="$(db_get "$key" short_id "")"
     dest="$(db_get "$key" dest "")"
+    transport="$(ocp_vless_reality_transport)"
+    path="$(ocp_vless_reality_path)"
 
     # regen 是可恢复操作：预期失败一律 oc_err + return 1，让菜单/CLI 拿到退出码
     # 并走回滚（oc_die 会 exit 整个进程，菜单里的失败提示与回滚都执行不到）
@@ -3145,9 +3308,21 @@ proto_vless_reality_regen() {
     [[ -z "$sid" ]] && missing+=" short_id"
     [[ -z "$dest" ]] && missing+=" dest"
     [[ -n "$missing" ]] && { oc_err "状态库缺少字段：${missing# }（请重新安装）"; return 1; }
+    if [[ "$transport" == "xhttp" && "$path" != /* ]]; then
+        oc_err "XHTTP 路径无效：${path}（需以 / 开头，请重新安装）"
+        return 1
+    fi
 
     bin="$OC_BIN_DIR/xray"
     [[ -x "$bin" ]] || { oc_err "缺少 $bin，请重新安装"; return 1; }
+    if [[ "$transport" == "xhttp" ]]; then
+        local v
+        v="$(oc_bin_version "$bin" || true)"
+        if [[ -n "$v" ]] && oc_version_gt 24.10.31 "$v"; then
+            oc_err "当前 Xray ${v} 不支持 XHTTP（需 ≥24.10.31），请先升级内核"
+            return 1
+        fi
+    fi
 
     local dir staging
     dir="$(oc_proto_dir "$key")"
@@ -3156,7 +3331,7 @@ proto_vless_reality_regen() {
     # config.json.new 会被判成未知格式（Failed to get format），自检必然失败。
     staging="$dir/config.staging.json"
     # 先写 staging 再自检：校验不过时在线配置原封不动，服务继续用旧配置跑
-    if ! ocp_vless_reality_cfg_write "$port" "$uuid" "$priv" "$sni" "$sid" "$dest" "$staging" >/dev/null; then
+    if ! ocp_vless_reality_cfg_write "$port" "$uuid" "$priv" "$sni" "$sid" "$dest" "$transport" "$path" "$staging" >/dev/null; then
         rm -f "$staging"
         oc_err "写入配置失败"
         return 1
@@ -3183,7 +3358,7 @@ proto_vless_reality_regen() {
 }
 
 proto_vless_reality_clash() {
-    local key="vless_reality" ip port uuid sni sid pub name
+    local key="vless_reality" ip port uuid sni sid pub name transport path
     if ! db_has "$key"; then
         oc_err "VLESS-Reality 未安装"
         return 1
@@ -3191,9 +3366,11 @@ proto_vless_reality_clash() {
     ip="$(ocp_vless_reality_ip)"
     port="$(db_get "$key" port "")"
     uuid="$(db_get "$key" uuid "")"
-    sni="$(db_get "$key" server_name "www.microsoft.com")"
+    sni="$(db_get "$key" server_name "www.debian.org")"
     sid="$(db_get "$key" short_id "")"
     pub="$(db_get "$key" public_key "")"
+    transport="$(ocp_vless_reality_transport)"
+    path="$(ocp_vless_reality_path)"
     name="${OC_PROTO_TITLE[$key]:-VLESS-Reality}"
     [[ -z "$ip" ]] && return 1
     printf '  - name: "%s"\n' "$name"
@@ -3201,10 +3378,16 @@ proto_vless_reality_clash() {
     printf '    server: "%s"\n' "$ip"
     printf '    port: %s\n' "$port"
     printf '    uuid: %s\n' "$uuid"
-    printf '    network: tcp\n'
+    if [[ "$transport" == "xhttp" ]]; then
+        # mihomo 自 v1.19.22 起支持 xhttp 传输（在此之前 network: xhttp 会被拒）
+        printf '    network: xhttp\n'
+    else
+        printf '    network: tcp\n'
+    fi
     printf '    tls: true\n'
     printf '    udp: true\n'
-    printf '    flow: xtls-rprx-vision\n'
+    # XHTTP 不能带 flow：xtls-rprx-vision 只在 RAW/TCP 下有效
+    [[ "$transport" == "xhttp" ]] || printf '    flow: xtls-rprx-vision\n'
     printf '    servername: %s\n' "$sni"
     printf '    reality-opts:\n'
     printf '      public-key: %s\n' "$pub"
@@ -3214,13 +3397,18 @@ proto_vless_reality_clash() {
     # 不开这个开关就是握手被拒。mihomo v1.19.31+ 才认该字段，旧版忽略。
     printf '      support-x25519mlkem768: true\n'
     printf '    client-fingerprint: chrome\n'
+    if [[ "$transport" == "xhttp" ]]; then
+        printf '    xhttp-opts:\n'
+        printf '      path: %s\n' "$path"
+        printf '      mode: auto\n'
+    fi
 }
 
 # Surge 自 iOS 6.0.0 / Mac 6.12.0 起支持 VLESS，含 REALITY。
 # 参数名以官方手册 policies/vless.html 为准：REALITY 由 reality-public-key 开启，
 # 没有独立的 reality=true 开关；short-id 对应 reality-short-id；用户名参数叫 username。
 proto_vless_reality_surge() {
-    local key="vless_reality" ip port uuid sni sid pub name line
+    local key="vless_reality" ip port uuid sni sid pub name line transport path
     if ! db_has "$key"; then
         oc_err "VLESS-Reality 未安装"
         return 1
@@ -3229,27 +3417,43 @@ proto_vless_reality_surge() {
     [[ -n "$ip" ]] || return 1
     port="$(db_get "$key" port "")"
     uuid="$(db_get "$key" uuid "")"
-    sni="$(db_get "$key" server_name "www.microsoft.com")"
+    sni="$(db_get "$key" server_name "www.debian.org")"
     sid="$(db_get "$key" short_id "")"
     pub="$(db_get "$key" public_key "")"
+    transport="$(ocp_vless_reality_transport)"
+    path="$(ocp_vless_reality_path)"
     [[ -n "$port" && -n "$uuid" && -n "$sid" && -n "$pub" ]] || return 1
     name="${OC_PROTO_TITLE[$key]:-VLESS-Reality}"
     # reality-public-key 隐含 TLS，不需要 tls=true（手册明确说明）
-    line="$name = vless, $ip, $port, username=$uuid, flow=xtls-rprx-vision"
-    line+=", reality-public-key=$pub, reality-short-id=$sid, sni=$sni"
+    line="$name = vless, $ip, $port, username=$uuid"
+    # XHTTP 下没有 flow（Vision 在 XHTTP 上要配 VLESS Encryption 才生效，不用）；
+    # 该传输需 Surge iOS 6.0.0+ / Mac 6.12.0+ 的版本才支持 xhttp 参数。
+    if [[ "$transport" == "xhttp" ]]; then
+        line+=", sni=$sni, reality-public-key=$pub, reality-short-id=$sid"
+        line+=", xhttp=true, xhttp-path=$path"
+    else
+        line+=", flow=xtls-rprx-vision"
+        line+=", reality-public-key=$pub, reality-short-id=$sid, sni=$sni"
+    fi
     printf '%s\n' "$line"
 }
 
 proto_vless_reality_singbox() {
-    local key="vless_reality" ip port uuid sni sid pub name
+    local key="vless_reality" ip port uuid sni sid pub name transport
     if ! db_has "$key"; then
         oc_err "VLESS-Reality 未安装"
+        return 1
+    fi
+    transport="$(ocp_vless_reality_transport)"
+    if [[ "$transport" == "xhttp" ]]; then
+        # sing-box 的 VLESS outbound 只支持 tcp/ws/http/h2/grpc/quic，文档里没有 xhttp
+        oc_err "sing-box 客户端不支持 XHTTP 传输；该节点请用 Surge/Loon/mihomo"
         return 1
     fi
     ip="$(ocp_vless_reality_ip)"
     port="$(db_get "$key" port "")"
     uuid="$(db_get "$key" uuid "")"
-    sni="$(db_get "$key" server_name "www.microsoft.com")"
+    sni="$(db_get "$key" server_name "www.debian.org")"
     sid="$(db_get "$key" short_id "")"
     pub="$(db_get "$key" public_key "")"
     name="${OC_PROTO_TITLE[$key]:-VLESS-Reality}"
@@ -3285,7 +3489,7 @@ proto_vless_reality_singbox() {
 # Loon 片段：Loon 用 sni + public-key + short-id 表达 REALITY，
 # tls-profile=chrome 对应客户端的 client-fingerprint（见 Sub-Store 的 loon producer）。
 proto_vless_reality_loon() {
-    local key="vless_reality" ip port uuid sni sid pub name
+    local key="vless_reality" ip port uuid sni sid pub name transport path
     if ! db_has "$key"; then
         oc_err "VLESS-Reality 未安装"
         return 1
@@ -3293,11 +3497,20 @@ proto_vless_reality_loon() {
     ip="$(ocp_vless_reality_ip)"
     port="$(db_get "$key" port "")"
     uuid="$(db_get "$key" uuid "")"
-    sni="$(db_get "$key" server_name "www.microsoft.com")"
+    sni="$(db_get "$key" server_name "www.debian.org")"
     sid="$(db_get "$key" short_id "")"
     pub="$(db_get "$key" public_key "")"
+    transport="$(ocp_vless_reality_transport)"
+    path="$(ocp_vless_reality_path)"
     [[ -n "$ip" && -n "$uuid" && -n "$sid" && -n "$pub" ]] || return 1
     name="$(oc_loon_name "$key")"
+    if [[ "$transport" == "xhttp" ]]; then
+        # XHTTP + REALITY：Loon 里 public-key 同样隐含 TLS；REALITY 下 alpn 只能 h2，
+        # 与官方 XHTTP 示例一致（示例未写 over-tls，靠 public-key 触发 REALITY）。
+        printf '%s = VLESS,%s,%s,"%s",transport=xhttp,path=%s,host=%s,alpn=h2,public-key="%s",short-id=%s,sni=%s,udp=true,block-quic=false\n' \
+            "$name" "$ip" "$port" "$uuid" "$path" "$sni" "$pub" "$sid" "$sni"
+        return 0
+    fi
     # 参数对齐 Loon 官方示例（LoonExampleConfig/Nodes/ExampleNodes.list 的
     # vlessReality 行）：flow 紧跟 transport，public-key/short-id 在 sni 之前。
     # tls-profile 的合法值见该文件注释：global/default/safari-ios18/
@@ -4004,8 +4217,10 @@ proto_hysteria2_loon() {
 #   "无害但无效"的遗留项。故本文件不写 obfs 键、不做 obfs 交互。
 #   psk 官方要求 12–255 字节；上游脚本按 16–255 校验，这里沿用更严的 16 下限。
 #
-# 监听只写 0.0.0.0：v6 支持逗号分隔多地址，但 [::] 在无 IPv6 栈的机器上会导致
-# 启动失败；ipv6 键已 deprecated，保留成注释行，需要时用户自己打开。
+# 监听：v6 支持逗号分隔多地址。有 IPv6 栈时写 "0.0.0.0:p,[::]:p"（一份配置同时吃
+# IPv4/IPv6，订阅里的 IPv6 节点才连得上）；没有 IPv6 栈只写 0.0.0.0——[::] 在无栈
+# 机器上会直接启动失败。探测复用 lib/net.sh 的 oc_ipv6_ready。
+# ipv6 键已 deprecated，保留成注释行，需要时用户自己打开。
 # ============================================================
 
 # 支持的大版本（v5 / v6）。默认 v6；v5 是 QUIC 代理，需要 TCP+UDP 双协议入站，
@@ -4229,6 +4444,23 @@ ocp_snell_psk() {
     printf '%s' "$psk"
 }
 
+# DNS 解析偏好（Surge 手册 policies/snell.html 的可选值：default / prefer-ipv4 /
+# prefer-ipv6 / ipv4-only / ipv6-only）。服务器 IPv6 出口不通时，Snell 解析目标域名
+# 若优先拿到 AAAA 会白等一个连接超时，写成 ipv4-only 能明显改善首包延迟。
+ocp_snell_dns_valid() {
+    case "${1:-}" in
+        default|prefer-ipv4|prefer-ipv6|ipv4-only|ipv6-only) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+ocp_snell_dns() {
+    local v
+    v="$(db_get snell dns default)"
+    ocp_snell_dns_valid "$v" || v="default"
+    printf '%s' "$v"
+}
+
 # 写配置：600；先写临时文件再原子替换，中断不会留下半截配置
 # 写配置。v5 与 v6 的配置键不同：
 #   v6：mode(default|unshaped|unsafe-raw) 取代了 obfs，二进制里没有 obfs 键；
@@ -4236,7 +4468,7 @@ ocp_snell_psk() {
 # 所以按版本分别生成，不写对方不认识的键。
 ocp_snell_write_config() {
     local port="$1" psk="$2" major="${3:-$OC_SNELL_MAJOR}" obfs="${4:-off}" obfs_host="${5:-}"
-    local dir cfg tmp
+    local dns="${6:-default}" dir cfg tmp
     dir="$(ocp_snell_dir)"
     cfg="$(ocp_snell_cfg)"
     mkdir -p "$dir" || {
@@ -4248,17 +4480,21 @@ ocp_snell_write_config() {
     {
         printf '# OneClick 生成（Snell v%s）；改动后执行 oneclick --regen snell 让服务重载\n' "$major"
         printf '[snell-server]\n'
-        printf 'listen = 0.0.0.0:%s\n' "$port"
+        if oc_ipv6_ready; then
+            printf 'listen = 0.0.0.0:%s,[::]:%s\n' "$port" "$port"
+        else
+            printf 'listen = 0.0.0.0:%s\n' "$port"
+        fi
         printf 'psk = %s\n' "$psk"
         if [[ "$major" == "5" ]]; then
             if [[ "$obfs" == "http" || "$obfs" == "tls" ]]; then
                 printf 'obfs = %s\n' "$obfs"
                 [[ -n "$obfs_host" ]] && printf 'obfs-host = %s\n' "$obfs_host"
             fi
-            printf 'dns-ip-preference = default\n'
+            printf "dns-ip-preference = %s\n" "$dns"
         else
-            printf 'mode = default\n'
-            printf 'dns-ip-preference = default\n'
+            printf "mode = default\n"
+            printf "dns-ip-preference = %s\n" "$dns"
         fi
         printf '# ipv6 = false\n'
     } > "$tmp" || {
@@ -4279,7 +4515,8 @@ ocp_snell_write_config() {
 ocp_snell_cfg_port() {
     local cfg="$1"
     [[ -f "$cfg" ]] || return 0
-    sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*0\.0\.0\.0:\([0-9][0-9]*\).*/\1/p' "$cfg" | head -n1
+    # listen 可能是 "0.0.0.0:p" 或 "0.0.0.0:p,[::]:p"（双栈）：取第一个端点的端口。
+    sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*[^,]*:\([0-9][0-9]*\).*/\1/p' "$cfg" | head -n1
 }
 
 ocp_snell_ip() {
@@ -4319,7 +4556,7 @@ proto_snell_meta() {
 }
 
 proto_snell_install() {
-    local unit bin cfg port psk ver arch asset url tmp cur old_port ip major release
+    local unit bin cfg port psk ver arch asset url tmp cur old_port ip major release dns
     local prev_major=""
 
     oc_require_root
@@ -4419,9 +4656,17 @@ proto_snell_install() {
     [[ -n "$psk" ]] || oc_die "PSK 为空，已中止"
 
     # 5. 配置（600）。先记下旧配置端口，成功后撤旧端口规则
+    #    --snell-dns 优先；否则沿用已装值的，都没写就 default（Surge 官方默认）。
+    if [[ -n "${OC_ARG_SNELL_DNS:-}" ]]; then
+        ocp_snell_dns_valid "$OC_ARG_SNELL_DNS" || oc_die "--snell-dns 只能是 default / prefer-ipv4 / prefer-ipv6 / ipv4-only / ipv6-only（收到：$OC_ARG_SNELL_DNS）"
+        dns="$OC_ARG_SNELL_DNS"
+    else
+        dns="$(ocp_snell_dns)"
+    fi
     cfg="$(ocp_snell_cfg)"
     old_port="$(ocp_snell_cfg_port "$cfg")"
-    ocp_snell_write_config "$port" "$psk" "$major" || oc_die "写入 Snell 配置失败"
+    ocp_snell_write_config "$port" "$psk" "$major" \
+        "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$dns" || oc_die "写入 Snell 配置失败"
     oc_ok "配置已写入：$cfg"
 
     # 6. systemd：重装时先 stop。svc_start 对已运行的服务是空操作，
@@ -4447,6 +4692,7 @@ proto_snell_install() {
     else
         db_set snell mode "default"
     fi
+    db_set snell dns "$dns"
     db_set snell version "$ver"
     db_set snell created "$(os_now)"
     db_mark_installed snell
@@ -4585,7 +4831,7 @@ proto_snell_upgrade() {
     port="$(db_get snell port "")"
     psk="$(db_get snell psk "")"
     ocp_snell_write_config "$port" "$psk" "$major" \
-        "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" || {
+        "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$(ocp_snell_dns)" || {
         oc_upgrade_rollback "$bak" "$bin"
         oc_err "按新版本重写配置失败，已回滚"
         return 1
@@ -4597,7 +4843,7 @@ proto_snell_upgrade() {
         oc_upgrade_rollback "$bak" "$bin"
         # 配置也要回滚到旧版本格式
         ocp_snell_write_config "$port" "$psk" "$prev_major" \
-            "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" >/dev/null 2>&1
+            "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$(ocp_snell_dns)" >/dev/null 2>&1
         oc_upgrade_service_restart "$unit" "$was_active"
         oc_err "已回滚到 ${cur:-旧版本}"
         return 1
@@ -4688,7 +4934,7 @@ proto_snell_regen() {
     old_port="$(ocp_snell_cfg_port "$cfg")"
     major="$(ocp_snell_db_major)"
     ocp_snell_write_config "$port" "$psk" "$major" \
-        "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" || {
+        "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$(ocp_snell_dns)" || {
         oc_err "写入配置失败：$cfg"
         return 1
     }
@@ -6031,14 +6277,14 @@ proto_ss_rust_loon() {
 # ============================================================
 
 # sing-box 版本钉死（升级只改这一处；已装同版本时复用二进制，不重复下载）
-OC_SINGBOX_VER="${OC_SINGBOX_VER:-1.14.4}"
+OC_SINGBOX_VER="${OC_SINGBOX_VER:-1.14.7}"
 
 # 钉死版本的资产 SHA256（官方 release 不发布校验文件，故在代码内固定）。
 # 升级 OC_SINGBOX_VER 时必须同步更新本表，否则会退回结构校验。
 declare -gA OC_SINGBOX_SHA256=(
-    [sing-box-1.14.4-linux-amd64.tar.gz]=699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968
-    [sing-box-1.14.4-linux-arm64.tar.gz]=436441f76ee2f7fe21b5b2d426d3cb261a480455a704865789ad533e4273ec26
-    [sing-box-1.14.4-linux-armv7.tar.gz]=fd164ed45ebc784f657a3e1d0e0ad0f68afdcff864ee57122c2cfed3ddb80a00
+    [sing-box-1.14.7-linux-amd64.tar.gz]=f75e976ec0159c7d4734708d66247303a3f5c923614aa37c5764bfd82e57b97a
+    [sing-box-1.14.7-linux-arm64.tar.gz]=281d1ac13395622b14c79db146403fdae6d16b1eb7ac421dfbc29e55a6e0d54a
+    [sing-box-1.14.7-linux-armv7.tar.gz]=3695bf5b0aad5479743337f300fe561c4334ea185ba83d4ac7579422386143d6
 )
 
 # ---------- 内部辅助 ----------
@@ -6637,6 +6883,688 @@ proto_anytls_loon() {
     printf '%s\n' "$line"
 }
 
+# ===== src/proto/mieru.sh =====
+# ============================================================
+# proto/mieru.sh —— Mieru（mita 服务端）
+# 对外：proto_mieru_meta/install/uninstall/status/link/regen/clash/surge/singbox
+#       /loon/upgrade
+# 内部辅助函数：见下方定义（私有前缀 ocp）
+# 说明：Mieru 是「全加密 + 可插拔流量混淆」的 TCP 代理，不开 TLS 也能抗主动探测，
+#       服务端只有一个二进制 mita，配置是一份 JSON —— 没有证书、没有内核参数。
+#       客户端只有 mieru 官方 App / mihomo / Loon 支持，Surge 与 sing-box 没有实现。
+#       本文件是 build.sh 拼接的单文件片段，不写 shebang、不 source、不 set -e
+# ============================================================
+
+# mita 版本钉死（升级只改这一处；升级走 proto_mieru_upgrade）
+OC_MIERU_VER="${OC_MIERU_VER:-3.40.0}"
+
+# 钉死版本的资产 SHA256（release 只提供 .sha256.txt 旁注文件，故代码内固定一份
+# 离线兜底；能取到 release API 的 digest 时以 API 为准）。
+# 注意：mita 只发布 amd64 / arm64 两种 linux 资产（无 armv7、无 i386）。
+declare -gA OC_MIERU_SHA256=(
+    [mita_3.40.0_linux_amd64.tar.gz]=635dc431d5847cbd9567ed525ea55cc924949785617c6a5396bdd694917342a7
+    [mita_3.40.0_linux_arm64.tar.gz]=98d349cc21ea4d4a79a31c25eabdd39af4a7f6f3cf9f7d7a0a3eebda9ab70d76
+)
+
+# ---------- 内部辅助 ----------
+
+ocp_mieru_dir() {
+    oc_proto_dir mieru
+}
+
+ocp_mieru_cfg() {
+    printf '%s/server_config.json' "$(oc_proto_dir mieru)"
+}
+
+# 客户端配置模板：官方客户端「导入 JSON」用（mierus:// 链接不带 socks5Port，
+# 全新设备直接导入会失败，所以额外落一份完整 template）
+ocp_mieru_client_cfg() {
+    printf '%s/client.json' "$(oc_proto_dir mieru)"
+}
+
+ocp_mieru_bin() {
+    printf '%s/mita' "${OC_BIN_DIR}"
+}
+
+# 启动脚本：mita run 会读已保存的配置并把代理拉起来（有配置即 RUNNING，配置空/非法则
+# 停在 IDLE），所以正常路径不需要额外动作；这段脚本作为「配置写坏时立刻暴露」的兜底，
+# 由 ExecStartPost 调用：已 RUNNING 直接 exit 0，仍是 IDLE 就补一次 start，30 秒不到
+# RUNNING 就 exit 1，好让 systemd 把服务标成 failed 而不是静默空转。
+ocp_mieru_start_script() {
+    printf '%s/start-proxy.sh' "$(oc_proto_dir mieru)"
+}
+
+ocp_mieru_default_port() {
+    local port
+    port="$(db_get mieru port "")"
+    printf '%s' "${port:-$(net_port_random)}"
+}
+
+ocp_mieru_name() {
+    printf '%s' "${OC_PROTO_TITLE[mieru]:-Mieru}"
+}
+
+# 端口校验统一委托 lib/net.sh 的 _net_port_num（唯一权威实现，含去前导零）
+ocp_mieru_port_ok() {
+    _net_port_num "${1:-}" >/dev/null
+}
+
+# mita 资产架构别名：只有 amd64 / arm64
+ocp_mieru_arch() {
+    case "${OC_ARCH:-}" in
+        amd64|arm64) printf '%s' "$OC_ARCH" ;;
+        *) return 1 ;;
+    esac
+}
+
+# 读已装 mita 的版本号（mita version 输出里第一个 x.y.z）
+ocp_mieru_bin_version() {
+    local bin
+    bin="$(ocp_mieru_bin)"
+    [[ -x "$bin" ]] || return 1
+    oc_bin_version "$bin"
+}
+
+# 下载钉死版本的 mita 官方 tar.gz 并装到 OC_BIN_DIR
+ocp_mieru_fetch() {
+    local ver="${OC_MIERU_VER}" arch asset tmpdir bin known_sha
+    arch="$(ocp_mieru_arch)" || return 1
+    asset="mita_${ver}_linux_${arch}.tar.gz"
+    tmpdir="$(mktemp -d)" || return 1
+    # 校验顺序：release API 的 digest → 代码内静态表 → 结构校验（仅挡镜像错误页）
+    if ! dl_verify_fetch "https://github.com/enfein/mieru/releases/download/v${ver}/${asset}" \
+            "$tmpdir/mita.tar.gz" none "$asset"; then
+        rm -rf -- "$tmpdir"
+        return 1
+    fi
+    known_sha="$(dl_asset_digest enfein/mieru "v${ver}" "$asset")"
+    [[ -n "$known_sha" ]] || known_sha="${OC_MIERU_SHA256[$asset]:-}"
+    if [[ -n "$known_sha" ]] && ! dl_verify_sha "$tmpdir/mita.tar.gz" "$known_sha"; then
+        rm -rf -- "$tmpdir"
+        return 1
+    fi
+    if ! dl_untar "$tmpdir/mita.tar.gz" "$tmpdir/x"; then
+        rm -rf -- "$tmpdir"
+        return 1
+    fi
+    bin="$(find "$tmpdir/x" -type f -name mita 2>/dev/null | head -1)"
+    if [[ -z "$bin" || ! -f "$bin" ]]; then
+        rm -rf -- "$tmpdir"
+        return 1
+    fi
+    cp -f -- "$bin" "$(ocp_mieru_bin)" || { rm -rf -- "$tmpdir"; return 1; }
+    chmod 755 "$(ocp_mieru_bin)"
+    rm -rf -- "$tmpdir"
+}
+
+# 写服务端配置（/etc/oneclick/mieru/server_config.json，600）；内容无变化时不重写
+ocp_mieru_write_config() {
+    local port="$1" pw="$2" user="${3:-oneclick}"
+    local dir cfg tmp
+    dir="$(ocp_mieru_dir)"
+    cfg="$(ocp_mieru_cfg)"
+    mkdir -p "$dir" || return 1
+    chmod 700 "$dir" 2>/dev/null || true
+    tmp="${cfg}.tmp.$$"
+    # 字段名以官方 server_config JSON 示例为准（mita 报错日志里能直接看到
+    # portBindings / users / loggingLevel 这些键名）。
+    if ! jq -n \
+        --argjson port "$port" \
+        --arg user "$user" \
+        --arg pw "$pw" '
+        {
+            portBindings: [{port: $port, protocol: "TCP"}],
+            users: [{name: $user, password: $pw}],
+            loggingLevel: "WARN",
+            mtu: 1400
+        }
+    ' > "$tmp" 2>/dev/null; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    chmod 600 "$tmp" 2>/dev/null || true
+    if [[ -f "$cfg" ]] && cmp -s "$tmp" "$cfg"; then
+        rm -f -- "$tmp"
+        chmod 600 "$cfg" 2>/dev/null || true
+        return 0
+    fi
+    mv -f -- "$tmp" "$cfg" || { rm -f -- "$tmp"; return 1; }
+    chmod 600 "$cfg" 2>/dev/null || true
+}
+
+# 写客户端配置模板（含 socks5Port，官方客户端能直接导入）
+ocp_mieru_write_client_config() {
+    local host="$1" port="$2" pw="$3" user="${4:-oneclick}" name="$5"
+    local cfg tmp
+    cfg="$(ocp_mieru_client_cfg)"
+    [[ -n "$host" && -n "$port" && -n "$pw" ]] || return 1
+    tmp="${cfg}.tmp.$$"
+    if ! jq -n \
+        --argjson port "$port" \
+        --arg server "$host" \
+        --arg user "$user" \
+        --arg pw "$pw" \
+        --arg name "${name:-oneclick}" '
+        {
+            activeProfile: $name,
+            socks5Port: 1080,
+            rpcPort: 10501,
+            loggingLevel: "INFO",
+            profiles: [{
+                profileName: $name,
+                user: {name: $user, password: $pw},
+                servers: [{ipAddress: $server, portBindings: [{port: $port, protocol: "TCP"}]}],
+                mtu: 1400,
+                multiplexing: {level: "MULTIPLEXING_LOW"}
+            }]
+        }
+    ' > "$tmp" 2>/dev/null; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    chmod 600 "$tmp" 2>/dev/null || true
+    mv -f -- "$tmp" "$cfg" || { rm -f -- "$tmp"; return 1; }
+    chmod 600 "$cfg" 2>/dev/null || true
+}
+
+# 写启动脚本：等守护进程就绪 → start → 确认 RUNNING（最多 30 秒）
+ocp_mieru_write_start_script() {
+    local dir script bin cfg log
+    dir="$(ocp_mieru_dir)"
+    script="$(ocp_mieru_start_script)"
+    bin="$(ocp_mieru_bin)"
+    cfg="$(ocp_mieru_cfg)"
+    log="${dir}/start.log"
+    mkdir -p "$dir" || return 1
+    # 路径用 printf 展开成常量、主体用引号 heredoc（不展开），
+    # 这样脚本里该是变量的地方仍是变量，不会被写入时的值意外吃掉。
+    {
+        printf '#!/bin/sh\n'
+        printf '# 由 systemd ExecStartPost 调用：保证代理真的到了 RUNNING，否则让服务失败。\n'
+        printf '# MITA_CONFIG_JSON_FILE 同时导出给客户端，保证读写的是同一份配置。\n'
+        printf 'BIN=%s\n' "'$bin'"
+        printf 'CFG=%s\n' "'$cfg'"
+        printf 'LOG=%s\n' "'$log'"
+        cat <<'EOS'
+MITA_CONFIG_JSON_FILE="$CFG"
+export MITA_CONFIG_JSON_FILE
+i=0
+while [ "$i" -lt 30 ]; do
+    if "$BIN" status 2>&1 | grep -q RUNNING; then
+        exit 0
+    fi
+    # start 在守护进程没起来时会失败，忽略后重试
+    "$BIN" start >> "$LOG" 2>&1 || true
+    if "$BIN" status 2>&1 | grep -q RUNNING; then
+        exit 0
+    fi
+    i=$((i + 1))
+    sleep 1
+done
+echo "mita proxy did not reach RUNNING within 30s" >> "$LOG"
+exit 1
+EOS
+    } > "$script"
+    chmod 700 "$script" || return 1
+}
+
+ocp_mieru_write_unit() {
+    local bin cfg script
+    bin="$(ocp_mieru_bin)"
+    cfg="$(ocp_mieru_cfg)"
+    script="$(ocp_mieru_start_script)"
+    # RuntimeDirectory=mita：mita 在 /var/run/mita 下建 UDS，目录不存在会直接退出。
+    # MITA_INSECURE_UDS=1：跳过「把 socket chown 给 mita:mita 用户」的加固检查
+    #   —— 本脚本不建系统用户，不跳过就会在启动时 fatal；改用 UMask=0077
+    #   让 socket 只对 root 可读写，等价收紧权限。
+    # UMask=0077 同时保证 socket 与日志文件不对其他本地用户开放。
+    # StateDirectory=mita：mita 想在 /var/lib/mita 落流量统计（缺目录只打 INFO 警告，
+    # 不影响服务），交给 systemd 建目录比手工 mkdir 干净。
+    svc_create "$(oc_unit_name mieru)" \
+        "$bin run" \
+        "OneClick Mieru" \
+        "Environment=MITA_CONFIG_JSON_FILE=$cfg" \
+        "Environment=MITA_LOG_NO_TIMESTAMP=1" \
+        "Environment=MITA_INSECURE_UDS=1" \
+        "RuntimeDirectory=mita" \
+        "RuntimeDirectoryMode=0700" \
+        "StateDirectory=mita" \
+        "UMask=0077" \
+        "ExecStartPost=$script"
+}
+
+# 代理是否 RUNNING（mita status 在 IDLE 时也返回 0，必须看输出文本）
+ocp_mieru_running() {
+    local bin
+    bin="$(ocp_mieru_bin)"
+    [[ -x "$bin" ]] || return 1
+    "$bin" status 2>&1 | grep -q RUNNING
+}
+
+# 触发启动并等待 RUNNING（install / regen 用；失败由调用方处理）
+ocp_mieru_wait_running() {
+    local tries="${1:-30}" i=0 script
+    script="$(ocp_mieru_start_script)"
+    if [[ -x "$script" ]]; then
+        # 脚本自身带等待循环；失败后仍继续用下面的轮询确认一次
+        "$script" >/dev/null 2>&1 || true
+    fi
+    while [[ "$i" -lt "$tries" ]]; do
+        ocp_mieru_running && return 0
+        sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# 对外 IP：优先 db 里缓存的 settings.ip，避免每次外联探测
+ocp_mieru_ip() {
+    local ip
+    if [[ -n "${OC_IP_OVERRIDE:-}" ]]; then
+        printf '%s' "$OC_IP_OVERRIDE"
+        return 0
+    fi
+    ip="$(db_setting ip)"
+    if [[ -z "$ip" ]]; then
+        ip="$(net_primary_ip)"
+    fi
+    printf '%s' "$ip"
+}
+
+# 主机名片段：取不到 IP 返回 1（调用方据此报错，不产出坏节点）
+ocp_mieru_host() {
+    local ip
+    ip="$(ocp_mieru_ip)"
+    [[ -z "$ip" ]] && return 1
+    printf '%s' "$ip"
+}
+
+# RFC3986 百分号编码（mierus:// 里账号密码是裸拼的，换过随机凭据可能有特殊字符）
+ocp_mieru_pct() {
+    local s="$1" out="" c i
+    LC_ALL=C
+    for ((i = 0; i < ${#s}; i++)); do
+        c="${s:i:1}"
+        case "$c" in
+            [A-Za-z0-9._~-]) out+="$c" ;;
+            *) out+="$(printf '%%%02X' "'$c")" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+# ---------- SPEC §10 契约函数 ----------
+
+proto_mieru_meta() {
+    printf 'title=%s\n' "$(ocp_mieru_name)"
+    printf 'desc=全加密可混淆 TCP 代理（mita 服务端），无需证书；Surge/sing-box 不支持\n'
+    printf 'port=%s\n' "$(db_get mieru port "")"
+    printf 'udp=no\n'
+    printf 'cert=no\n'
+}
+
+proto_mieru_install() {
+    local unit port pw user have arch dir ip host
+    user="oneclick"
+
+    oc_require_root
+    [[ -n "${OC_ARCH:-}" ]] || os_detect
+
+    if db_has mieru; then
+        if ! db_is_installed mieru; then
+            oc_warn "检测到上次未完成的 Mieru 安装（配置残留），本次将覆盖"
+        elif [[ "${OC_YES:-0}" == "1" ]]; then
+            oc_die "Mieru 已安装；非交互模式不覆盖，请先卸载后重装"
+        elif ! oc_confirm "Mieru 已安装，是否重新安装（覆盖配置）？" n; then
+            oc_info "已取消"
+            return 0
+        fi
+    fi
+
+    # 1. 端口（先判占用再下载）
+    port="${OC_ARG_PORT:-}"
+    if [[ -z "$port" ]]; then
+        port="$(oc_ask "Mieru 监听端口" "$(ocp_mieru_default_port)")"
+    fi
+    ocp_mieru_port_ok "$port" || oc_die "端口无效：${port:-空}（需 1-65535）"
+    port=$((10#$port))
+    if net_port_in_use "$port" tcp; then
+        oc_die "TCP 端口 ${port} 已被占用；建议改用空闲端口：$(net_port_pick "$port" tcp)"
+    fi
+
+    # 2. 架构（mita 只有 amd64 / arm64 两套 linux 构建）
+    case "${OC_ARCH:-}" in
+        amd64|arm64) ;;
+        *) oc_die "Mieru 不支持当前架构：${OC_ARCH:-未知}（mita 仅提供 linux amd64/arm64）" ;;
+    esac
+    arch="$(ocp_mieru_arch)"
+    os_dep_install base || oc_die "基础依赖安装失败，无法继续"
+
+    # 3. 二进制
+    have="$(ocp_mieru_bin_version || true)"
+    if [[ "$have" == "$OC_MIERU_VER" ]]; then
+        oc_ok "复用已安装的 mita ${have}：$(ocp_mieru_bin)"
+    else
+        oc_info "下载 mita ${OC_MIERU_VER}（enfein/mieru，linux-${arch}）..."
+        if ! ocp_mieru_fetch; then
+            oc_die "mita 下载失败；请检查网络或设置 GitHub 镜像后重试（也可手动放二进制到 $(ocp_mieru_bin)）"
+        fi
+        have="$(ocp_mieru_bin_version || true)"
+        [[ -n "$have" ]] || oc_die "mita 已落盘但无法执行（架构不匹配或缺少依赖），请检查 $(ocp_mieru_bin)"
+        oc_ok "mita 已安装：$(ocp_mieru_bin)（${have}）"
+    fi
+
+    # 4. 凭据（密码上限 64 字节；hex 32 字符最稳，且不用再做 URL 编码）
+    pw="$(os_random_hex 16)"
+    [[ -n "$pw" ]] || oc_die "随机密码生成失败"
+
+    # 5. 配置、启动脚本、unit
+    dir="$(ocp_mieru_dir)"
+    if ! ocp_mieru_write_config "$port" "$pw" "$user"; then
+        oc_die "写入配置失败：$(ocp_mieru_cfg)"
+    fi
+    ocp_mieru_write_start_script || oc_die "写入启动脚本失败：$(ocp_mieru_start_script)"
+    oc_ok "配置已写入：$(ocp_mieru_cfg)"
+
+    unit="$(oc_unit_name mieru)"
+    ocp_mieru_write_unit
+    svc_enable "$unit"
+    # 重装必须先 stop，否则仍在跑旧配置
+    svc_stop "$unit"
+    svc_start "$unit"
+    sleep 1
+    if ! svc_is_active "$unit"; then
+        oc_err "Mieru 守护进程未启动，最近日志："
+        svc_logs "$unit" 30
+        oc_die "服务未能启动；请检查端口 ${port} 是否被占用、$(ocp_mieru_cfg) 是否可读"
+    fi
+    if ! ocp_mieru_wait_running 30; then
+        oc_err "mita 守护进程已起，但代理未进入 RUNNING，最近日志："
+        svc_logs "$unit" 30
+        oc_die "代理启动失败（配置：$(ocp_mieru_cfg)，启动日志：${dir}/start.log）"
+    fi
+    oc_ok "服务已启动：${unit}（代理 RUNNING）"
+
+    # 6. 落库
+    db_set mieru port "$port"
+    db_set mieru password "$pw"
+    db_set mieru username "$user"
+    db_set mieru mtu 1400
+    db_set mieru ver "$OC_MIERU_VER"
+    db_set mieru created "$(os_now)"
+    db_mark_installed mieru
+    ip="$(net_primary_ip)"
+    [[ -n "$ip" ]] && db_setting ip "$ip"
+
+    # 客户端模板（拿不到公网 IP 就不写，稍后 regen 会补）
+    host="$(ocp_mieru_ip)"
+    if [[ -n "$host" ]]; then
+        ocp_mieru_write_client_config "$host" "$port" "$pw" "$user" "oneclick" >/dev/null 2>&1 || true
+    fi
+
+    # 7. 收尾
+    oc_ok "Mieru 安装完成"
+    if [[ "${OC_YES:-0}" == "1" ]]; then
+        proto_mieru_link
+        return 0
+    fi
+    oc_hr
+    oc_kv "协议" "Mieru（mita ${OC_MIERU_VER}）"
+    oc_kv "端口(TCP)" "${port}"
+    oc_kv "用户名" "${user}"
+    oc_kv "密码" "${pw}"
+    oc_kv "客户端模板" "$(ocp_mieru_client_cfg)"
+    oc_kv "服务状态" "$(proto_mieru_status | head -1)"
+    oc_hr
+    share_print_info mieru
+    oc_warn "Mieru 只有官方客户端 / mihomo / Loon 支持；Surge 与 sing-box 没有该协议"
+}
+
+proto_mieru_uninstall() {
+    local unit dir bin
+    oc_require_root
+    unit="$(oc_unit_name mieru)"
+    if ! db_is_installed mieru && [[ ! -f "$(svc_unit_path "$unit")" ]]; then
+        oc_warn "Mieru 未安装"
+        return 0
+    fi
+    oc_confirm "确认卸载 Mieru（停止服务并删除配置）？" y || {
+        oc_info "已取消"
+        return 0
+    }
+    svc_remove "$unit"
+    dir="$(ocp_mieru_dir)"
+    if [[ -n "$dir" && "$dir" == "${OC_ROOT}/"* && -d "$dir" ]]; then
+        rm -rf -- "$dir"
+    fi
+    # mita 只有本协议用，不留垃圾；卸载后想再用直接重装即可
+    bin="$(ocp_mieru_bin)"
+    if svc_bin_referenced "$bin"; then
+        oc_warn "检测到其他 systemd 服务仍在引用 $bin，保留不删"
+    else
+        rm -f -- "$bin"
+    fi
+    db_unmark_installed mieru
+    db_del mieru
+    oc_ok "Mieru 已卸载"
+}
+
+proto_mieru_status() {
+    local unit port pid
+    unit="$(oc_unit_name mieru)"
+    if ! db_is_installed mieru && [[ ! -f "$(svc_unit_path "$unit")" ]]; then
+        printf '未安装\n'
+        return 0
+    fi
+    port="$(db_get mieru port '-')"
+    if svc_is_active "$unit"; then
+        pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
+        if ocp_mieru_running; then
+            printf '运行中 pid=%s port=%s\n' "${pid:-0}" "$port"
+        else
+            # 守护进程在但代理 IDLE：最常见是配置文件被改坏或端口被抢
+            printf '已停止（守护进程在但代理未启动）pid=%s port=%s\n' "${pid:-0}" "$port"
+        fi
+        return 0
+    fi
+    if [[ "$(svc_status "$unit")" == "failed" ]]; then
+        printf '已停止（failed）\n'
+    else
+        printf '已停止\n'
+    fi
+}
+
+# 分享链接：官方 mierus:// 人类可读格式。
+# 注意该格式不带 socks5Port，官方客户端在全新设备上直接导入会要求补本地端口；
+# install 另写的 client.json 可直接导入。
+proto_mieru_link() {
+    local user pw port host name
+    user="$(db_get mieru username oneclick)"
+    pw="$(db_get mieru password "")"
+    port="$(db_get mieru port "")"
+    [[ -n "$pw" && -n "$port" ]] || return 1
+    host="$(ocp_mieru_host)" || return 1
+    # URI 的 authority 里 IPv6 必须加方括号（Clash/Loon 字段里则保持裸地址）
+    [[ "$host" == *:* ]] && host="[${host}]"
+    name="$(ocp_mieru_name)"
+    # 参数顺序与官方文档示例一致（handshake-mode/mtu/multiplexing/port/profile/protocol），
+    # 并且不加 #fragment：官方解析器只按 query 取值，profile 就是节点名。
+    printf 'mierus://%s:%s@%s?mtu=1400&multiplexing=MULTIPLEXING_LOW&port=%s&profile=%s&protocol=TCP\n' \
+        "$(ocp_mieru_pct "$user")" "$(ocp_mieru_pct "$pw")" "$host" "$port" "$name"
+}
+
+proto_mieru_regen() {
+    local unit port pw user host
+    oc_require_root
+    if ! db_is_installed mieru; then
+        oc_err "Mieru 未安装，无法重生成配置"
+        return 1
+    fi
+    port="$(db_get mieru port "")"
+    pw="$(db_get mieru password "")"
+    user="$(db_get mieru username oneclick)"
+
+    # regen 是可恢复操作：预期失败一律 oc_err + return 1，让菜单/CLI 拿到退出码
+    ocp_mieru_port_ok "$port" || { oc_err "数据库中的端口无效：${port:-空}"; return 1; }
+    port=$((10#$port))
+    [[ -n "$pw" ]] || { oc_err "数据库中的密码为空，请重新安装"; return 1; }
+    [[ ${#pw} -le 64 ]] || { oc_err "密码超过 64 字节上限，请换一个更短的凭据"; return 1; }
+
+    ocp_mieru_write_config "$port" "$pw" "$user" || {
+        oc_err "写入配置失败：$(ocp_mieru_cfg)"
+        return 1
+    }
+    unit="$(oc_unit_name mieru)"
+    ocp_mieru_write_start_script || { oc_err "写入启动脚本失败"; return 1; }
+    ocp_mieru_write_unit
+    svc_enable "$unit"
+    # 配置变了必须重启：mita 只在 start 时读配置，restart 会重新跑 ExecStartPost，
+    # 由它把代理拉回 RUNNING。
+    svc_restart "$unit"
+    sleep 1
+    if ! svc_is_active "$unit"; then
+        oc_err "重启后 mita 守护进程未运行，最近日志："
+        svc_logs "$unit" 30
+        return 1
+    fi
+    if ! ocp_mieru_wait_running 30; then
+        oc_err "重启后代理未进入 RUNNING，最近日志："
+        svc_logs "$unit" 30
+        return 1
+    fi
+    # 客户端模板跟着刷新（端口/密码可能变了）
+    host="$(ocp_mieru_ip)"
+    if [[ -n "$host" ]]; then
+        ocp_mieru_write_client_config "$host" "$port" "$pw" "$user" "oneclick" >/dev/null 2>&1 || true
+    fi
+    oc_ok "配置已重生成并重启：$(ocp_mieru_cfg)"
+}
+
+# mihomo 自 v1.19.0 起支持 mieru 出站（字段名以 mihomo 文档 Wiki 为准）
+proto_mieru_clash() {
+    local user pw port ip
+    user="$(db_get mieru username oneclick)"
+    pw="$(db_get mieru password "")"
+    port="$(db_get mieru port "")"
+    [[ -n "$pw" && -n "$port" ]] || return 1
+    ip="$(ocp_mieru_ip)"
+    [[ -n "$ip" ]] || return 1
+
+    printf '  - name: "%s"\n' "$(ocp_mieru_name)"
+    printf '    type: mieru\n'
+    printf '    server: "%s"\n' "$ip"
+    printf '    port: %s\n' "$port"
+    printf '    transport: TCP\n'
+    printf '    username: "%s"\n' "$user"
+    printf '    password: "%s"\n' "$pw"
+    printf '    multiplexing: MULTIPLEXING_LOW\n'
+}
+
+# Surge 没有 Mieru 协议（手册 policies 清单里没有该项），聚合渲染侧静默跳过
+proto_mieru_surge() {
+    oc_err "Surge 不支持 Mieru 协议；该节点请用官方客户端 / mihomo / Loon"
+    return 1
+}
+
+# sing-box 没有 Mieru 出站类型
+proto_mieru_singbox() {
+    oc_err "sing-box 不支持 Mieru 协议；该节点请用官方客户端 / mihomo / Loon"
+    return 1
+}
+
+# Loon 官方文档的 Mieru 节点格式：名称 = mieru,服务器,端口,"用户名","密码"
+proto_mieru_loon() {
+    local user pw port ip line
+    user="$(db_get mieru username oneclick)"
+    pw="$(db_get mieru password "")"
+    port="$(db_get mieru port "")"
+    [[ -n "$pw" && -n "$port" ]] || return 1
+    ip="$(ocp_mieru_ip)"
+    [[ -n "$ip" ]] || return 1
+    line="$(oc_loon_name mieru) = mieru,${ip},${port},\"${user}\",\"${pw}\""
+    printf '%s\n' "$line"
+}
+
+# 升级 mita。两道关卡：新二进制能否执行 → 重启后代理是否回到 RUNNING。
+proto_mieru_upgrade() {
+    local bin cfg unit asset tag digest tmp cur newver bak now
+    oc_require_root
+    [[ -n "${OC_ARCH:-}" ]] || os_detect
+    if ! db_is_installed mieru; then
+        oc_err "Mieru 未安装；请用 --install mieru"
+        return 1
+    fi
+    bin="$(ocp_mieru_bin)"
+    cfg="$(ocp_mieru_cfg)"
+    unit="$(oc_unit_name mieru)"
+    local was_active=0
+    svc_is_active "$unit" && was_active=1
+    local arch
+    arch="$(ocp_mieru_arch)" || { oc_err "当前架构 ${OC_ARCH} 无 mita 构建"; return 1; }
+
+    cur="$(ocp_mieru_bin_version || true)"
+    tag="$(dl_latest_tag enfein/mieru)"
+    [[ -n "$tag" ]] || { oc_err "取不到 mieru 最新版本号（网络或 API 限流）"; return 1; }
+    newver="${tag#v}"
+    if [[ -n "$cur" && "$cur" == "$newver" ]]; then
+        oc_ok "mita 已是最新：$cur"
+        return 0
+    fi
+    oc_info "mita：${cur:-未知} → ${newver}"
+
+    asset="mita_${newver}_linux_${arch}.tar.gz"
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-mita-up.XXXXXX")" || return 1
+    digest="$(dl_asset_digest enfein/mieru "$tag" "$asset")"
+    if ! dl_verify_fetch "https://github.com/enfein/mieru/releases/download/$tag/$asset" \
+            "$tmp/mita.tar.gz" none "$asset"; then
+        rm -rf "$tmp"; return 1
+    fi
+    [[ -n "$digest" ]] && { dl_verify_sha "$tmp/mita.tar.gz" "$digest" || { rm -rf "$tmp"; return 1; }; }
+    if ! dl_untar "$tmp/mita.tar.gz" "$tmp/x"; then
+        rm -rf "$tmp"; oc_err "mita 解压失败"; return 1
+    fi
+    local newbin
+    newbin="$(find "$tmp/x" -type f -name mita 2>/dev/null | head -1)"
+    if [[ -z "$newbin" || ! -f "$newbin" ]]; then
+        rm -rf "$tmp"; oc_err "压缩包内未找到 mita 可执行文件"; return 1
+    fi
+
+    bak="$(oc_upgrade_begin "$bin")" || { rm -rf "$tmp"; return 1; }
+    if ! oc_upgrade_install "$newbin" "$bin"; then
+        rm -rf "$tmp"; oc_upgrade_rollback "$bak" "$bin"; return 1
+    fi
+    rm -rf "$tmp"
+
+    # 关卡一：新二进制能跑起来（mita 没有离线配置校验子命令）
+    if ! "$bin" version >/dev/null 2>&1; then
+        oc_err "新版本 mita 无法执行，正在回滚"
+        oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
+        return 1
+    fi
+
+    # 关卡二：重启后代理回到 RUNNING（配置格式随版本变化会在这里暴露）
+    if ! oc_upgrade_service_restart "$unit" "$was_active"; then
+        oc_err "新版本 mita 启动失败，正在回滚："
+        svc_logs "$unit" 20 >&2
+        oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
+        oc_err "已回滚到 ${cur:-旧版本}"
+        return 1
+    fi
+    if [[ "$was_active" == "1" ]] && ! ocp_mieru_wait_running 20; then
+        oc_err "新版本代理未进入 RUNNING，正在回滚："
+        svc_logs "$unit" 20 >&2
+        oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
+        oc_err "已回滚到 ${cur:-旧版本}"
+        return 1
+    fi
+
+    oc_upgrade_commit "$bak"
+    db_set mieru ver "$newver"
+    now="$(ocp_mieru_bin_version || true)"
+    _oc_upgrade_report "mita" "$cur" "$now"
+    oc_ok "Mieru 内核已升级并重启"
+}
+
 # ===== src/99-menu.sh =====
 # 99-menu.sh —— 菜单装配 + CLI 入口 + main
 
@@ -6682,6 +7610,7 @@ _oc_short() {
         snell)         printf 'Snell' ;;
         ss_rust)       printf 'SS' ;;
         anytls)        printf 'AnyTLS' ;;
+        mieru)         printf 'Mieru' ;;
         *)             printf '%s' "$1" ;;
     esac
 }
@@ -6757,11 +7686,14 @@ menu_manage() {
 
     while true; do
         local c
-        c="$(oc_menu "$(oc_title_of "$k") 管理" \
-            "状态与日志" \
+        local -a acts=("状态与日志" \
             "启动" "停止" "重启" \
             "改端口" "换凭据" "重生成" \
-            "配置信息" "二维码" "删除")" || return 0
+            "配置信息" "二维码")
+        # Snell 服务端有 dns-ip-preference 开关（客户端没有），单独给一个入口
+        [[ "$k" == "snell" ]] && acts+=("DNS 解析偏好")
+        acts+=("删除")
+        c="$(oc_menu "$(oc_title_of "$k") 管理" "${acts[@]}")" || return 0
         case "$c" in
             0) return 0 ;;
             1) oc_title "$(oc_title_of "$k") 状态"
@@ -6779,9 +7711,46 @@ menu_manage() {
             7) oc_call "$k" regen && oc_ok "配置已重生成并重启" || oc_err "重生成失败"; oc_pause ;;
             8) share_print_info "$k"; oc_pause ;;
             9) oc_call "$k" link | head -1 | while read -r l; do share_qr "$l"; done; oc_pause ;;
-            10) _menu_delete "$k" && return 0 ;;
+            10) if [[ "$k" == "snell" ]]; then
+                    _menu_snell_dns
+                else
+                    _menu_delete "$k" && return 0
+                fi ;;
+            11) [[ "$k" == "snell" ]] && { _menu_delete "$k" && return 0; } ;;
         esac
     done
+}
+
+# Snell 服务端的 dns-ip-preference：解析目标域名时用哪种地址族。
+# 服务器没有 IPv6 出口时，默认策略可能先试 AAAA 白等一个超时，选 ipv4-only 可省掉这一跳。
+_menu_snell_dns() {
+    local cur sel new
+    cur="$(ocp_snell_dns)"
+    oc_title "Snell DNS 解析偏好"
+    printf '  当前：%s\n' "$cur"
+    printf '  %b服务器 IPv6 出口不通时选 ipv4-only，可省掉一次 AAAA 连接超时%b\n\n' "$C_DIM" "$C_N"
+    sel="$(oc_menu "选择 DNS 解析偏好" \
+        "default（Surge 默认，跟随目标）" \
+        "prefer-ipv4（优先 A 记录）" \
+        "prefer-ipv6（优先 AAAA 记录）" \
+        "ipv4-only（只解析 A）" \
+        "ipv6-only（只解析 AAAA）")" || return 0
+    case "$sel" in
+        1) new="default" ;;
+        2) new="prefer-ipv4" ;;
+        3) new="prefer-ipv6" ;;
+        4) new="ipv4-only" ;;
+        5) new="ipv6-only" ;;
+        *) return 0 ;;
+    esac
+    [[ "$new" == "$cur" ]] && { oc_info "取值未变（$cur）"; return 0; }
+    db_set snell dns "$new"
+    if oc_call snell regen; then
+        oc_ok "已切换为 ${new}，配置已重写并重启"
+    else
+        db_set snell dns "$cur"
+        oc_err "重生成失败，已退回 ${cur}"
+    fi
 }
 
 _menu_change_port() {
@@ -7149,7 +8118,7 @@ oc_self_update() {
 
 # 内核版本一览 + 升级入口
 _up_kernels() {
-    local -a bins=(xray hysteria snell-server ssserver shadow-tls sing-box)
+    local -a bins=(xray hysteria snell-server ssserver shadow-tls sing-box mita)
     local b v p
     oc_title "内核版本"
     for b in "${bins[@]}"; do
@@ -7335,12 +8304,16 @@ OneClick 一键多协议代理安装器
   oneclick                                    交互菜单
   oneclick --install <key> [--port N] [--domain D] [--sni S] [--cert-mode M] [--yes]
   oneclick --install ss_rust [--method chacha20-ietf-poly1305]   老客户端兼容加密方式
+  oneclick --install vless_reality --transport tcp|xhttp     选择传输方式（默认 tcp=TCP+Vision）
   oneclick --uninstall <key> [--yes]
   oneclick --regen <key>
   oneclick --upgrade <key|all>                 升级已装协议的内核（备份/自检/失败回滚）
   oneclick --upgrade snell --kernel-version X.Y.Z  snell 无版本接口，需显式指定
   oneclick --install snell --snell-version 5|6    选择 Snell 大版本（v5=QUIC 需 TCP+UDP，v6=纯 TCP）
   oneclick --upgrade snell --snell-version 5|6    切换 Snell 大版本
+  oneclick --install snell --snell-dns PREF       Snell 的 DNS 解析偏好：
+                                                 default | prefer-ipv4 | prefer-ipv6 |
+                                                 ipv4-only | ipv6-only
   oneclick --link <key> [--format uri|clash|surge|loon|singbox|qr]
   oneclick --status [--format json]
   oneclick --list
@@ -7351,7 +8324,7 @@ OneClick 一键多协议代理安装器
   oneclick --purge                             彻底卸载（协议+内核+配置+残留）
   oneclick --version | --help
 
-协议 key：vless_reality  hysteria2  snell  ss_rust  anytls
+协议 key：vless_reality  hysteria2  snell  ss_rust  anytls  mieru
 EOF
 }
 
@@ -7372,6 +8345,8 @@ oc_parse_args() {
             --format) [[ -n "${2:-}" ]] || oc_die "--format 需要值"; OC_ARG_FORMAT="$2"; shift 2 ;;
             --kernel-version) [[ -n "${2:-}" ]] || oc_die "--kernel-version 需要版本号"; OC_ARG_VERSION="$2"; shift 2 ;;
             --snell-version) [[ -n "${2:-}" ]] || oc_die "--snell-version 需要 5 或 6"; OC_ARG_SNELL_MAJOR="$2"; shift 2 ;;
+            --snell-dns) [[ -n "${2:-}" ]] || oc_die "--snell-dns 需要 dns-ip-preference 的取值"; OC_ARG_SNELL_DNS="$2"; shift 2 ;;
+            --transport) [[ -n "${2:-}" ]] || oc_die "--transport 需要 tcp 或 xhttp"; OC_ARG_TRANSPORT="$2"; shift 2 ;;
             -y|--yes) OC_YES=1; shift ;;
             *) oc_die "未知参数：$1（--help 查看用法）" ;;
         esac

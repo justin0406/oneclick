@@ -120,7 +120,9 @@ net_port_in_use() {
         if [[ "$proto" == "udp" ]]; then
             ss -lun 2>/dev/null | awk -v p=":$port" '$4 ~ (p "$") { f = 1 } END { exit !f }'
         else
-            ss -ltn 2>/dev/null | awk -v p=":$port" '$4 ~ (p "$") { f = 1 } END { exit !f }'
+            # -tan 而不是 -ltn：TIME_WAIT / FIN_WAIT 这类非监听套接字同样会让 bind 失败，
+            # 只看 LISTEN 会把这种端口当空闲，安装后立刻 EADDRINUSE。
+            ss -tan 2>/dev/null | awk -v p=":$port" '$4 ~ (p "$") { f = 1 } END { exit !f }'
         fi
         return
     fi
@@ -128,7 +130,7 @@ net_port_in_use() {
         if [[ "$proto" == "udp" ]]; then
             netstat -lnu 2>/dev/null | awk -v p=":$port" '$4 ~ (p "$") { f = 1 } END { exit !f }'
         else
-            netstat -lnt 2>/dev/null | awk -v p=":$port" '$4 ~ (p "$") { f = 1 } END { exit !f }'
+            netstat -tan 2>/dev/null | awk -v p=":$port" '$4 ~ (p "$") { f = 1 } END { exit !f }'
         fi
         return
     fi
@@ -136,16 +138,35 @@ net_port_in_use() {
 }
 
 # net_port_random：在 OC_PORT_MIN..OC_PORT_MAX 内随机挑一个 tcp/udp 都空闲的端口
+# 内核临时端口段（Linux 出站连接会从这里随机占端口）。随机挑监听端口时必须避开，
+# 否则服务 bind 时可能正好撞上别人正在用的临时端口——表现为"装完随机起不来"，
+# 而且这种失败不可复现。读不到（macOS / 受限容器）就输出空，调用方跳过排除。
+_net_ephemeral_range() {
+    local low high
+    [[ -r /proc/sys/net/ipv4/ip_local_port_range ]] || return 0
+    read -r low high < /proc/sys/net/ipv4/ip_local_port_range 2>/dev/null || return 0
+    [[ "$low" =~ ^[0-9]+$ && "$high" =~ ^[0-9]+$ ]] || return 0
+    printf '%s %s' "$low" "$high"
+}
+
 net_port_random() {
     local min="${OC_PORT_MIN:-20000}" max="${OC_PORT_MAX:-60000}"
-    local i p span
+    local i p span low high attempt
     span=$((max - min + 1))
-    for ((i = 0; i < 50; i++)); do
-        p=$(( (RANDOM * 32768 + RANDOM) % span + min ))
-        if ! net_port_in_use "$p" tcp && ! net_port_in_use "$p" udp; then
-            printf '%s' "$p"
-            return 0
-        fi
+    read -r low high <<< "$(_net_ephemeral_range)"
+    # 两轮：第一轮避开临时端口段，第二轮（回退）不再排除——端口区间被临时段整段
+    # 覆盖的机器上宁可冒小概率冲突，也不能直接报"找不到端口"。
+    for attempt in 1 2; do
+        for ((i = 0; i < 50; i++)); do
+            p=$(( (RANDOM * 32768 + RANDOM) % span + min ))
+            if [[ "$attempt" -eq 1 && -n "$low" && "$p" -ge "$low" && "$p" -le "$high" ]]; then
+                continue
+            fi
+            if ! net_port_in_use "$p" tcp && ! net_port_in_use "$p" udp; then
+                printf '%s' "$p"
+                return 0
+            fi
+        done
     done
     return 1
 }

@@ -43,6 +43,7 @@ _oc_short() {
         snell)         printf 'Snell' ;;
         ss_rust)       printf 'SS' ;;
         anytls)        printf 'AnyTLS' ;;
+        mieru)         printf 'Mieru' ;;
         *)             printf '%s' "$1" ;;
     esac
 }
@@ -118,11 +119,14 @@ menu_manage() {
 
     while true; do
         local c
-        c="$(oc_menu "$(oc_title_of "$k") 管理" \
-            "状态与日志" \
+        local -a acts=("状态与日志" \
             "启动" "停止" "重启" \
             "改端口" "换凭据" "重生成" \
-            "配置信息" "二维码" "删除")" || return 0
+            "配置信息" "二维码")
+        # Snell 服务端有 dns-ip-preference 开关（客户端没有），单独给一个入口
+        [[ "$k" == "snell" ]] && acts+=("DNS 解析偏好")
+        acts+=("删除")
+        c="$(oc_menu "$(oc_title_of "$k") 管理" "${acts[@]}")" || return 0
         case "$c" in
             0) return 0 ;;
             1) oc_title "$(oc_title_of "$k") 状态"
@@ -140,9 +144,46 @@ menu_manage() {
             7) oc_call "$k" regen && oc_ok "配置已重生成并重启" || oc_err "重生成失败"; oc_pause ;;
             8) share_print_info "$k"; oc_pause ;;
             9) oc_call "$k" link | head -1 | while read -r l; do share_qr "$l"; done; oc_pause ;;
-            10) _menu_delete "$k" && return 0 ;;
+            10) if [[ "$k" == "snell" ]]; then
+                    _menu_snell_dns
+                else
+                    _menu_delete "$k" && return 0
+                fi ;;
+            11) [[ "$k" == "snell" ]] && { _menu_delete "$k" && return 0; } ;;
         esac
     done
+}
+
+# Snell 服务端的 dns-ip-preference：解析目标域名时用哪种地址族。
+# 服务器没有 IPv6 出口时，默认策略可能先试 AAAA 白等一个超时，选 ipv4-only 可省掉这一跳。
+_menu_snell_dns() {
+    local cur sel new
+    cur="$(ocp_snell_dns)"
+    oc_title "Snell DNS 解析偏好"
+    printf '  当前：%s\n' "$cur"
+    printf '  %b服务器 IPv6 出口不通时选 ipv4-only，可省掉一次 AAAA 连接超时%b\n\n' "$C_DIM" "$C_N"
+    sel="$(oc_menu "选择 DNS 解析偏好" \
+        "default（Surge 默认，跟随目标）" \
+        "prefer-ipv4（优先 A 记录）" \
+        "prefer-ipv6（优先 AAAA 记录）" \
+        "ipv4-only（只解析 A）" \
+        "ipv6-only（只解析 AAAA）")" || return 0
+    case "$sel" in
+        1) new="default" ;;
+        2) new="prefer-ipv4" ;;
+        3) new="prefer-ipv6" ;;
+        4) new="ipv4-only" ;;
+        5) new="ipv6-only" ;;
+        *) return 0 ;;
+    esac
+    [[ "$new" == "$cur" ]] && { oc_info "取值未变（$cur）"; return 0; }
+    db_set snell dns "$new"
+    if oc_call snell regen; then
+        oc_ok "已切换为 ${new}，配置已重写并重启"
+    else
+        db_set snell dns "$cur"
+        oc_err "重生成失败，已退回 ${cur}"
+    fi
 }
 
 _menu_change_port() {
@@ -510,7 +551,7 @@ oc_self_update() {
 
 # 内核版本一览 + 升级入口
 _up_kernels() {
-    local -a bins=(xray hysteria snell-server ssserver shadow-tls sing-box)
+    local -a bins=(xray hysteria snell-server ssserver shadow-tls sing-box mita)
     local b v p
     oc_title "内核版本"
     for b in "${bins[@]}"; do
@@ -696,12 +737,16 @@ OneClick 一键多协议代理安装器
   oneclick                                    交互菜单
   oneclick --install <key> [--port N] [--domain D] [--sni S] [--cert-mode M] [--yes]
   oneclick --install ss_rust [--method chacha20-ietf-poly1305]   老客户端兼容加密方式
+  oneclick --install vless_reality --transport tcp|xhttp     选择传输方式（默认 tcp=TCP+Vision）
   oneclick --uninstall <key> [--yes]
   oneclick --regen <key>
   oneclick --upgrade <key|all>                 升级已装协议的内核（备份/自检/失败回滚）
   oneclick --upgrade snell --kernel-version X.Y.Z  snell 无版本接口，需显式指定
   oneclick --install snell --snell-version 5|6    选择 Snell 大版本（v5=QUIC 需 TCP+UDP，v6=纯 TCP）
   oneclick --upgrade snell --snell-version 5|6    切换 Snell 大版本
+  oneclick --install snell --snell-dns PREF       Snell 的 DNS 解析偏好：
+                                                 default | prefer-ipv4 | prefer-ipv6 |
+                                                 ipv4-only | ipv6-only
   oneclick --link <key> [--format uri|clash|surge|loon|singbox|qr]
   oneclick --status [--format json]
   oneclick --list
@@ -712,7 +757,7 @@ OneClick 一键多协议代理安装器
   oneclick --purge                             彻底卸载（协议+内核+配置+残留）
   oneclick --version | --help
 
-协议 key：vless_reality  hysteria2  snell  ss_rust  anytls
+协议 key：vless_reality  hysteria2  snell  ss_rust  anytls  mieru
 EOF
 }
 
@@ -733,6 +778,8 @@ oc_parse_args() {
             --format) [[ -n "${2:-}" ]] || oc_die "--format 需要值"; OC_ARG_FORMAT="$2"; shift 2 ;;
             --kernel-version) [[ -n "${2:-}" ]] || oc_die "--kernel-version 需要版本号"; OC_ARG_VERSION="$2"; shift 2 ;;
             --snell-version) [[ -n "${2:-}" ]] || oc_die "--snell-version 需要 5 或 6"; OC_ARG_SNELL_MAJOR="$2"; shift 2 ;;
+            --snell-dns) [[ -n "${2:-}" ]] || oc_die "--snell-dns 需要 dns-ip-preference 的取值"; OC_ARG_SNELL_DNS="$2"; shift 2 ;;
+            --transport) [[ -n "${2:-}" ]] || oc_die "--transport 需要 tcp 或 xhttp"; OC_ARG_TRANSPORT="$2"; shift 2 ;;
             -y|--yes) OC_YES=1; shift ;;
             *) oc_die "未知参数：$1（--help 查看用法）" ;;
         esac

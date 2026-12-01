@@ -642,6 +642,54 @@ EOS
     if grep -q '^obfs' "$cfg"; then echo "v6 不该写 obfs"; return 1; fi
 }
 
+@test "snell_listen_is_dual_stack_only_when_ipv6_ready" {
+    # 订阅会按双栈渲染 Snell 节点；服务端只听 0.0.0.0 的话 IPv6 节点是坏的。
+    local dir="${BATS_TEST_TMPDIR}/sn6ds"
+    mkdir -p "$dir"
+    OC_ROOT="$dir"
+    oc_ipv6_ready() { return 0; }
+    ocp_snell_write_config 23456 testpsk1234567890 6 || { echo "写配置失败"; return 1; }
+    local cfg="$dir/snell/snell-server.conf"
+    grep -qxF 'listen = 0.0.0.0:23456,[::]:23456' "$cfg" ||
+        { echo "双栈 listen 未写入：$(grep '^listen' "$cfg")"; return 1; }
+    [ "$(ocp_snell_cfg_port "$cfg")" = "23456" ] ||
+        { echo "双栈配置端口解析错误：$(ocp_snell_cfg_port "$cfg")"; return 1; }
+}
+
+@test "snell_listen_is_ipv4_only_without_ipv6_stack" {
+    local dir="${BATS_TEST_TMPDIR}/sn4"
+    mkdir -p "$dir"
+    OC_ROOT="$dir"
+    oc_ipv6_ready() { return 1; }
+    ocp_snell_write_config 23457 testpsk1234567890 6
+    local cfg="$dir/snell/snell-server.conf"
+    grep -qxF 'listen = 0.0.0.0:23457' "$cfg" ||
+        { echo "无 IPv6 栈时不该写 [::]：$(grep '^listen' "$cfg")"; return 1; }
+    if grep -q '\[::\]' "$cfg"; then echo "不该出现 [::]"; return 1; fi
+}
+
+@test "net_port_random_skips_ephemeral_range" {
+    # 内核临时端口段内的端口不能当监听端口用（出站连接随时会占）
+    _net_ephemeral_range() { printf '30000 30001'; }
+    net_port_in_use() { return 1; }
+    OC_PORT_MIN=30000 OC_PORT_MAX=30002
+    run net_port_random
+    [ "$status" -eq 0 ] && [ "$output" = "30002" ] ||
+        { echo "应跳过临时端口段只剩 30002，实际：$output"; return 1; }
+}
+
+@test "net_port_in_use_counts_tcp_time_wait" {
+    # 真实 ss -tan 的列：State Recv-Q Send-Q Local Peer（$4 就是本地地址）
+    ss() {
+        printf 'State Recv-Q Send-Q Local Address:Port Peer Address:Port\n'
+        printf 'TIME-WAIT 0 0 127.0.0.1:41234 1.1.1.1:80\n'
+    }
+    run net_port_in_use 41234 tcp
+    [ "$status" -eq 0 ] || { echo "TIME_WAIT 端口应判为占用（bind 会失败）"; return 1; }
+    run net_port_in_use 41235 tcp
+    [ "$status" -ne 0 ] || { echo "空闲端口不该判占用"; return 1; }
+}
+
 @test "snell_singbox_rejects_v5" {
     # sing-box 的 snell outbound 只支持 v4/v6，v5 必须明确报错
     write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4"},
@@ -1193,4 +1241,281 @@ EOS
     local query="${output#*\?}"; query="${query%%#*}"
     [[ "&$query&" == *"&support-x25519mlkem768=true&"* ]] || {
         echo "参数不在 query 段：$query"; return 1; }
+}
+
+# ---------- VLESS XHTTP 传输 ----------
+# Xray >= v24.10.31 才有 xhttp；XHTTP 下 flow 必须为空（Vision 只对 RAW/TCP 生效），
+# 服务端字段名是 xhttpSettings。老状态库没有 transport 字段时必须继续按 tcp 渲染。
+
+write_db_vless() {
+    local extra="${1:-}"
+    write_db "{\"installed\":[\"vless_reality\"],\"settings\":{\"ip\":\"1.2.3.4\"},
+      \"vless_reality\":{\"port\":\"443\",\"uuid\":\"11111111-2222-3333-4444-555555555555\",
+      \"server_name\":\"www.microsoft.com\",\"short_id\":\"5ae06551\",
+      \"public_key\":\"qxnmPvI1Ku9BIZhNhZZS14F-jfrdz_URYf80AoruNEA\"${extra}}}"
+}
+
+@test "vless_cfg_tcp_default_keeps_vision" {
+    local out="${BATS_TEST_TMPDIR}/config.json"
+    run ocp_vless_reality_cfg_write 443 uuuu priv www.microsoft.com 5ae06551 www.microsoft.com:443 tcp "" "$out"
+    [ "$status" -eq 0 ] || { echo "写配置失败：$output"; return 1; }
+    jq -e '.inbounds[0].streamSettings.network == "tcp"' "$out" >/dev/null || { echo "network 不是 tcp"; return 1; }
+    jq -e '.inbounds[0].settings.clients[0].flow == "xtls-rprx-vision"' "$out" >/dev/null || {
+        echo "TCP 下缺 Vision flow"; return 1; }
+    jq -e '.inbounds[0].streamSettings.xhttpSettings == null' "$out" >/dev/null || {
+        echo "TCP 配置里混进了 xhttpSettings"; return 1; }
+}
+
+@test "vless_cfg_xhttp_uses_xhttp_settings_without_flow" {
+    local out="${BATS_TEST_TMPDIR}/config.json"
+    run ocp_vless_reality_cfg_write 443 uuuu priv www.microsoft.com 5ae06551 www.microsoft.com:443 xhttp /abcd1234 "$out"
+    [ "$status" -eq 0 ] || { echo "写配置失败：$output"; return 1; }
+    jq -e '.inbounds[0].streamSettings.network == "xhttp"' "$out" >/dev/null || { echo "network 不是 xhttp"; return 1; }
+    jq -e '.inbounds[0].streamSettings.xhttpSettings.path == "/abcd1234"' "$out" >/dev/null || {
+        echo "xhttpSettings.path 不对"; return 1; }
+    jq -e '.inbounds[0].streamSettings.xhttpSettings.mode == "auto"' "$out" >/dev/null || {
+        echo "xhttpSettings.mode 不是 auto"; return 1; }
+    # REALITY 与 xhttp 必须共存
+    jq -e '.inbounds[0].streamSettings.security == "reality"' "$out" >/dev/null || { echo "丢了 REALITY"; return 1; }
+    jq -e '.inbounds[0].settings.clients[0].flow == ""' "$out" >/dev/null || {
+        echo "XHTTP 下 flow 必须为空串"; return 1; }
+}
+
+@test "vless_xhttp_link_carries_type_path_mode" {
+    write_db_vless ',"transport":"xhttp","xhttp_path":"/abcd1234"'
+    run proto_vless_reality_link
+    [ "$status" -eq 0 ] || { echo "生成失败"; return 1; }
+    [[ "$output" == *"type=xhttp"* ]] || { echo "缺 type=xhttp：$output"; return 1; }
+    [[ "$output" == *"path=%2Fabcd1234"* ]] || { echo "path 未按百分号编码：$output"; return 1; }
+    [[ "$output" == *"mode=auto"* ]] || { echo "缺 mode=auto：$output"; return 1; }
+    [[ "$output" != *"flow="* ]] || { echo "XHTTP 链接不该带 flow：$output"; return 1; }
+}
+
+@test "vless_legacy_db_without_transport_stays_tcp" {
+    write_db_vless ''
+    run proto_vless_reality_link
+    [ "$status" -eq 0 ] || { echo "生成失败"; return 1; }
+    [[ "$output" == *"type=tcp"* ]] || { echo "老库应回落 tcp：$output"; return 1; }
+    [[ "$output" == *"flow=xtls-rprx-vision"* ]] || { echo "老库缺 Vision flow：$output"; return 1; }
+}
+
+@test "vless_xhttp_clash_uses_network_and_xhttp_opts" {
+    write_db_vless ',"transport":"xhttp","xhttp_path":"/abcd1234"'
+    run proto_vless_reality_clash
+    [ "$status" -eq 0 ] || { echo "生成失败"; return 1; }
+    grep -qx '    network: xhttp' <<< "$output" || { echo "缺 network: xhttp"; return 1; }
+    grep -qx '    xhttp-opts:' <<< "$output" || { echo "缺 xhttp-opts 段"; return 1; }
+    grep -qx '      path: /abcd1234' <<< "$output" || { echo "xhttp-opts.path 不对"; return 1; }
+    grep -qx '      mode: auto' <<< "$output" || { echo "xhttp-opts.mode 不对"; return 1; }
+    [[ "$output" != *"flow: xtls-rprx-vision"* ]] || { echo "XHTTP 节点不该带 flow"; return 1; }
+}
+
+@test "vless_xhttp_surge_uses_xhttp_params_without_flow" {
+    write_db_vless ',"transport":"xhttp","xhttp_path":"/abcd1234"'
+    run proto_vless_reality_surge
+    [ "$status" -eq 0 ] || { echo "生成失败"; return 1; }
+    [[ "$output" == *"xhttp=true"* ]] || { echo "缺 xhttp=true：$output"; return 1; }
+    [[ "$output" == *"xhttp-path=/abcd1234"* ]] || { echo "缺 xhttp-path：$output"; return 1; }
+    [[ "$output" == *"reality-public-key="* ]] || { echo "缺 REALITY 公钥"; return 1; }
+    [[ "$output" != *"flow="* ]] || { echo "XHTTP 行不该带 flow"; return 1; }
+}
+
+@test "vless_xhttp_loon_uses_transport_and_h2" {
+    write_db_vless ',"transport":"xhttp","xhttp_path":"/abcd1234"'
+    run proto_vless_reality_loon
+    [ "$status" -eq 0 ] || { echo "生成失败"; return 1; }
+    [[ "$output" == *"transport=xhttp"* ]] || { echo "缺 transport=xhttp：$output"; return 1; }
+    [[ "$output" == *"path=/abcd1234"* ]] || { echo "缺 path"; return 1; }
+    [[ "$output" == *"alpn=h2"* ]] || { echo "REALITY 下 alpn 必须是 h2"; return 1; }
+    [[ "$output" != *"flow="* ]] || { echo "XHTTP 行不该带 flow"; return 1; }
+}
+
+@test "vless_xhttp_singbox_reports_unsupported" {
+    write_db_vless ',"transport":"xhttp","xhttp_path":"/abcd1234"'
+    run proto_vless_reality_singbox
+    [ "$status" -ne 0 ] || { echo "sing-box 没有 xhttp，应该报不支持"; return 1; }
+    [[ "$output" == *"不支持 XHTTP"* ]] || { echo "错误信息没说明原因：$output"; return 1; }
+}
+
+# ---------- Mieru（mita） ----------
+# 契约：单 TCP 端口、无证书；服务端配置是 JSON，必须带 portBindings/users；
+# Surge 与 sing-box 没有该协议，渲染函数要明确报不支持而不是产出坏节点。
+
+@test "mieru_meta_reports_tcp_only_and_no_cert" {
+    run proto_mieru_meta
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"udp=no"* ]] || { echo "meta 未标注 udp=no：$output"; return 1; }
+    [[ "$output" == *"cert=no"* ]] || { echo "meta 未标注 cert=no：$output"; return 1; }
+    [[ "$output" == *"title=Mieru"* ]] || { echo "title 不对：$output"; return 1; }
+}
+
+@test "mieru_config_schema_matches_mita" {
+    run ocp_mieru_write_config 2090 deadbeef oneclick
+    [ "$status" -eq 0 ] || { echo "写配置失败"; return 1; }
+    local f="${OC_ROOT}/mieru/server_config.json"
+    [ -f "$f" ] || { echo "配置文件不存在：$f"; return 1; }
+    jq -e '.portBindings[0].port == 2090' "$f" >/dev/null || { echo "portBindings.port 不对"; return 1; }
+    jq -e '.portBindings[0].protocol == "TCP"' "$f" >/dev/null || { echo "protocol 必须是 TCP"; return 1; }
+    jq -e '.users[0].name == "oneclick" and .users[0].password == "deadbeef"' "$f" >/dev/null || {
+        echo "users 字段不对"; return 1; }
+    jq -e '.mtu == 1400' "$f" >/dev/null || { echo "缺 mtu 默认值"; return 1; }
+    # 权限必须是 600，密码明文在文件里
+    local mode; mode="$(perl -e 'printf "%04o", (stat(shift))[2] & 07777' "$f")"
+    [ "$mode" = "0600" ] || { echo "配置文件权限是 $mode，应为 0600"; return 1; }
+}
+
+@test "mieru_sha_table_covers_pinned_version" {
+    declare -A want=([amd64]="mita_${OC_MIERU_VER}_linux_amd64.tar.gz"
+                     [arm64]="mita_${OC_MIERU_VER}_linux_arm64.tar.gz")
+    local arch key
+    for arch in "${!want[@]}"; do
+        key="${want[$arch]}"
+        [ -n "${OC_MIERU_SHA256[$key]:-}" ] || { echo "缺 $key 的 SHA256"; return 1; }
+    done
+}
+
+@test "mieru_arch_rejects_unsupported_platforms" {
+    OC_ARCH=armv7l; run ocp_mieru_arch
+    [ "$status" -ne 0 ] || { echo "armv7l 不该被接受"; return 1; }
+    OC_ARCH=amd64; run ocp_mieru_arch
+    [ "$output" = "amd64" ] || { echo "amd64 映射错误：$output"; return 1; }
+}
+
+@test "mieru_link_is_official_mierus_scheme" {
+    write_db '{"installed":["mieru"],"settings":{"ip":"1.2.3.4"},
+      "mieru":{"port":"2090","password":"deadbeef","username":"oneclick"}}'
+    run proto_mieru_link
+    [ "$status" -eq 0 ] || { echo "生成失败"; return 1; }
+    [[ "$output" == mierus://oneclick:deadbeef@1.2.3.4* ]] || { echo "链接格式不对：$output"; return 1; }
+    [[ "$output" == *"port=2090"* ]] || { echo "缺 port 参数"; return 1; }
+    [[ "$output" == *"protocol=TCP"* ]] || { echo "缺 protocol 参数"; return 1; }
+    [[ "$output" == *"profile=Mieru"* ]] || { echo "缺 profile 参数"; return 1; }
+    [[ "$output" != *"#"* ]] || { echo "不该带 fragment（官方解析器只读 query）"; return 1; }
+}
+
+@test "mieru_clash_node_uses_mihomo_fields" {
+    write_db '{"installed":["mieru"],"settings":{"ip":"1.2.3.4"},
+      "mieru":{"port":"2090","password":"deadbeef","username":"oneclick"}}'
+    run proto_mieru_clash
+    [ "$status" -eq 0 ] || { echo "生成失败"; return 1; }
+    grep -qx '    type: mieru' <<< "$output" || { echo "缺 type: mieru"; return 1; }
+    grep -qx '    transport: TCP' <<< "$output" || { echo "缺 transport"; return 1; }
+    grep -qx '    username: "oneclick"' <<< "$output" || { echo "缺 username"; return 1; }
+    grep -qx '    password: "deadbeef"' <<< "$output" || { echo "缺 password"; return 1; }
+}
+
+@test "mieru_loon_line_matches_official_format" {
+    write_db '{"installed":["mieru"],"settings":{"ip":"1.2.3.4"},
+      "mieru":{"port":"2090","password":"deadbeef","username":"oneclick"}}'
+    run proto_mieru_loon
+    [ "$status" -eq 0 ] || { echo "生成失败"; return 1; }
+    [ "$output" = 'Mieru = mieru,1.2.3.4,2090,"oneclick","deadbeef"' ] || {
+        echo "Loon 行与官方格式不符：$output"; return 1; }
+}
+
+@test "mieru_surge_and_singbox_report_unsupported" {
+    write_db '{"installed":["mieru"],"settings":{"ip":"1.2.3.4"},
+      "mieru":{"port":"2090","password":"deadbeef","username":"oneclick"}}'
+    run proto_mieru_surge
+    [ "$status" -ne 0 ] || { echo "Surge 侧应报不支持"; return 1; }
+    run proto_mieru_singbox
+    [ "$status" -ne 0 ] || { echo "sing-box 侧应报不支持"; return 1; }
+}
+
+@test "share_skips_formats_the_client_lacks" {
+    run _share_unsupported mieru surge
+    [ "$status" -eq 0 ] || { echo "mieru/surge 应跳过"; return 1; }
+    run _share_unsupported snell loon
+    [ "$status" -eq 0 ] || { echo "snell/loon 应跳过"; return 1; }
+    write_db '{"installed":["vless_reality"],"vless_reality":{"transport":"xhttp"}}'
+    run _share_unsupported vless_reality singbox
+    [ "$status" -eq 0 ] || { echo "xhttp/singbox 应跳过"; return 1; }
+    write_db '{"installed":["vless_reality"],"vless_reality":{"transport":"tcp"}}'
+    run _share_unsupported vless_reality singbox
+    [ "$status" -ne 0 ] || { echo "tcp/singbox 不该跳过"; return 1; }
+}
+
+@test "mieru_unit_starts_proxy_and_skips_uds_hardening" {
+    local captured="${BATS_TEST_TMPDIR}/unit_args"
+    svc_create() { printf '%s\n' "$@" > "$captured"; }
+    run ocp_mieru_write_unit
+    [ "$status" -eq 0 ] || { echo "写 unit 失败"; return 1; }
+    grep -qF 'Environment=MITA_CONFIG_JSON_FILE=' "$captured" || { echo "缺配置文件环境变量"; return 1; }
+    grep -qF 'Environment=MITA_INSECURE_UDS=1' "$captured" || {
+        echo "缺 MITA_INSECURE_UDS=1（否则无 mita 用户时启动即 fatal）"; return 1; }
+    grep -qF 'StateDirectory=mita' "$captured" || {
+        echo "缺 StateDirectory=mita（流量统计落盘目录）"; return 1; }
+    grep -qF 'RuntimeDirectoryMode=0700' "$captured" || {
+        echo "缺 RuntimeDirectoryMode=0700"; return 1; }
+    grep -qF 'RuntimeDirectory=mita' "$captured" || { echo "缺 RuntimeDirectory（UDS 目录）"; return 1; }
+    grep -qF 'UMask=0077' "$captured" || { echo "缺 UMask=0077（收紧 socket 权限）"; return 1; }
+    grep -qF 'ExecStartPost=' "$captured" || { echo "缺 ExecStartPost（mita run 不会自启代理）"; return 1; }
+}
+
+@test "mieru_start_script_starts_proxy_and_waits_running" {
+    run ocp_mieru_write_start_script
+    [ "$status" -eq 0 ] || { echo "写脚本失败"; return 1; }
+    local f="${OC_ROOT}/mieru/start-proxy.sh"
+    [ -x "$f" ] || { echo "启动脚本不存在或不可执行：$f"; return 1; }
+    grep -qF 'MITA_CONFIG_JSON_FILE=' "$f" || { echo "脚本未导出配置路径"; return 1; }
+    grep -qF '"$BIN" status 2>&1 | grep -q RUNNING' "$f" || { echo "脚本未检查 RUNNING"; return 1; }
+    grep -qF '"$BIN" start' "$f" || { echo "脚本未调用 start"; return 1; }
+    grep -qF "BIN='" "$f" || { echo "脚本未固化二进制路径"; return 1; }
+}
+
+@test "vless_xhttp_requires_recent_xray" {
+    # 安装分支必须挡一次：Xray < 24.10.31 没有 xhttp 传输
+    local body; body="$(declare -f proto_vless_reality_install)"
+    grep -qF 'oc_version_gt 24.10.31' <<< "$body" || { echo "安装流程缺 Xray 版本门槛"; return 1; }
+    local rbody; rbody="$(declare -f proto_vless_reality_regen)"
+    grep -qF 'oc_version_gt 24.10.31' <<< "$rbody" || { echo "regen 缺 Xray 版本门槛"; return 1; }
+}
+
+@test "surge_and_loon_keep_ipv6_bare_while_uris_bracket_it" {
+    # Surge 官方校验服务（services.nssurge.com/v1/config/validate）实测：
+    # 节点行的服务器列必须裸写 IPv6，写成 [2001:db8::1] 会被拒
+    # （Error: The value of `hostname` is invalid），而 URI 的 authority
+    # 按 RFC 3986 必须加方括号。这条用例就是防止有人把两边"统一"掉。
+    write_db '{"installed":["ss_rust"],"settings":{"ip":"1.2.3.4"},
+      "ss_rust":{"port":"8388","method":"aes-128-gcm","password":"pw"}}'
+    OC_IP_OVERRIDE="2a0e:97c0:3f0:1::9b2"
+    run proto_ss_rust_surge
+    [ "$status" -eq 0 ] || { echo "Surge 行生成失败"; return 1; }
+    [[ "$output" == *"ss, 2a0e:97c0:3f0:1::9b2, 8388"* ]] || { echo "Surge 服务器列应为裸 IPv6：$output"; return 1; }
+    [[ "$output" != *"["* ]] || { echo "Surge 行不该出现方括号：$output"; return 1; }
+    run proto_ss_rust_loon
+    [ "$status" -eq 0 ] || { echo "Loon 行生成失败"; return 1; }
+    [[ "$output" != *"["* ]] || { echo "Loon 行不该出现方括号：$output"; return 1; }
+    run proto_ss_rust_link
+    [ "$status" -eq 0 ] || { echo "链接生成失败"; return 1; }
+    [[ "$output" == *"@[2a0e:97c0:3f0:1::9b2]:8388"* ]] || { echo "URI 里 IPv6 必须加方括号：$output"; return 1; }
+}
+
+@test "snell_dns_preference_is_written_and_validated" {
+    # dns-ip-preference 是 Surge 手册给出的 Snell 服务端开关，可选值固定五个
+    ocp_snell_dns_valid default
+    ocp_snell_dns_valid ipv4-only
+    ! ocp_snell_dns_valid bogus || { echo "非法取值不该通过校验"; return 1; }
+    ocp_snell_write_config 23456 abc123 6 off "" ipv4-only
+    grep -qF 'dns-ip-preference = ipv4-only' "$(ocp_snell_cfg)" || {
+        echo "配置里没写入取值："; cat "$(ocp_snell_cfg)"; return 1; }
+    ocp_snell_write_config 23456 abc123 6 off ""
+    grep -qF 'dns-ip-preference = default' "$(ocp_snell_cfg)" || {
+        echo "缺省时该写 default："; cat "$(ocp_snell_cfg)"; return 1; }
+    db_set snell dns "prefer-ipv6"
+    [ "$(ocp_snell_dns)" = "prefer-ipv6" ] || { echo "ocp_snell_dns 没读到状态库"; return 1; }
+    db_set snell dns "乱写的值"
+    [ "$(ocp_snell_dns)" = "default" ] || { echo "坏值应回退 default"; return 1; }
+}
+
+@test "mieru_uri_brackets_ipv6_but_fields_stay_raw" {
+    write_db '{"installed":["mieru"],"settings":{"ip":"1.2.3.4"},
+      "mieru":{"port":"2090","password":"deadbeef","username":"oneclick"}}'
+    OC_IP_OVERRIDE="2a0e:97c0:3f0:1::9b2"
+    run proto_mieru_link
+    [ "$status" -eq 0 ] || { echo "生成失败"; return 1; }
+    [[ "$output" == *"@[2a0e:97c0:3f0:1::9b2]?"* ]] || { echo "URI 里 IPv6 未加方括号：$output"; return 1; }
+    run proto_mieru_clash
+    [[ "$output" == *'server: "2a0e:97c0:3f0:1::9b2"'* ]] || {
+        echo "Clash 字段里 IPv6 不该带方括号：$output"; return 1; }
 }
