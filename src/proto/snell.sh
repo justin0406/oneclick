@@ -417,7 +417,7 @@ proto_snell_install() {
         url="https://dl.nssurge.com/snell/${asset}"
         tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-snell.XXXXXX")" || oc_die "创建临时目录失败"
         oc_info "下载 Snell v${release}（linux-${arch}）..."
-        if ! dl_verify_fetch "$url" "$tmp/snell.zip" none "$asset"; then
+        if ! dl_verify_fetch "$url" "$tmp/snell.zip" none "$asset" "${OC_SNELL_SHA256[$asset]:-}"; then
             rm -rf -- "$tmp"
             oc_die "Snell 下载失败（dl.nssurge.com 可能限流或不可达）；可稍后重试或手动放到 $bin"
         fi
@@ -607,7 +607,8 @@ proto_snell_upgrade() {
 
     asset="snell-server-v${target_ver}-linux-$(ocp_snell_dl_arch "${OC_ARCH:-}" "$major")" || return 1
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-snell-up.XXXXXX")" || return 1
-    if ! dl_verify_fetch "https://dl.nssurge.com/snell/${asset}.zip" "$tmp/snell.zip" none "${asset}.zip"; then
+    if ! dl_verify_fetch "https://dl.nssurge.com/snell/${asset}.zip" "$tmp/snell.zip" none "${asset}.zip" \
+            "${OC_SNELL_SHA256[${asset}.zip]:-}"; then
         rm -rf "$tmp"; return 1
     fi
     dl_verify_sha "$tmp/snell.zip" "${OC_SNELL_SHA256[${asset}.zip]:-}" || { rm -rf "$tmp"; return 1; }
@@ -785,8 +786,13 @@ proto_snell_clash() {
         fi
         printf '    udp: true\n'
     else
-        # mihomo 只实现到 Snell v1–v5，v6 会被内核拒绝
-        printf '  # mihomo 目前仅支持 Snell v1-v5；v6 请用 Surge 或 sing-box >= 1.14\n'
+        # mihomo 的 snell outbound 支持 version 1–6（v3/4/5/6 才支持 udp），v6 不会被内核拒绝；
+        # mode 是 v6 专属的可选参数（default|unshaped|unsafe-raw），写在非 v6 上会直接报错。
+        # 片段里省略 mode 是安全的：mihomo 省略时按 default 解析（transport/snell/v6.go 的
+        # ParseV6Mode("") 返回 V6ModeDefault），而本项目服务端配置固定写 mode = default
+        # （见 ocp_snell_write_config），两端一致。若把服务端 mode 改成 unshaped/unsafe-raw，
+        # 这里必须同步补 mode，否则握手失败。
+        printf '  # mihomo 支持 Snell v1-v6（v6 的 mode 可选，省略即 default，需与服务端一致）；v6 也可用 Surge 或 sing-box >= 1.14\n'
         printf '    udp: true\n'
     fi
 }

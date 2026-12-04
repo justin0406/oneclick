@@ -197,7 +197,11 @@ _menu_change_port() {
     # ss_rust / shadowtls 是 tcp+udp，meta 只能标一个；这类协议两侧都要查，
     # 否则改完端口 ssserver 会因 TCP 侧被占而起不来。
     local -a protos=("tcp")
-    if [[ "$(oc_meta_field "$k" udp)" == "yes" ]]; then
+    if [[ "$k" == "hysteria2" ]]; then
+        # HY2 只监听 UDP/QUIC（安装时的端口协商也只查 udp）：跟着 meta 的 udp=yes
+        # 去查 tcp 会把"只被 TCP 占着"的端口误判成冲突，白白拒绝一个本来可用的端口。
+        protos=(udp)
+    elif [[ "$(oc_meta_field "$k" udp)" == "yes" ]]; then
         protos=(tcp udp)
     fi
     local p
@@ -237,9 +241,27 @@ _menu_change_pw() {
         oc_err "UUID 格式不合法（需 8-4-4-4-12 十六进制），已取消"
         return 1
     fi
+    # Hysteria2 的密码会被原样插进 config.yaml、节点 URI 与 Clash/Surge/Loon 片段
+    # （src/proto/hysteria2.sh 对 URI/Clash/Surge/Loon 都不转义，config.yaml 只转义 \ 与 "），
+    # 引号、逗号、空格、@ / ? # % 与控制字符都会让配置或分享链接解析失败。
+    # 只放行 URI 非保留字符 A-Za-z0-9-._~，非法直接拒绝，不静默改写用户输入。
+    # 用 LC_ALL=C 的 tr 按字节过滤：UTF-8 locale 下 [A-Za-z] 可能把非 ASCII 字符算进来，
+    # 而密码要进 URI 的 userinfo，非 ASCII 一样会破坏链接。
+    if [[ "$k" == "hysteria2" ]]; then
+        local bad_bytes
+        bad_bytes="$(printf '%s' "$new" | LC_ALL=C tr -d 'A-Za-z0-9._~-' | wc -c)"
+        if (( bad_bytes > 0 )); then
+            oc_err "Hysteria2 密码只能包含字母、数字与 - . _ ~（引号/逗号/空格/@ ? # % 等会破坏配置与分享链接），已取消"
+            return 1
+        fi
+    fi
     db_set "$k" "$field" "$new"
     if oc_call "$k" regen; then
         oc_ok "凭据已更新"
+        # 打印的必须是最终生效值：SS2022 下 regen 会判定手输/随机的密码不合规
+        # （SIP022 要求 base64 解码后恰好 16/32 字节），自动换成新密钥并写回 db，
+        # 此时 $new 已经不是库里那个值了。
+        new="$(db_get "$k" "$field" "$new")"
         oc_kv "新凭据" "$new"
         return 0
     fi
@@ -295,7 +317,17 @@ menu_cert() {
                    oc_err "自签失败"
                fi
                oc_pause ;;
-            4) reality_keypair "$OC_CERT_DIR/reality.json" && oc_ok "已写入 $OC_CERT_DIR/reality.json" || oc_err "生成失败"
+            4) local rc=0
+               reality_keypair "$OC_CERT_DIR/reality.json" || rc=$?
+               # reality_keypair 的返回码语义（见 lib/cert.sh）：0=公私钥都写好了；
+               # 2=没有 xray，只用 openssl 写出了私钥（公钥导不出来）；1=真失败。
+               # 之前用 `&& oc_ok || oc_err` 把 2 当成失败，私钥明明已经落盘却报"生成失败"。
+               case "$rc" in
+                   0) oc_ok "已写入 $OC_CERT_DIR/reality.json" ;;
+                   2) oc_warn "已写入私钥，但当前没有 xray，公钥无法用 openssl 导出：$OC_CERT_DIR/reality.json"
+                      oc_info "装好 xray 后可用 xray x25519 -i <私钥> 补出公钥" ;;
+                   *) oc_err "生成失败" ;;
+               esac
                oc_pause ;;
         esac
     done
@@ -350,6 +382,9 @@ menu_backup() {
 
 _bk_backup() {
     local f
+    # 备份目录默认 /root，但 OC_BACKUP_DIR 允许用环境变量改掉；目录不存在时 tar 会直接
+    # 失败并只留下一句"备份失败"，看不出是目录问题。这里先补建，建不出来就明确报错。
+    mkdir -p -- "$OC_BACKUP_DIR" 2>/dev/null || { oc_err "备份目录不可用：$OC_BACKUP_DIR"; return 1; }
     f="$OC_BACKUP_DIR/oneclick-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
     if tar -czf "$f" -C / etc/oneclick 2>/dev/null; then
         chmod 600 "$f"
@@ -361,24 +396,46 @@ _bk_backup() {
 }
 
 _bk_restore() {
-    local f bad members
+    local f bad badtype members types n_members n_types
     f="$(oc_ask "备份文件路径" "")"
     [[ -f "$f" ]] || { oc_err "文件不存在"; return 1; }
     # 解压目标是 /，而 GNU tar 不会拦 ../ 之类的成员名：先列出成员逐个校验，
     # 只允许 etc/oneclick 下的内容，避免恶意/损坏的备份写到任意路径。
     # 注意先单独跑 tar：管道里 $? 是 awk 的，tar 损坏会被吞掉。
     members="$(mktemp)" || return 1
-    if ! tar -tzf "$f" > "$members" 2>/dev/null; then
-        rm -f "$members"
+    types="$(mktemp)" || { rm -f "$members"; return 1; }
+    # 两个列表命令任一失败都拒绝恢复：类型白名单依赖 -tv 的输出，读不出来就不能放行。
+    if ! tar -tzf "$f" > "$members" 2>/dev/null || ! tar -tvzf "$f" > "$types" 2>/dev/null; then
+        rm -f "$members" "$types"
         oc_err "备份包无法读取（不是有效 tar.gz？）"
         return 1
     fi
+    # 类型白名单：tar -tv 每行首字符就是成员类型，只放行普通文件(-)与目录(d)。
+    # 软链(l)/硬链(h) 成员名可以完全合法（etc/oneclick/evil -> /etc/passwd），名字检查
+    # 拦不住，但解压后能把 /etc/oneclick 之外的内容写出去或把写操作落到别的 inode 上，
+    # 所以必须按类型单独拒绝。空行同样按异常处理（拒绝），宁可误拒不可放行。
+    # GNU tar（属主写 0/0、日期带时分）与 bsdtar（属主写 root、字段更宽）的 -tv 输出
+    # 格式不同，这里只读每行第一个字符，两种实现下都稳定。
+    badtype="$(awk 'substr($0, 1, 1) != "-" && substr($0, 1, 1) != "d" { print; next }' "$types" | head -5)"
     bad="$(awk '
         /^\// { print; next }                        # 绝对路径
         /(^|\/)\.\.(\/|$)/ { print; next }           # 路径穿越
         $0 !~ /^etc\/oneclick(\/|$)/ { print; next }  # 越界内容
     ' "$members" | head -5)"
-    rm -f "$members"
+    # 两次列表来自同一份归档，行数必须对齐；对不上说明 tar 对某个成员的呈现不一致
+    # （名字含换行等），此时按"读不懂"处理，直接拒绝解压。
+    n_members="$(wc -l < "$members" | tr -d ' ')"
+    n_types="$(wc -l < "$types" | tr -d ' ')"
+    rm -f "$members" "$types"
+    if [[ -n "$badtype" ]]; then
+        oc_err "备份包含有软链/硬链等非普通文件成员，已拒绝解压："
+        printf '  %s\n' $badtype >&2
+        return 1
+    fi
+    if [[ "$n_members" != "$n_types" ]]; then
+        oc_err "备份成员列表无法对齐（$n_members/$n_types），已拒绝解压"
+        return 1
+    fi
     if [[ -n "$bad" ]]; then
         oc_err "备份包含有非法或越界的成员，已拒绝解压："
         printf '  %s\n' $bad >&2
@@ -405,6 +462,58 @@ _bk_uninstall_all() {
     oc_ok "全部协议已卸载"
 }
 
+# 彻底卸载要 rm -rf 的目录来自环境变量与 $HOME（OC_ROOT / OC_LOG_DIR / OC_BIN_ROOT /
+# $HOME/.acme.sh）。这些变量被改错、写空或带 .. 时，原来的 rm -rf 只挡了 "/"，仍可能
+# 把 /etc 之类的目录整个删掉，所以删除前统一过白名单：
+#   1) 必须是绝对路径；
+#   2) 规范化（消掉 //、.、..）后仍落在白名单前缀内；
+#   3) 规范化后至少两级目录，/ /etc /root /opt 这类顶层目录即使被写进变量也拒绝；
+#      白名单前缀本身也要求至少两级，OC_ROOT=/etc 这种坏值会让整条清理失效而不是放行。
+# 规范化用纯 bash 实现：不依赖 readlink -m / realpath -m（BSD 与 busybox 上没有）。
+_oc_norm_path() {
+    local p="$1" part
+    local -a parts=() stack=()
+    [[ "$p" == /* ]] || return 1
+    IFS=/ read -r -a parts <<< "$p"
+    for part in "${parts[@]}"; do
+        case "$part" in
+            ''|.) continue ;;
+            ..) if (( ${#stack[@]} > 0 )); then unset "stack[$(( ${#stack[@]} - 1 ))]"; fi ;;
+            *) stack+=("$part") ;;
+        esac
+    done
+    if (( ${#stack[@]} == 0 )); then
+        printf '/'
+    else
+        printf '/%s' "${stack[@]}"
+    fi
+}
+
+# $1 = 已规范化的绝对路径；命中白名单前缀（或其子路径）返回 0
+_oc_purge_allowed() {
+    local n="$1" w wn
+    [[ "$n" == */*/* ]] || return 1
+    for w in "$OC_ROOT" "$OC_CERT_DIR" "$OC_SUB_DIR" "$OC_LOG_DIR" \
+             "$OC_BIN_ROOT" "$OC_BIN_DIR" "${HOME:-}/.acme.sh"; do
+        [[ -n "$w" ]] || continue
+        wn="$(_oc_norm_path "$w")" || continue
+        [[ "$wn" == */*/* ]] || continue
+        [[ "$n" == "$wn" || "$n" == "$wn"/* ]] && return 0
+    done
+    return 1
+}
+
+# 白名单内才真正删；被拒绝时只提示、不改写路径，调用方继续走后面的清理步骤
+_oc_purge_rm() {
+    local p="$1" n
+    n="$(_oc_norm_path "$p")" || n=""
+    if [[ -z "$n" ]] || ! _oc_purge_allowed "$n"; then
+        oc_err "已跳过不在清理白名单内的路径：${p:-<空>}"
+        return 1
+    fi
+    rm -rf -- "$n"
+}
+
 # 彻底卸载：协议、unit、私有内核、配置、脚本入口、acme 残留。
 # 只删本脚本自己创建的东西；用户原有的服务与二进制（如 snell-server.service）不碰。
 _bk_purge() {
@@ -412,7 +521,7 @@ _bk_purge() {
     oc_warn "彻底卸载会删除全部协议、/etc/oneclick、私有内核、脚本入口与 acme 续期任务。"
     ans="$(oc_ask "输入 PURGE 确认（其他任意输入取消）" "")"
     [[ "$ans" == "PURGE" ]] || { oc_info "已取消"; return 0; }
-    local k t ch line bin_root_abs
+    local k t ch line
     for k in "${OC_PROTOS[@]}"; do
         if db_has "$k" || db_is_installed "$k"; then
             OC_YES=1 oc_call "$k" uninstall >/dev/null 2>&1 || true
@@ -429,12 +538,13 @@ _bk_purge() {
             crontab -l 2>/dev/null | grep -vF "$HOME/.acme.sh/acme.sh" | crontab - 2>/dev/null || true
             [[ -z "$(crontab -l 2>/dev/null)" ]] && crontab -r 2>/dev/null || true
         fi
-        rm -rf -- "$HOME/.acme.sh"
+        _oc_purge_rm "$HOME/.acme.sh" || true
         oc_info "已清理 acme.sh 与续期任务"
     fi
-    rm -rf -- "$OC_ROOT" "$OC_LOG_DIR"
-    bin_root_abs="$OC_BIN_ROOT"
-    [[ -n "$bin_root_abs" && "$bin_root_abs" != "/" ]] && rm -rf -- "$bin_root_abs"
+    # 目录删除一律走白名单（见 _oc_purge_rm），坏值只跳过并提示，不删任何东西
+    _oc_purge_rm "$OC_ROOT" || true
+    _oc_purge_rm "$OC_LOG_DIR" || true
+    _oc_purge_rm "$OC_BIN_ROOT" || true
     rm -f -- "$OC_ENTRY" "$OC_ENTRY_DIR/oc"
     oc_ok "已彻底卸载（内核、配置、unit、脚本入口均已清理）"
 }
@@ -612,6 +722,10 @@ main_menu() {
 # --check-ip：重新探测公网 v4/v6 并刷新缓存，供订阅渲染与节点链接使用。
 cli_check_ip() {
     local v4 v6
+    # net_ipv6 命中 settings.ip6 缓存就直接返回，不先清掉就永远刷不出新地址
+    # （VPS 换 IPv6 后订阅会一直输出旧地址）。探测失败时 net_ipv6 输出空，
+    # 下面不写空值，旧缓存仍然保留。
+    db_del settings ip6
     v4="$(net_primary_ip)"
     v6="$(net_ipv6)"
     [[ -n "$v4" ]] && db_setting ip "$v4"

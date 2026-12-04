@@ -87,7 +87,7 @@ ocp_mieru_fetch() {
     tmpdir="$(mktemp -d)" || return 1
     # 校验顺序：release API 的 digest → 代码内静态表 → 结构校验（仅挡镜像错误页）
     if ! dl_verify_fetch "https://github.com/enfein/mieru/releases/download/v${ver}/${asset}" \
-            "$tmpdir/mita.tar.gz" none "$asset"; then
+            "$tmpdir/mita.tar.gz" none "$asset" "${OC_MIERU_SHA256[$asset]:-}"; then
         rm -rf -- "$tmpdir"
         return 1
     fi
@@ -122,13 +122,13 @@ ocp_mieru_write_config() {
     tmp="${cfg}.tmp.$$"
     # 字段名以官方 server_config JSON 示例为准（mita 报错日志里能直接看到
     # portBindings / users / loggingLevel 这些键名）。
-    if ! jq -n \
+    # 密码走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
+    if ! OC_JQ_PW="$pw" jq -n \
         --argjson port "$port" \
         --arg user "$user" \
-        --arg pw "$pw" '
-        {
+        '{
             portBindings: [{port: $port, protocol: "TCP"}],
-            users: [{name: $user, password: $pw}],
+            users: [{name: $user, password: env.OC_JQ_PW}],
             loggingLevel: "WARN",
             mtu: 1400
         }
@@ -153,11 +153,11 @@ ocp_mieru_write_client_config() {
     cfg="$(ocp_mieru_client_cfg)"
     [[ -n "$host" && -n "$port" && -n "$pw" ]] || return 1
     tmp="${cfg}.tmp.$$"
-    if ! jq -n \
+    # 密码走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
+    if ! OC_JQ_PW="$pw" jq -n \
         --argjson port "$port" \
         --arg server "$host" \
         --arg user "$user" \
-        --arg pw "$pw" \
         --arg name "${name:-oneclick}" '
         {
             activeProfile: $name,
@@ -166,7 +166,7 @@ ocp_mieru_write_client_config() {
             loggingLevel: "INFO",
             profiles: [{
                 profileName: $name,
-                user: {name: $user, password: $pw},
+                user: {name: $user, password: env.OC_JQ_PW},
                 servers: [{ipAddress: $server, portBindings: [{port: $port, protocol: "TCP"}]}],
                 mtu: 1400,
                 multiplexing: {level: "MULTIPLEXING_LOW"}
@@ -234,6 +234,17 @@ ocp_mieru_write_unit() {
     # UMask=0077 同时保证 socket 与日志文件不对其他本地用户开放。
     # StateDirectory=mita：mita 想在 /var/lib/mita 落流量统计（缺目录只打 INFO 警告，
     # 不影响服务），交给 systemd 建目录比手工 mkdir 干净。
+    #
+    # 重启循环兜底：ExecStartPost 30 秒没等到 RUNNING 就 exit 1，unit 会被判成 failed，而
+    # svc_create 统一写了 Restart=on-failure —— systemd 的重启判定同样覆盖 ExecStartPost
+    # 起的进程（RestartPreventExitStatus 只对主进程有效），于是变成
+    # 「起 → 等 30 秒 → 失败 → 3 秒后重启」的无限循环；默认限流（10 秒 5 次）因为一次
+    # 循环要 30 多秒而永远撞不到，必须显式限流：
+    #   RestartSec=30      覆盖 svc_create 的 3 秒，失败后别立刻重试
+    #   StartLimitInterval / StartLimitBurst：[Service] 里的兼容别名（[Service] 写
+    #     StartLimitIntervalSec= 会被 systemd 当未知键忽略，老版本 systemd 又只认
+    #     [Service] 里的短名），300 秒内最多起 3 次，撞上限后停在 failed，
+    #     由 install / regen / upgrade 里的 ocp_mieru_reset_failed 复位。
     svc_create "$(oc_unit_name mieru)" \
         "$bin run" \
         "OneClick Mieru" \
@@ -244,8 +255,15 @@ ocp_mieru_write_unit() {
         "RuntimeDirectoryMode=0700" \
         "StateDirectory=mita" \
         "UMask=0077" \
-        "ExecStartPost=$script"
+        "ExecStartPost=$script" \
+        "RestartSec=30" \
+        "StartLimitInterval=300" \
+        "StartLimitBurst=3"
 }
+
+# 清 systemd 的启动限流计数：unit 撞过 StartLimitBurst 之后，systemctl start/restart 会被
+# 直接拒（start request repeated too quickly），必须先 reset-failed 才允许再试一次。
+ocp_mieru_reset_failed() { svc_reset_failed "$(oc_unit_name mieru)"; }
 
 # 代理是否 RUNNING（mita status 在 IDLE 时也返回 0，必须看输出文本）
 ocp_mieru_running() {
@@ -257,18 +275,37 @@ ocp_mieru_running() {
 
 # 触发启动并等待 RUNNING（install / regen 用；失败由调用方处理）
 ocp_mieru_wait_running() {
-    local tries="${1:-30}" i=0 script
-    script="$(ocp_mieru_start_script)"
-    if [[ -x "$script" ]]; then
-        # 脚本自身带等待循环；失败后仍继续用下面的轮询确认一次
-        "$script" >/dev/null 2>&1 || true
-    fi
-    while [[ "$i" -lt "$tries" ]]; do
-        ocp_mieru_running && return 0
-        sleep 1
-        i=$((i + 1))
-    done
-    return 1
+    local tries="${1:-30}"
+    # 整段等待放进子 shell：非 systemd 分支要改 umask，不能污染调用方的 shell。
+    (
+        local i=0 script
+        script="$(ocp_mieru_start_script)"
+        if [[ ! -d /run/systemd/system ]]; then
+            # 非 systemd 场景（容器 / 调试时手动跑）：unit 不会注入 Environment=、UMask=、
+            # RuntimeDirectory=，必须在这里补齐等价环境，否则：
+            #   · 缺 MITA_CONFIG_JSON_FILE → mita 读默认配置路径，代理起不来
+            #   · 缺 MITA_INSECURE_UDS → mita run 要把 UDS chown 给 mita:mita（本项目不建
+            #     这个系统用户），getUid 失败直接 fatal
+            #   · 缺 /var/run/mita（systemd 的 RuntimeDirectory=mita）→ mita run listen 失败
+            #   · umask 不是 0077 → socket 比 systemd 下更宽松
+            # systemd 托管时（/run/systemd/system 存在）保持现状，unit 已经提供了这些。
+            umask 0077
+            MITA_CONFIG_JSON_FILE="$(ocp_mieru_cfg)"; export MITA_CONFIG_JSON_FILE
+            MITA_INSECURE_UDS=1; export MITA_INSECURE_UDS
+            MITA_LOG_NO_TIMESTAMP=1; export MITA_LOG_NO_TIMESTAMP
+            mkdir -p /var/run/mita 2>/dev/null && chmod 700 /var/run/mita 2>/dev/null || true
+        fi
+        if [[ -x "$script" ]]; then
+            # 脚本自身带等待循环；失败后仍继续用下面的轮询确认一次
+            "$script" >/dev/null 2>&1 || true
+        fi
+        while [[ "$i" -lt "$tries" ]]; do
+            ocp_mieru_running && exit 0
+            sleep 1
+            i=$((i + 1))
+        done
+        exit 1
+    )
 }
 
 # 对外 IP：优先 db 里缓存的 settings.ip，避免每次外联探测
@@ -318,7 +355,7 @@ proto_mieru_meta() {
 }
 
 proto_mieru_install() {
-    local unit port pw user have arch dir ip host
+    local unit port pw user have arch dir ip host old
     user="oneclick"
 
     oc_require_root
@@ -342,7 +379,9 @@ proto_mieru_install() {
     fi
     ocp_mieru_port_ok "$port" || oc_die "端口无效：${port:-空}（需 1-65535）"
     port=$((10#$port))
-    if net_port_in_use "$port" tcp; then
+    # 重装且端口等于旧端口时跳过占用检查：那是我们自己的监听，稍后会 stop。
+    old="$(db_get mieru port "")"
+    if [[ "$port" != "$old" ]] && net_port_in_use "$port" tcp; then
         oc_die "TCP 端口 ${port} 已被占用；建议改用空闲端口：$(net_port_pick "$port" tcp)"
     fi
 
@@ -385,6 +424,8 @@ proto_mieru_install() {
     svc_enable "$unit"
     # 重装必须先 stop，否则仍在跑旧配置
     svc_stop "$unit"
+    # 上一次若撞过 StartLimitBurst，不 reset-failed 的话 start 会被 systemd 直接拒
+    ocp_mieru_reset_failed
     svc_start "$unit"
     sleep 1
     if ! svc_is_active "$unit"; then
@@ -534,6 +575,7 @@ proto_mieru_regen() {
     svc_enable "$unit"
     # 配置变了必须重启：mita 只在 start 时读配置，restart 会重新跑 ExecStartPost，
     # 由它把代理拉回 RUNNING。
+    ocp_mieru_reset_failed
     svc_restart "$unit"
     sleep 1
     if ! svc_is_active "$unit"; then
@@ -576,27 +618,20 @@ proto_mieru_clash() {
 
 # Surge 没有 Mieru 协议（手册 policies 清单里没有该项），聚合渲染侧静默跳过
 proto_mieru_surge() {
-    oc_err "Surge 不支持 Mieru 协议；该节点请用官方客户端 / mihomo / Loon"
+    oc_err "Surge 不支持 Mieru 协议；该节点请用官方客户端 / mihomo"
     return 1
 }
 
 # sing-box 没有 Mieru 出站类型
 proto_mieru_singbox() {
-    oc_err "sing-box 不支持 Mieru 协议；该节点请用官方客户端 / mihomo / Loon"
+    oc_err "sing-box 不支持 Mieru 协议；该节点请用官方客户端 / mihomo"
     return 1
 }
 
 # Loon 官方文档的 Mieru 节点格式：名称 = mieru,服务器,端口,"用户名","密码"
 proto_mieru_loon() {
-    local user pw port ip line
-    user="$(db_get mieru username oneclick)"
-    pw="$(db_get mieru password "")"
-    port="$(db_get mieru port "")"
-    [[ -n "$pw" && -n "$port" ]] || return 1
-    ip="$(ocp_mieru_ip)"
-    [[ -n "$ip" ]] || return 1
-    line="$(oc_loon_name mieru) = mieru,${ip},${port},\"${user}\",\"${pw}\""
-    printf '%s\n' "$line"
+    oc_err "Loon 不支持 Mieru 协议（官方协议清单与示例配置均无 mieru）；该节点请用官方客户端 / mihomo"
+    return 1
 }
 
 # 升级 mita。两道关卡：新二进制能否执行 → 重启后代理是否回到 RUNNING。
@@ -613,6 +648,8 @@ proto_mieru_upgrade() {
     unit="$(oc_unit_name mieru)"
     local was_active=0
     svc_is_active "$unit" && was_active=1
+    # 之前若撞过 StartLimitBurst，升级里的 restart 会被 systemd 直接拒，先清计数
+    ocp_mieru_reset_failed
     local arch
     arch="$(ocp_mieru_arch)" || { oc_err "当前架构 ${OC_ARCH} 无 mita 构建"; return 1; }
 
@@ -630,7 +667,7 @@ proto_mieru_upgrade() {
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-mita-up.XXXXXX")" || return 1
     digest="$(dl_asset_digest enfein/mieru "$tag" "$asset")"
     if ! dl_verify_fetch "https://github.com/enfein/mieru/releases/download/$tag/$asset" \
-            "$tmp/mita.tar.gz" none "$asset"; then
+            "$tmp/mita.tar.gz" none "$asset" "${OC_MIERU_SHA256[$asset]:-}"; then
         rm -rf "$tmp"; return 1
     fi
     [[ -n "$digest" ]] && { dl_verify_sha "$tmp/mita.tar.gz" "$digest" || { rm -rf "$tmp"; return 1; }; }

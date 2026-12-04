@@ -53,19 +53,14 @@ EOF
     os_service_reload
 }
 
-# 原样写 unit（高级用）
-svc_write() {
-    local unit="$1" content="$2"
-    printf '%s\n' "$content" > "$(svc_unit_path "$unit")"
-    chmod 644 "$(svc_unit_path "$unit")"
-    os_service_reload
-}
-
 svc_start()   { systemctl start "$1" >/dev/null 2>&1; }
 svc_stop()    { systemctl stop "$1" >/dev/null 2>&1; }
 svc_restart() { systemctl restart "$1" >/dev/null 2>&1; }
 svc_enable()  { systemctl enable "$1" >/dev/null 2>&1; }
 svc_disable() { systemctl disable "$1" >/dev/null 2>&1; }
+# 清 systemd 的启动限流计数：unit 撞过 StartLimitBurst 之后 systemctl start/restart 会被
+# 直接拒（start request repeated too quickly），必须先 reset-failed 才允许再试一次。
+svc_reset_failed() { systemctl reset-failed "$1" >/dev/null 2>&1 || true; }
 
 svc_is_active() { systemctl is-active --quiet "$1" 2>/dev/null; }
 
@@ -86,7 +81,7 @@ svc_remove() {
     svc_disable "$unit"
     rm -f "$(svc_unit_path "$unit")"
     os_service_reload
-    systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+    svc_reset_failed "$unit"
 }
 
 svc_logs() {

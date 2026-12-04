@@ -7,10 +7,13 @@ os_detect() {
         . /etc/os-release
         OC_OS_ID="${ID:-unknown}"
         OC_OS_VER="${VERSION_ID:-unknown}"
+        # 衍生版（Anolis / openEuler / alinux / amzn …）的 ID 不在支持列表里，
+        # 但会在 ID_LIKE 里写上游发行版；os_family 用它兜底。
+        OC_OS_LIKE="${ID_LIKE:-}"
     elif [[ -f /etc/redhat-release ]]; then
-        OC_OS_ID="centos"; OC_OS_VER="unknown"
+        OC_OS_ID="centos"; OC_OS_VER="unknown"; OC_OS_LIKE=""
     else
-        OC_OS_ID="unknown"; OC_OS_VER="unknown"
+        OC_OS_ID="unknown"; OC_OS_VER="unknown"; OC_OS_LIKE=""
     fi
     case "$(uname -m)" in
         x86_64|amd64)   OC_ARCH="amd64" ;;
@@ -22,11 +25,19 @@ os_detect() {
 }
 
 os_family() {
-    case "$OC_OS_ID" in
-        debian|ubuntu|armbian|raspbian|linuxmint|pop) printf 'debian' ;;
-        centos|rhel|rocky|almalinux|fedora|ol)        printf 'rhel' ;;
-        *)                                            printf 'unknown' ;;
-    esac
+    local id
+    # ID 优先、ID_LIKE 兜底：ID_LIKE 是空格分隔的上游发行版列表（如
+    # "rhel centos fedora"），Anolis / openEuler / alinux / amzn 这类 RHEL
+    # 衍生版只看 ID 会被判成 unknown，装依赖第一步就退出。
+    # 支持列表保持不变：ID_LIKE 只能命中下面已列出的发行版，不放宽到未验证的。
+    # 未加进列表的发行版（gentoo / arch / alpine 等）仍然返回 unknown。
+    for id in "$OC_OS_ID" ${OC_OS_LIKE:-}; do
+        case "$id" in
+            debian|ubuntu|armbian|raspbian|linuxmint|pop) printf 'debian'; return 0 ;;
+            centos|rhel|rocky|almalinux|fedora|ol)        printf 'rhel';   return 0 ;;
+        esac
+    done
+    printf 'unknown'
 }
 
 os_pkg_has() {

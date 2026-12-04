@@ -36,7 +36,7 @@ oc_bin_version() {
         | head -n1 | sed 's/^v//'
 }
 
-# 升级会话：备份路径由调用方持有，成功收尾时删除
+# 升级会话：备份路径由调用方持有，成功收尾（commit）或还原成功（rollback）时删除
 # 用法：
 #   bak="$(oc_upgrade_begin "$target")" || return 1
 #   oc_upgrade_install "$newbin" "$target" || { 失败已自动还原; return 1; }
@@ -55,14 +55,28 @@ oc_upgrade_begin() {
     printf '%s' "$bak"
 }
 
-# oc_upgrade_install <newbin> <target>：替换，失败自动还原
+# oc_upgrade_install <newbin> <target>：原子替换，失败自动还原
+# 不用 install 直接写目标：它边写边 truncate，中途失败（磁盘满、被信号打断）
+# 会留下半截二进制，服务下次启动直接崩。改成"同目录临时文件 → chmod → mv"，
+# 同一文件系统内 mv 是原子的，目标要么是旧版要么是新版。
 oc_upgrade_install() {
-    local newbin="$1" target="$2"
-    if ! install -m 755 "$newbin" "$target" 2>/dev/null; then
-        oc_err "替换二进制失败：$target"
-        return 1
+    local newbin="$1" target="$2" tmp bak
+    # 与 oc_upgrade_begin 同一个备份名（$$ 在 $(...) 子壳里仍是父 shell 的 PID）
+    bak="${target}.bak.$$"
+    tmp="${target}.new.$$"
+    if cp -f -- "$newbin" "$tmp" 2>/dev/null \
+            && chmod 755 "$tmp" 2>/dev/null \
+            && mv -f -- "$tmp" "$target" 2>/dev/null; then
+        return 0
     fi
-    return 0
+    rm -f -- "$tmp" 2>/dev/null || true
+    oc_err "替换二进制失败：$target"
+    # 失败自动还原：目标可能已被写坏，用备份覆盖回去。
+    # 这里只 cp 不删备份——调用方随后的 oc_upgrade_rollback 还要用它。
+    if [[ -f "$bak" ]] && cp -f -- "$bak" "$target" 2>/dev/null; then
+        chmod 755 "$target" 2>/dev/null || true
+    fi
+    return 1
 }
 
 # oc_upgrade_commit <bak>：删除备份，升级完成
@@ -73,11 +87,14 @@ oc_upgrade_commit() {
 }
 
 # oc_upgrade_rollback <bak> <target>：还原并清理
+# 用 cp 而不是 mv：还原本身失败时备份必须还在，调用方可以重试或留现场排查；
+# 只有还原成功后才删备份，避免 /opt/oneclick/bin 里堆 .bak.<pid> 垃圾。
 oc_upgrade_rollback() {
     local bak="$1" target="$2"
     if [[ -n "$bak" && -f "$bak" ]]; then
-        if mv -f -- "$bak" "$target" 2>/dev/null; then
+        if cp -f -- "$bak" "$target" 2>/dev/null; then
             chmod 755 "$target" 2>/dev/null || true
+            rm -f -- "$bak" 2>/dev/null || true
             return 0
         fi
     fi
@@ -89,11 +106,18 @@ oc_upgrade_rollback() {
 # 同款语义）：用户手动停掉的服务，升级不该把它拉起来——新二进制在下次
 # 手动启动时自然生效。was_active=1 时重启并确认存活，0 时什么都不做。
 oc_upgrade_service_restart() {
-    local unit="$1" was_active="${2:-1}"
+    local unit="$1" was_active="${2:-1}" d
     [[ "$was_active" == "1" ]] || return 0
     svc_restart "$unit"
-    sleep 2
-    svc_is_active "$unit"
+    # 重启后立刻判活会误判：systemctl restart 返回时单元可能还在 activating
+    # （ExecStartPre、端口还没释放），慢启动的内核会被当成"启动失败"而白白回滚。
+    # 用退避重试覆盖慢启动：0.5 / 1 / 2 / 4 秒共 4 次，累计约 7.5 秒。
+    # 个别环境的 sleep 不接受小数，退回 1 秒。
+    for d in 0.5 1 2 4; do
+        sleep "$d" 2>/dev/null || sleep 1
+        svc_is_active "$unit" && return 0
+    done
+    return 1
 }
 
 # 打印升级前后版本对照

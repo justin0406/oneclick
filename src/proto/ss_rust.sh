@@ -268,9 +268,9 @@ ocp_ssrust_write_config() {
     }
     chmod 700 "$dir" 2>/dev/null || true
     tmp="${cfg}.tmp.$$"
-    if ! jq -n \
+    # 密码走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
+    if ! OC_JQ_PASSWORD="$password" jq -n \
         --argjson port "$port" \
-        --arg password "$password" \
         --arg method "$method" \
         --arg mode "$mode" \
         --argjson timeout "$timeout" \
@@ -278,7 +278,7 @@ ocp_ssrust_write_config() {
         '{
             server: $bind,
             server_port: $port,
-            password: $password,
+            password: env.OC_JQ_PASSWORD,
             method: $method,
             mode: $mode,
             timeout: $timeout
@@ -296,7 +296,8 @@ ocp_ssrust_write_config() {
     chmod 600 "$cfg" 2>/dev/null || true
 }
 
-# 写 ShadowTLS 配置：JSON 里带密码，600；密码不进 argv，ps 里看不到。
+# 写 ShadowTLS 配置：JSON 里带密码，600；密码经环境变量传给 jq，不进 argv
+# （--arg 会让值出现在 ps -ef 里，同机任何用户都读得到）。
 # 结构照上游：v3 客户端先与 dispatch 里的 SNI 握手，未认证流量走 fallback。
 ocp_ssrust_write_stls_config() {
     local stls_port="$1" ss_port="$2" sni="$3" password="$4"
@@ -309,11 +310,10 @@ ocp_ssrust_write_stls_config() {
     }
     chmod 700 "$dir" 2>/dev/null || true
     tmp="${cfg}.tmp.$$"
-    if ! jq -n \
+    if ! OC_JQ_PASSWORD="$password" jq -n \
         --argjson stls_port "$stls_port" \
         --arg ss_addr "127.0.0.1:${ss_port}" \
         --arg sni "${sni}:443" \
-        --arg password "$password" \
         --arg bind "$(oc_listen_addr "$stls_port")" \
         '{
             v3: true,
@@ -328,7 +328,7 @@ ocp_ssrust_write_stls_config() {
                     dispatch: { ($sni): $sni },
                     fallback: $sni
                 },
-                password: $password
+                password: env.OC_JQ_PASSWORD
             }
         }' > "$tmp"; then
         rm -f -- "$tmp"
@@ -1147,11 +1147,11 @@ proto_ss_rust_singbox() {
         # 并把需要手写的两段提示到 stderr——不影响片段本身是合法 JSON。
         oc_warn "sing-box 的 ShadowTLS 需 shadowtls + shadowsocks 两段 outbound（detour 串联），单片段无法表达；本片段为直连 SS 出站，要伪装请用 Clash/Surge 或手写两段"
     fi
-    jq -c -n \
+    # 密码走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
+    OC_JQ_PASSWORD="$password" jq -c -n \
         --argjson port "$port" \
         --arg server "$host" \
         --arg method "$method" \
-        --arg password "$password" \
         --arg tag "$name" \
         '{
             type: "shadowsocks",
@@ -1159,7 +1159,7 @@ proto_ss_rust_singbox() {
             server: $server,
             server_port: $port,
             method: $method,
-            password: $password
+            password: env.OC_JQ_PASSWORD
         }'
 }
 

@@ -37,6 +37,39 @@ ocp_hy2_hop_ok() {
     printf '%s-%s' "$start" "$end"
 }
 
+# 密码与混淆密码的字符集校验：非法就拒绝，绝不静默改写用户输入。
+# 依据是这两个值在输出里的四处裸插位置，凡是能破坏这些格式的字符一律禁：
+#   - URI（proto_hysteria2_link）：hysteria2://<pw>@host:port/?query#name，密码在用户信息段，
+#     @ / ? # & = : % + 与空白都会截断或改写 URI 语义；
+#   - Clash/mihomo YAML（proto_hysteria2_clash）：password: "<pw>" 是双引号标量，
+#     " \ 与换行/控制字符会让整份配置解析失败；
+#   - Surge 行（proto_hysteria2_surge）：password=<pw> 在逗号分隔的参数表里，逗号与空白会被
+#     当成下一个参数；
+#   - Loon 行（proto_hysteria2_loon）："<pw>" 被双引号包住，" 与逗号同样致命。
+# sing-box 侧走 jq 环境变量本身安全，但服务端与客户端必须是同一个密码，所以统一取最严交集：
+# 只放行 URI 非保留字符 A-Za-z0-9-._~（os_random_token / os_random_hex 的输出天然满足）。
+ocp_hy2_pw_ok() {
+    local s="${1:-}"
+    [[ -n "$s" && "$s" != *[!A-Za-z0-9._~-]* ]]
+}
+
+# 渲染前的最后一道门：库里若是历史遗留的非法密码/混淆密码（早期版本没做字符集校验），
+# 裸插进 URI / Clash YAML / Surge 参数表 / Loon 行会产出解析不了的坏节点；宁可不给这个
+# 格式的节点，也不给一份坏配置。混淆密码为空（没开 salamander）时不校验。
+ocp_hy2_creds_ok() {
+    local pw="${1:-}" obfs_pw
+    obfs_pw="$(db_get hysteria2 obfs_password "")"
+    ocp_hy2_pw_ok "$pw" || {
+        oc_err "Hysteria2 密码含非法字符（只允许 A-Z a-z 0-9 . _ ~），已跳过该节点；请用「换凭据」重设"
+        return 1
+    }
+    [[ -z "$obfs_pw" ]] || ocp_hy2_pw_ok "$obfs_pw" || {
+        oc_err "Hysteria2 混淆密码含非法字符（只允许 A-Z a-z 0-9 . _ ~），已跳过该节点；请重新安装"
+        return 1
+    }
+    return 0
+}
+
 # 上游资产架构别名：amd64/arm64/arm(armv7l)/386
 ocp_hy2_arch() {
     case "${OC_ARCH:-}" in
@@ -212,7 +245,7 @@ proto_hysteria2_meta() {
 
 proto_hysteria2_install() {
     local unit port defport mode sni_hint crt_file key_file sni pw obfs obfs_pw
-    local hop pubip tmpbin arch
+    local hop pubip tmpbin arch oldport
 
     oc_require_root
     [[ -n "${OC_ARCH:-}" ]] || os_detect
@@ -237,7 +270,9 @@ proto_hysteria2_install() {
     fi
     ocp_hy2_port_ok "$port" || oc_die "端口无效：${port:-空}（需 1-65535）"
     port=$((10#$port))
-    if net_port_in_use "$port" udp; then
+    # 重装且端口等于旧端口时跳过占用检查：那是我们自己的监听，稍后会 stop。
+    oldport="$(db_get hysteria2 port "")"
+    if [[ "$port" != "$oldport" ]] && net_port_in_use "$port" udp; then
         oc_die "UDP 端口 ${port} 已被占用；建议改用空闲端口：$(net_port_pick "$defport" udp)"
     fi
 
@@ -288,6 +323,7 @@ proto_hysteria2_install() {
         pw="$(os_random_hex 16)"
     fi
     [[ -n "$pw" ]] || oc_die "随机密码生成失败"
+    ocp_hy2_pw_ok "$pw" || oc_die "随机密码含非法字符（只允许 A-Z a-z 0-9 . _ ~ -），请重试"
 
     obfs="off"
     obfs_pw=""
@@ -297,20 +333,38 @@ proto_hysteria2_install() {
         if [[ ${#obfs_pw} -lt 16 ]]; then
             obfs_pw="$(os_random_hex 16)"
         fi
+        ocp_hy2_pw_ok "$obfs_pw" || oc_die "随机混淆密码含非法字符（只允许 A-Z a-z 0-9 . _ ~ -），请重试"
     fi
 
     hop=""
     if oc_confirm "是否启用端口跳跃（UDP 端口段，由 hysteria 自身安排转发，停止时自动清理）？" n; then
-        local hs he
+        local hs he try=0
         # 端口段避开主端口：落在 20000-30000 内就改用 40000-50000
         hs=20000; he=30000
         if ((port >= hs && port <= he)); then hs=40000; he=50000; fi
-        hs="$(oc_ask "端口段起始" "$hs")"
-        he="$(oc_ask "端口段结束" "$he")"
-        hop="$(ocp_hy2_hop_ok "$hs" "$he" || true)"
-        if [[ -z "$hop" ]]; then
-            oc_warn "端口段无效（需 1-65535 且起始 < 结束），已跳过端口跳跃"
-        fi
+        # 主端口落进端口段时 listen: :<port>,<起-止> 会让 hysteria 自身监听与端口跳跃的
+        # nft 转发抢同一批 UDP 端口（服务起不来或转发错乱）。默认值已经避开主端口，但用户
+        # 手输的段可能包含它：最多重问 3 次，仍冲突就跳过端口跳跃（宁可不开也不写坏配置）。
+        while :; do
+            hs="$(oc_ask "端口段起始" "$hs")"
+            he="$(oc_ask "端口段结束" "$he")"
+            hop="$(ocp_hy2_hop_ok "$hs" "$he" || true)"
+            if [[ -z "$hop" ]]; then
+                oc_warn "端口段无效（需 1-65535 且起始 < 结束），已跳过端口跳跃"
+                break
+            fi
+            if (( port >= 10#${hop%%-*} && port <= 10#${hop##*-} )); then
+                try=$((try + 1))
+                if (( try >= 3 )); then
+                    oc_warn "端口段 ${hop} 仍包含主端口 ${port}，已跳过端口跳跃（避免 listen 与转发规则冲突）"
+                    hop=""
+                    break
+                fi
+                oc_err "端口段 ${hop} 不能包含主端口 ${port}（会与 listen 冲突），请重新输入"
+                continue
+            fi
+            break
+        done
     fi
 
     # 6. 写配置
@@ -501,6 +555,7 @@ proto_hysteria2_link() {
     pw="$(db_get hysteria2 password "")"
     port="$(db_get hysteria2 port "")"
     [[ -n "$pw" && -n "$port" ]] || return 1
+    ocp_hy2_creds_ok "$pw" || return 1
     sni="$(db_get hysteria2 sni bing.com)"
     mode="$(db_get hysteria2 tls_mode self)"
     obfs="$(db_get hysteria2 obfs off)"
@@ -522,7 +577,7 @@ proto_hysteria2_link() {
 }
 
 proto_hysteria2_regen() {
-    local unit port pw sni crt_file key_file obfs obfs_pw hop
+    local unit port pw sni crt_file key_file obfs obfs_pw hop hs he
     oc_require_root
     if ! db_is_installed hysteria2; then
         oc_err "Hysteria2 未安装，无法重生成配置"
@@ -541,6 +596,32 @@ proto_hysteria2_regen() {
     # 并走回滚（oc_die 会 exit 整个进程，菜单里的失败提示与回滚都执行不到）
     ocp_hy2_port_ok "$port" || { oc_err "数据库中的端口无效：${port:-空}"; return 1; }
     [[ -n "$pw" ]] || { oc_err "数据库中的密码为空，请重新安装"; return 1; }
+    # 密码来自菜单「换凭据」的手输值，会被裸插进 URI / Clash YAML / Surge 行 / Loon 行，
+    # 非法字符直接产出坏节点；这里拒绝（不改写），让菜单回滚到原凭据。
+    ocp_hy2_pw_ok "$pw" || {
+        oc_err "密码含非法字符（只允许 A-Z a-z 0-9 . _ ~ -），会破坏订阅与节点输出，请用「换凭据」重设"
+        return 1
+    }
+    if [[ -n "$obfs_pw" ]]; then
+        ocp_hy2_pw_ok "$obfs_pw" || {
+            oc_err "混淆密码含非法字符（只允许 A-Z a-z 0-9 . _ ~ -），会破坏订阅与节点输出，请重新安装"
+            return 1
+        }
+    fi
+    # hop 在库里是 ocp_hy2_hop_ok 归一化后的单个 "起-止" 区间。主端口落进这个区间时，写出的
+    # listen: :<port>,<起-止> 会让 hysteria 自身监听与端口跳跃的 nft 转发抢同一批 UDP 端口
+    # （服务起不来或转发错乱），所以改端口必须在这里拒绝，让菜单/CLI 拿到退出码去回滚。
+    # 库里 hop 是脏数据（不是 "数字-数字"）时不做判断，保持既有行为，不因脏数据让 regen 失败。
+    if [[ -n "$hop" ]]; then
+        hs="${hop%%-*}"
+        he="${hop##*-}"
+        if [[ "$hs" =~ ^[0-9]+$ && "$he" =~ ^[0-9]+$ ]] &&
+            (( 10#$port >= 10#$hs && 10#$port <= 10#$he )); then
+            oc_err "主端口 ${port} 落在端口跳跃区间 ${hop} 内，服务端 listen 与转发规则会冲突"
+            oc_err "请把端口改到 ${hop} 之外，或重新安装以调整端口段"
+            return 1
+        fi
+    fi
     if [[ -z "$crt_file" || -z "$key_file" || ! -f "$crt_file" || ! -f "$key_file" ]]; then
         oc_err "数据库记录的证书不存在（cert=${crt_file:-空} key=${key_file:-空}），请重新安装以重新签发"
         return 1
@@ -570,6 +651,7 @@ proto_hysteria2_clash() {
     pw="$(db_get hysteria2 password "")"
     port="$(db_get hysteria2 port "")"
     [[ -n "$pw" && -n "$port" ]] || return 1
+    ocp_hy2_creds_ok "$pw" || return 1
     sni="$(db_get hysteria2 sni bing.com)"
     obfs="$(db_get hysteria2 obfs off)"
     obfs_pw="$(db_get hysteria2 obfs_password "")"
@@ -597,10 +679,20 @@ proto_hysteria2_clash() {
 }
 
 proto_hysteria2_surge() {
-    local pw port sni hop line host
+    local pw port sni hop line host obfs
     pw="$(db_get hysteria2 password "")"
     port="$(db_get hysteria2 port "")"
     [[ -n "$pw" && -n "$port" ]] || return 1
+    ocp_hy2_creds_ok "$pw" || return 1
+    # salamander 混淆在 Surge 侧是 salamander-password 参数，官方手册标注
+    # 「Mac 6.4.3+」，iOS 未列出；旧版 / iOS 遇到未知参数会整行解析失败。
+    # 服务端开了混淆而客户端不带，握手必然失败，所以宁可不给节点也不给坏节点。
+    obfs="$(db_get hysteria2 obfs off)"
+    if [[ "$obfs" == "salamander" ]]; then
+        oc_err "Surge 的 salamander 混淆需要 Mac 6.4.3+（iOS 未列出），已跳过该节点"
+        oc_err "  需要 Surge 节点可关闭服务端 salamander 混淆，或改用 Loon / sing-box / mihomo"
+        return 1
+    fi
     sni="$(db_get hysteria2 sni bing.com)"
     hop="$(db_get hysteria2 hop "")"
     host="$(ocp_hy2_ip)"
@@ -635,19 +727,20 @@ proto_hysteria2_singbox() {
         hop_ports="${hop/-/:}"
     fi
 
-    jq -n \
-        --argjson port "$port" --arg server "$host" --arg pw "$pw" --arg tag "$name" \
+    # 密码与混淆密码走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
+    OC_JQ_PW="$pw" OC_JQ_OBFS_PW="$obfs_pw" jq -n \
+        --argjson port "$port" --arg server "$host" --arg tag "$name" \
         --arg sni "$sni" --argjson insecure "$ins" \
-        --arg obfs "$obfs" --arg obfs_pw "$obfs_pw" --arg hop_ports "$hop_ports" '
+        --arg obfs "$obfs" --arg hop_ports "$hop_ports" '
         {
             type: "hysteria2",
             tag: $tag,
             server: $server,
             server_port: $port,
-            password: $pw
+            password: env.OC_JQ_PW
         }
-        + (if $obfs == "salamander" and $obfs_pw != "" then
-              {obfs: {type: "salamander", password: $obfs_pw}}
+        + (if $obfs == "salamander" and env.OC_JQ_OBFS_PW != "" then
+              {obfs: {type: "salamander", password: env.OC_JQ_OBFS_PW}}
            else {} end)
         + (if $hop_ports != "" then {server_ports: [$hop_ports]} else {} end)
         + {tls: ({enabled: true, server_name: $sni}
@@ -662,6 +755,7 @@ proto_hysteria2_loon() {
     pw="$(db_get hysteria2 password "")"
     port="$(db_get hysteria2 port "")"
     [[ -n "$pw" && -n "$port" ]] || return 1
+    ocp_hy2_creds_ok "$pw" || return 1
     sni="$(db_get hysteria2 sni bing.com)"
     hop="$(db_get hysteria2 hop "")"
     obfs="$(db_get hysteria2 obfs off)"

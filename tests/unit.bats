@@ -331,6 +331,30 @@ EOF
     [ "$(printf '%s' "$output" | jq -r .tag)" = "Hysteria2" ]
 }
 
+# Surge 的 salamander 混淆：官方手册标注 salamander-password 需 Mac 6.4.3+、iOS 未列出，
+# 旧版 / iOS 遇到未知参数会整行解析失败，而服务端开了混淆客户端不带必然握手失败，
+# 所以宁可不输出节点。
+@test "hysteria2_surge_skips_when_salamander_enabled" {
+    write_db '{"installed":["hysteria2"],"settings":{"ip":"1.2.3.4"},
+      "hysteria2":{"password":"p","port":"23456","sni":"bing.com","tls_mode":"self",
+      "obfs":"salamander","obfs_password":"obfspw"}}'
+    run proto_hysteria2_surge
+    [ "$status" -ne 0 ] || { echo "Surge 侧应报不支持：$output"; return 1; }
+    # bats 的 run 会把 stderr 一起收进 $output，所以这里断言"没有节点行"而不是"无输出"
+    [[ "$output" != *"= hysteria2,"* ]] || { echo "不该输出坏节点行：$output"; return 1; }
+    [[ "$output" == *"Mac 6.4.3+"* ]] || { echo "错误信息没说明版本要求：$output"; return 1; }
+    # Loon 侧支持 salamander-password，仍要正常输出
+    run proto_hysteria2_loon
+    [ "$status" -eq 0 ] || { echo "Loon 应支持 salamander：$output"; return 1; }
+    [[ "$output" == *"salamander-password=obfspw"* ]] || { echo "Loon 缺 salamander-password：$output"; return 1; }
+    # 关掉混淆后 Surge 恢复正常
+    write_db '{"installed":["hysteria2"],"settings":{"ip":"1.2.3.4"},
+      "hysteria2":{"password":"p","port":"23456","sni":"bing.com","tls_mode":"self","obfs":"off"}}'
+    run proto_hysteria2_surge
+    [ "$status" -eq 0 ] || { echo "obfs=off 时 Surge 应正常：$output"; return 1; }
+    [[ "$output" == *"hysteria2"* ]] || { echo "Surge 行不对：$output"; return 1; }
+}
+
 # ---------- REALITY 密钥：函数 stdout 必须只有两行纯密钥 ----------
 # 曾经 reality_keypair 成功时把 "[✓] ...已写入" 打到 stdout，
 # 调用方 $() 捕获后把这行日志当成了私钥写进 config.json（xray 报 invalid privateKey）。
@@ -787,6 +811,49 @@ EOS
     tags="$(printf '%s\n' "$output" | jq -r .tag 2>/dev/null)"
     [ "$(printf '%s\n' "$tags" | sort -u | wc -l | tr -d ' ')" -eq 2 ] || {
         echo "tag 未去重：$tags"; return 1; }
+}
+
+@test "share_dual_clash_names_are_unique" {
+    # mihomo 要求 proxies 的 name 全局唯一，重名不是覆盖而是整份配置加载失败
+    # （MetaCubeX/mihomo config/config.go:910 `proxy %s is the duplicate name`）
+    write_db '{"installed":["anytls"],"settings":{"ip":"1.2.3.4","ip6":"2a0e:97c0:3f6::1ab"},
+      "anytls":{"port":"58316","password":"pw123456789012","sni":"bing.com","tls_mode":"self"}}'
+    run share_dual anytls clash
+    [ "$status" -eq 0 ] || { echo "生成失败：$output"; return 1; }
+    local names
+    names="$(printf '%s\n' "$output" | sed -n 's/^[[:space:]]*-[[:space:]]*name:[[:space:]]*"\(.*\)"$/\1/p')"
+    [ "$(printf '%s\n' "$names" | grep -c .)" -eq 2 ] || { echo "应有两份节点：$output"; return 1; }
+    [ "$(printf '%s\n' "$names" | sort -u | wc -l | tr -d ' ')" -eq 2 ] || {
+        echo "节点名未去重：$names"; return 1; }
+}
+
+@test "share_dual_surge_and_loon_names_are_unique" {
+    # Surge / Loon 的节点名在行首（后面跟 " = "），双栈第二份加 -v4/-v6 后缀
+    write_db '{"installed":["anytls"],"settings":{"ip":"1.2.3.4","ip6":"2a0e:97c0:3f6::1ab"},
+      "anytls":{"port":"58316","password":"pw123456789012","sni":"bing.com","tls_mode":"self"}}'
+    local fmt names
+    for fmt in surge loon; do
+        run share_dual anytls "$fmt"
+        [ "$status" -eq 0 ] || { echo "$fmt 生成失败：$output"; return 1; }
+        names="$(printf '%s\n' "$output" | sed -n 's/^\(.*\) = .*/\1/p')"
+        [ "$(printf '%s\n' "$names" | grep -c .)" -eq 2 ] || { echo "$fmt 应有两行：$output"; return 1; }
+        [ "$(printf '%s\n' "$names" | sort -u | wc -l | tr -d ' ')" -eq 2 ] || {
+            echo "$fmt 节点名未去重：$names"; return 1; }
+    done
+}
+
+@test "share_dual_single_stack_keeps_original_names" {
+    # 单栈只有一份，名字必须保持原样（改名会打断用户已有的策略组引用）
+    write_db '{"installed":["anytls"],"settings":{"ip":"1.2.3.4"},
+      "anytls":{"port":"58316","password":"pw123456789012","sni":"bing.com","tls_mode":"self"}}'
+    net_ipv6() { printf ''; }
+    local fmt
+    for fmt in clash surge loon; do
+        run share_dual anytls "$fmt"
+        [ "$status" -eq 0 ] || { echo "$fmt 生成失败：$output"; return 1; }
+        [[ "$output" != *"-v4"* && "$output" != *"-v6"* ]] || {
+            echo "$fmt 单栈不该加后缀：$output"; return 1; }
+    done
 }
 
 @test "share_dual_singbox_is_single_line_json" {
@@ -1320,14 +1387,20 @@ write_db_vless() {
     [[ "$output" != *"flow="* ]] || { echo "XHTTP 行不该带 flow"; return 1; }
 }
 
-@test "vless_xhttp_loon_uses_transport_and_h2" {
+@test "vless_xhttp_loon_reports_unsupported" {
+    # Loon 官方手册（docs/cn/node.md）与示例配置（LoonExampleConfig 2026.09.11）里
+    # VLESS 的 transport 只有 tcp / ws / http，没有 xhttp；给一个不认的传输只会得到
+    # 一个连不上的节点，所以必须报不支持而不是硬输出。
     write_db_vless ',"transport":"xhttp","xhttp_path":"/abcd1234"'
     run proto_vless_reality_loon
-    [ "$status" -eq 0 ] || { echo "生成失败"; return 1; }
-    [[ "$output" == *"transport=xhttp"* ]] || { echo "缺 transport=xhttp：$output"; return 1; }
-    [[ "$output" == *"path=/abcd1234"* ]] || { echo "缺 path"; return 1; }
-    [[ "$output" == *"alpn=h2"* ]] || { echo "REALITY 下 alpn 必须是 h2"; return 1; }
-    [[ "$output" != *"flow="* ]] || { echo "XHTTP 行不该带 flow"; return 1; }
+    [ "$status" -ne 0 ] || { echo "Loon 没有 xhttp，应该报不支持"; return 1; }
+    [[ "$output" == *"不支持 XHTTP"* ]] || { echo "错误信息没说明原因：$output"; return 1; }
+    # tcp 传输仍然要正常出节点
+    write_db_vless ',"transport":"tcp"'
+    run proto_vless_reality_loon
+    [ "$status" -eq 0 ] || { echo "tcp 传输应正常生成：$output"; return 1; }
+    [[ "$output" == *"transport=tcp"* ]] || { echo "缺 transport=tcp：$output"; return 1; }
+    [[ "$output" == *"over-tls=true"* ]] || { echo "REALITY 行必须带 over-tls=true：$output"; return 1; }
 }
 
 @test "vless_xhttp_singbox_reports_unsupported" {
@@ -1404,13 +1477,14 @@ write_db_vless() {
     grep -qx '    password: "deadbeef"' <<< "$output" || { echo "缺 password"; return 1; }
 }
 
-@test "mieru_loon_line_matches_official_format" {
+@test "mieru_loon_reports_unsupported" {
+    # Loon 官方协议清单（docs/cn/node.md）与示例配置里都没有 mieru，
+    # 之前输出的 `mieru,ip,port,"user","pw"` 在 Loon 里是解析不了的坏节点。
     write_db '{"installed":["mieru"],"settings":{"ip":"1.2.3.4"},
       "mieru":{"port":"2090","password":"deadbeef","username":"oneclick"}}'
     run proto_mieru_loon
-    [ "$status" -eq 0 ] || { echo "生成失败"; return 1; }
-    [ "$output" = 'Mieru = mieru,1.2.3.4,2090,"oneclick","deadbeef"' ] || {
-        echo "Loon 行与官方格式不符：$output"; return 1; }
+    [ "$status" -ne 0 ] || { echo "Loon 侧应报不支持"; return 1; }
+    [[ "$output" == *"不支持 Mieru"* ]] || { echo "错误信息没说明原因：$output"; return 1; }
 }
 
 @test "mieru_surge_and_singbox_report_unsupported" {
@@ -1425,14 +1499,28 @@ write_db_vless() {
 @test "share_skips_formats_the_client_lacks" {
     run _share_unsupported mieru surge
     [ "$status" -eq 0 ] || { echo "mieru/surge 应跳过"; return 1; }
+    run _share_unsupported mieru loon
+    [ "$status" -eq 0 ] || { echo "mieru/loon 应跳过（Loon 无 mieru 协议）"; return 1; }
     run _share_unsupported snell loon
     [ "$status" -eq 0 ] || { echo "snell/loon 应跳过"; return 1; }
     write_db '{"installed":["vless_reality"],"vless_reality":{"transport":"xhttp"}}'
     run _share_unsupported vless_reality singbox
     [ "$status" -eq 0 ] || { echo "xhttp/singbox 应跳过"; return 1; }
+    run _share_unsupported vless_reality loon
+    [ "$status" -eq 0 ] || { echo "xhttp/loon 应跳过（Loon 无 xhttp 传输）"; return 1; }
     write_db '{"installed":["vless_reality"],"vless_reality":{"transport":"tcp"}}'
     run _share_unsupported vless_reality singbox
     [ "$status" -ne 0 ] || { echo "tcp/singbox 不该跳过"; return 1; }
+    run _share_unsupported vless_reality loon
+    [ "$status" -ne 0 ] || { echo "tcp/loon 不该跳过"; return 1; }
+    write_db '{"installed":["hysteria2"],"hysteria2":{"obfs":"salamander"}}'
+    run _share_unsupported hysteria2 surge
+    [ "$status" -eq 0 ] || { echo "salamander/surge 应跳过（需 Mac 6.4.3+）"; return 1; }
+    run _share_unsupported hysteria2 loon
+    [ "$status" -ne 0 ] || { echo "salamander/loon 不该跳过（Loon 支持 salamander-password）"; return 1; }
+    write_db '{"installed":["hysteria2"],"hysteria2":{"obfs":"off"}}'
+    run _share_unsupported hysteria2 surge
+    [ "$status" -ne 0 ] || { echo "obfs=off 的 surge 不该跳过"; return 1; }
 }
 
 @test "mieru_unit_starts_proxy_and_skips_uds_hardening" {

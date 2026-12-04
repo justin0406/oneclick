@@ -253,15 +253,6 @@ oc_ask_into() {
     printf -v "$__var" '%s' "${ans:-$def}"
 }
 
-# 不回显提问
-oc_ask_secret() {
-    local prompt="$1" ans
-    printf '%b%s%b: ' "$C_Y" "$prompt" "$C_N" >&2
-    read -rs ans || ans=""
-    printf '\n' >&2
-    printf '%s' "$ans"
-}
-
 # 菜单：stdout 输出编号（0 = 返回）
 oc_menu() {
     local title="$1"; shift
@@ -278,8 +269,14 @@ oc_menu() {
         printf '%b请选择 [0-%d]: %b' "$C_Y" "${#items[@]}" "$C_N" >&2
         if ! read -r sel; then return 1; fi
         sel="${sel//[[:space:]]/}"
-        if [[ "$sel" =~ ^[0-9]+$ ]] && ((sel >= 0 && sel <= ${#items[@]})); then
-            printf '%s' "$sel"
+        # 10# 强制十进制：bash 的算术比较会把 08 / 09 当八进制，报
+        # "value too great for base" 并让整个菜单崩掉。输出也走 10# 归一化，
+        # 否则调用方的 $((sel - 1)) 会在同一个输入上再崩一次。
+        # 限长 9 位：超过 18 位的数字会按 64 位回绕（18446744073709551616
+        # 会被算成 0），误选成"返回"；菜单项数远小于 10^9，直接判非法重试。
+        if [[ "$sel" =~ ^[0-9]+$ && ${#sel} -le 9 ]] \
+                && ((10#$sel >= 0 && 10#$sel <= ${#items[@]})); then
+            printf '%s' "$((10#$sel))"
             return 0
         fi
         oc_warn "输入无效，请重新选择"

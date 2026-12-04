@@ -33,9 +33,11 @@ ocp_vless_reality_keys() {
 
 # 端口协商：OC_ARG_PORT > 交互（默认随机高位端口）；占用时提示换端口。
 ocp_vless_reality_port() {
-    local port="${OC_ARG_PORT:-}" alt def
+    local port="${OC_ARG_PORT:-}" alt def old
     # 契约顺序：OC_ARG_PORT -> 已装端口 -> 交互（Y=443，N=随机高位）
     def="$(proto_vless_reality_meta | sed -n 's/^port=//p')"
+    # 重装且端口等于旧端口时跳过占用检查：那是我们自己的监听，稍后会 stop。
+    old="$(db_get vless_reality port "")"
     if [[ -z "$port" ]]; then
         if [[ -n "$def" ]]; then
             port="$def"
@@ -57,7 +59,7 @@ ocp_vless_reality_port() {
     fi
     # 唯一权威校验器：与其他协议共用 _net_port_num（含位数上限与前导零处理）
     _net_port_num "$port" >/dev/null || { oc_err "端口不合法（需 1-65535）：$port"; return 1; }
-    if net_port_in_use "$port" tcp; then
+    if [[ "$port" != "$old" ]] && net_port_in_use "$port" tcp; then
         if [[ -n "$OC_ARG_PORT" ]]; then
             alt="$(net_port_pick "$port" tcp)"
             oc_err "端口 $port 已被占用（--port 指定）；可换空闲端口，例如 --port ${alt:-$def}"
@@ -157,12 +159,11 @@ ocp_vless_reality_cfg_write() {
     mkdir -p "$dir"
     [[ -n "$out" ]] && mkdir -p "$(dirname -- "$out")"
     tmp="${cfg}.tmp.$$"
-    if ! jq -n \
+    # 凭据（VLESS uuid / x25519 私钥 / shortId）走环境变量传给 jq，不进 argv：
+    # --arg 会把值放到命令行上，同机任何用户 ps -ef 都能读到明文私钥。
+    if ! OC_JQ_UUID="$uuid" OC_JQ_PRIV="$priv" OC_JQ_SID="$sid" jq -n \
         --argjson port "$port" \
-        --arg uuid "$uuid" \
-        --arg priv "$priv" \
         --arg sni "$sni" \
-        --arg sid "$sid" \
         --arg dest "$dest" \
         --arg path "${path:-/}" \
         --argjson xhttp "$xhttp" \
@@ -175,7 +176,7 @@ ocp_vless_reality_cfg_write() {
                 protocol: "vless",
                 settings: {
                     clients: [{
-                        id: $uuid,
+                        id: env.OC_JQ_UUID,
                         flow: (if $xhttp == 1 then "" else "xtls-rprx-vision" end)
                     }],
                     decryption: "none"
@@ -188,8 +189,8 @@ ocp_vless_reality_cfg_write() {
                         dest: $dest,
                         xver: 0,
                         serverNames: [$sni],
-                        privateKey: $priv,
-                        shortIds: [$sid]
+                        privateKey: env.OC_JQ_PRIV,
+                        shortIds: [env.OC_JQ_SID]
                     }
                 } + (if $xhttp == 1
                      then {xhttpSettings: {path: $path, mode: "auto"}}
@@ -794,29 +795,32 @@ proto_vless_reality_singbox() {
     pub="$(db_get "$key" public_key "")"
     name="${OC_PROTO_TITLE[$key]:-VLESS-Reality}"
     [[ -z "$ip" ]] && return 1
-    # sing-box 的 uTLS 目前不发 X25519MLKEM768 密钥共享，而 Xray >= 26.9.9 的
-    # REALITY 服务端会拒绝这类 ClientHello（SagerNet/sing-box#4520，尚未修复）。
-    # 片段仍按标准格式输出（等上游修好后即可用），但必须让用户知道现状。
-    oc_warn "sing-box 客户端暂不支持 Xray ≥26.9.9 的 REALITY（上游 issue #4520）；此节点请用 Surge/Loon/mihomo 连接" >&2
-    jq -c -n \
+    # Xray >= 26.9.8 的 REALITY 要求 ClientHello 的 key_share 里 X25519MLKEM768 排在 X25519 之前
+    # （SagerNet/sing-box#4520，issue 仍 open）。sing-box <= 1.14.4 的 uTLS 还在过滤这个 group，
+    # 连本项目服务端会被静默 fallback 到 dest、客户端报 reality verification failed；1.14.5 起
+    # 已删掉这段过滤（只覆盖 chrome 指纹，firefox/safari/edge/ios/qq 仍无混合密钥共享、
+    # randomized 不稳定）。片段仍按标准格式输出，但必须让用户知道版本边界。
+    # 另：1.14.5+ 的 ClientHello 从约 500 字节涨到约 1.7KB，部分网络（如俄区 DPI）会截断 TLS
+    # 记录甚至整 IP 封禁，临时规避是把 utls.fingerprint 改成 firefox。
+    oc_warn "sing-box ≤1.14.4 连不上 Xray ≥26.9.8 的 REALITY（上游 issue #4520），≥1.14.5 已修复；部分网络下大 ClientHello 可能被 DPI 拦截，可把 fingerprint 改成 firefox" >&2
+    # uuid / shortId 是凭据，走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
+    OC_JQ_UUID="$uuid" OC_JQ_SID="$sid" jq -c -n \
         --arg tag "$name" \
         --arg server "$ip" \
         --argjson port "$port" \
-        --arg uuid "$uuid" \
         --arg sni "$sni" \
         --arg pbk "$pub" \
-        --arg sid "$sid" \
         '{
             type: "vless",
             tag: $tag,
             server: $server,
             server_port: $port,
-            uuid: $uuid,
+            uuid: env.OC_JQ_UUID,
             flow: "xtls-rprx-vision",
             tls: {
                 enabled: true,
                 server_name: $sni,
-                reality: {enabled: true, public_key: $pbk, short_id: $sid},
+                reality: {enabled: true, public_key: $pbk, short_id: env.OC_JQ_SID},
                 utls: {enabled: true, fingerprint: "chrome"}
             }
         }'
@@ -841,11 +845,13 @@ proto_vless_reality_loon() {
     [[ -n "$ip" && -n "$uuid" && -n "$sid" && -n "$pub" ]] || return 1
     name="$(oc_loon_name "$key")"
     if [[ "$transport" == "xhttp" ]]; then
-        # XHTTP + REALITY：Loon 里 public-key 同样隐含 TLS；REALITY 下 alpn 只能 h2，
-        # 与官方 XHTTP 示例一致（示例未写 over-tls，靠 public-key 触发 REALITY）。
-        printf '%s = VLESS,%s,%s,"%s",transport=xhttp,path=%s,host=%s,alpn=h2,public-key="%s",short-id=%s,sni=%s,udp=true,block-quic=false\n' \
-            "$name" "$ip" "$port" "$uuid" "$path" "$sni" "$pub" "$sid" "$sni"
-        return 0
+        # Loon 官方手册（docs/cn/node.md）与示例配置（LoonExampleConfig，2026.09.11）
+        # 里 VLESS 的 transport 只有 tcp / ws / http，没有 xhttp；官方 vlessReality
+        # 示例也是 transport=tcp。给一个 Loon 不认的传输只会得到一个连不上的节点，
+        # 所以直接跳过（聚合订阅走 _share_unsupported 静默跳过）。
+        oc_err "Loon 不支持 XHTTP 传输（官方 VLESS transport 只有 tcp/ws/http），已跳过该节点"
+        oc_err "  需要 Loon 节点可把传输改为 tcp，或改用 mihomo / sing-box"
+        return 1
     fi
     # 参数对齐 Loon 官方示例（LoonExampleConfig/Nodes/ExampleNodes.list 的
     # vlessReality 行）：flow 紧跟 transport，public-key/short-id 在 sni 之前。

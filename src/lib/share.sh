@@ -76,6 +76,29 @@ share_dual() {
                 [[ "$ip" != *:* ]] && sfx="v4"
                 out="$(printf '%s' "$out" | jq -c --arg s "-$sfx" '.tag = ((.tag // "node") + $s)')"
             fi
+        elif [[ "$format" == "clash" && $n -gt 1 ]]; then
+            # mihomo 要求 proxies 里的 name 全局唯一，重名不是"后者覆盖前者"而是整份
+            # 配置加载失败（MetaCubeX/mihomo config/config.go:910
+            # `proxy %s is the duplicate name`）。双栈第二份给节点名加 -v4/-v6 后缀，
+            # 与上面 sing-box 的 tag 处理一致；只改第一处 name（节点自己的名字）。
+            local sfx="v6"
+            [[ "$ip" != *:* ]] && sfx="v4"
+            out="$(printf '%s\n' "$out" | awk -v s="-$sfx" '
+                !done && /^[[:space:]]*-[[:space:]]*name:[[:space:]]*"/ {
+                    sub(/"[[:space:]]*$/, s "\"", $0); done=1
+                }
+                { print }')"
+        elif [[ ( "$format" == "surge" || "$format" == "loon" ) && $n -gt 1 ]]; then
+            # Surge / Loon 的节点名在行首、后面跟 " = "，给第二份加同样的后缀，
+            # 双栈时名字唯一、用户也能分清 v4/v6。只改第一行（片段本身是单行）。
+            local sfx="v6"
+            [[ "$ip" != *:* ]] && sfx="v4"
+            out="$(printf '%s\n' "$out" | awk -v s="-$sfx" '
+                NR==1 {
+                    i = index($0, " = ")
+                    if (i > 0) $0 = substr($0, 1, i-1) s substr($0, i)
+                }
+                { print }')"
         fi
         printf '%s\n' "$out"
     done
@@ -132,9 +155,17 @@ share_render_uri() {
 _share_unsupported() {
     local key="$1" fmt="$2"
     case "$key:$fmt" in
-        snell:loon|mieru:surge|mieru:singbox) return 0 ;;
+        snell:loon|mieru:surge|mieru:singbox|mieru:loon) return 0 ;;
         vless_reality:singbox)
             [[ "$(db_get vless_reality transport tcp)" == "xhttp" ]] && return 0
+            ;;
+        vless_reality:loon)
+            # Loon 的 VLESS transport 只有 tcp/ws/http，没有 xhttp
+            [[ "$(db_get vless_reality transport tcp)" == "xhttp" ]] && return 0
+            ;;
+        hysteria2:surge)
+            # Surge 的 salamander-password 需要 Mac 6.4.3+，iOS 未列出
+            [[ "$(db_get hysteria2 obfs off)" == "salamander" ]] && return 0
             ;;
     esac
     return 1

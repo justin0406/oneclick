@@ -20,18 +20,24 @@ dl_mirror_url() {
     printf '%s/%s' "${prefix%/}" "$url"
 }
 
-# dl_fetch <url> <out> [sha256]
+# dl_fetch <url> <out> [sha256] [direct]
+#   direct=1：只走直连，不经镜像。校验文件（sidecar）必须用它——镜像既能替换二进制，
+#   也能替换同名 .dgst/.sha256，两边都走镜像等于没校验。
 dl_fetch() {
-    local url="$1" out="$2" sha="${3:-}"
+    local url="$1" out="$2" sha="${3:-}" direct="${4:-0}"
     local -a urls=()
     local m tmp src attempt ok=0
-    m="$(dl_mirror_url "$url")"
-    # 配了镜像就优先走镜像：国内用户设镜像正是因为直连不通，
-    # 先试直连要白耗 3×10s 连接超时才轮到镜像。镜像失败再回退直连。
-    if [[ "$m" != "$url" ]]; then
-        urls=("$m" "$url")
-    else
+    if [[ "$direct" == "1" ]]; then
         urls=("$url")
+    else
+        m="$(dl_mirror_url "$url")"
+        # 配了镜像就优先走镜像：国内用户设镜像正是因为直连不通，
+        # 先试直连要白耗 3×10s 连接超时才轮到镜像。镜像失败再回退直连。
+        if [[ "$m" != "$url" ]]; then
+            urls=("$m" "$url")
+        else
+            urls=("$url")
+        fi
     fi
     mkdir -p "$(dirname "$out")" 2>/dev/null || true
     tmp="${out}.part.$$"
@@ -72,6 +78,9 @@ dl_latest_tag() {
     if [[ -z "$tag" && -n "$prefix" ]]; then
         tag="$(curl -fsSL --connect-timeout 10 --max-time 30 "${prefix%/}/$api" 2>/dev/null \
             | jq -r '.tag_name // empty' 2>/dev/null)"
+        # 版本号来自镜像：二进制仍会被直连的官方哈希校验，但"哪个是最新的"由镜像说了算，
+        # 它可以把版本钉回一个已知有漏洞的旧版。提示必须走 stderr（stdout 是返回值，会被 $() 吃掉）。
+        [[ -n "$tag" ]] && oc_warn "版本号来自镜像（${prefix%/}）：$repo → $tag" >&2
     fi
     printf '%s' "$tag"
 }
@@ -100,15 +109,13 @@ dl_hy2_latest_tag() {
 # 这样任意版本都能动态取到官方哈希，不必在代码里维护"版本 → 哈希"静态表。
 # tag 传 latest 时先解析成真实 tag。取不到（老资产无 digest / API 限流）输出空。
 dl_asset_digest() {
-    local repo="$1" tag="$2" asset="$3" api prefix json
+    local repo="$1" tag="$2" asset="$3" api json
     [[ "$tag" == "latest" ]] && tag="$(dl_latest_tag "$repo")"
     [[ -n "$tag" ]] || return 0
     api="https://api.github.com/repos/$repo/releases/tags/$tag"
-    prefix="${OC_GH_PROXY:-$(db_get settings gh_proxy "")}"
+    # 只走直连 api.github.com：镜像返回的 digest 可以和它自己替换过的二进制配套，
+    # 等于让镜像给自己发合格证。取不到就输出空，由调用方降级到静态表 / 结构校验。
     json="$(curl -fsSL --connect-timeout 10 --max-time 30 "$api" 2>/dev/null)"
-    if [[ -z "$json" && -n "$prefix" ]]; then
-        json="$(curl -fsSL --connect-timeout 10 --max-time 30 "${prefix%/}/$api" 2>/dev/null)"
-    fi
     [[ -n "$json" ]] || return 0
     printf '%s' "$json" | jq -r --arg a "$asset" '
         (.assets[]? | select(.name == $a) | .digest // empty)
@@ -139,9 +146,19 @@ dl_unzip() {
 
 # 解压 tar.*：dl_untar <tar> <destdir>
 dl_untar() {
-    local tar="$1" dest="$2"
-    mkdir -p "$dest"
-    tar -xf "$tar" -C "$dest"
+    local tar="$1" dest="$2" bad
+    mkdir -p "$dest" || return 1
+    # 成员预扫：绝对路径与 .. 组件都能写到 dest 之外（GNU tar 只剥前导 /，不剥 ..）。
+    # 报出的成员名只用于提示，先截断长度，避免超长名字撑爆错误输出。
+    bad="$(tar -tf "$tar" 2>/dev/null \
+        | awk '/^\// || /(^|\/)\.\.(\/|$)/ { print substr($0, 1, 120); exit }')"
+    if [[ -n "$bad" ]]; then
+        oc_err "压缩包含越界路径，已拒绝解压：$bad"
+        return 1
+    fi
+    # 本脚本以 root 运行：默认会保留成员自带的属主与权限（4755 成员直接落成 setuid），
+    # 换成当前用户与 umask 派生的权限。
+    tar -xf "$tar" -C "$dest" --no-same-owner --no-same-permissions
 }
 
 # ===========================================================================
@@ -183,18 +200,19 @@ dl_sidecar_sha() {
     tmp="$(mktemp "$dir/.sidecar.XXXXXX" 2>/dev/null)" || return 0
     case "$style" in
         dgst)
-            if dl_fetch "$url.dgst" "$tmp" >/dev/null 2>&1; then
+            # direct=1：校验文件只从上游直连取，不经镜像
+            if dl_fetch "$url.dgst" "$tmp" "" 1 >/dev/null 2>&1; then
                 sha="$(_dl_sha_from_dgst "$tmp")"
             fi
             ;;
         hashlist)
             # hysteria 的清单是整个 release 共用一个 hashes.txt
-            if dl_fetch "${url%/*}/hashes.txt" "$tmp" >/dev/null 2>&1; then
+            if dl_fetch "${url%/*}/hashes.txt" "$tmp" "" 1 >/dev/null 2>&1; then
                 sha="$(_dl_sha_from_hashlist "$tmp" "$asset")"
             fi
             ;;
         plain)
-            if dl_fetch "$url.sha256" "$tmp" >/dev/null 2>&1; then
+            if dl_fetch "$url.sha256" "$tmp" "" 1 >/dev/null 2>&1; then
                 sha="$(_dl_sha_from_hashlist "$tmp" "$asset")"
                 # 有些项目只写裸哈希一行
                 [[ -z "$sha" ]] && sha="$(sed -n 's/^\([0-9a-fA-F]\{64\}\)$/\1/p' "$tmp" | head -n1)"
@@ -223,15 +241,20 @@ _dl_unverified_blocked() {
     [[ "$m" != "$url" ]]
 }
 
-# dl_verify_fetch <url> <out> <style> <asset-name>
+# dl_verify_fetch <url> <out> <style> <asset-name> [static-sha256]
 #   下载资产并校验。哈希来源按可靠性递降：
-#     1) 上游 sidecar 校验文件（dgst / hashes.txt / .sha256）
-#     2) GitHub release API 的 per-asset digest（无 sidecar 的项目也能覆盖）
-#     3) 都拿不到：直连时退化为结构校验；走了镜像则默认阻断（可被
+#     1) 上游 sidecar 校验文件（dgst / hashes.txt / .sha256）——只走直连
+#     2) GitHub release API 的 per-asset digest——只走直连
+#     3) 调用方传入的代码内静态哈希表（钉死版本的官方哈希，与镜像无关）
+#     4) 都拿不到：直连时退化为结构校验；走了镜像则默认阻断（可被
 #        OC_ALLOW_UNVERIFIED=1 显式放行），避免镜像静默替换二进制。
 #   style: dgst | hashlist | plain（有上游校验文件）| none（该上游不发布校验文件）
+#   static-sha256：可选，proto 文件里钉死版本的官方哈希。sidecar 与 API 都拿不到时
+#     用它兜底，这样"配了镜像 + GitHub API 限流"仍能装上被钉死版本的资产，
+#     不必靠 OC_ALLOW_UNVERIFIED=1 永久关掉守卫。
 dl_verify_fetch() {
-    local url="$1" out="$2" style="$3" asset="$4" dir sha rt
+    local url="$1" out="$2" style="$3" asset="$4" static_sha="${5:-}" dir sha="" rt=""
+    local static_used=0
     dir="$(dirname -- "$out")"
     mkdir -p "$dir" 2>/dev/null || true
     if ! dl_fetch "$url" "$out"; then
@@ -245,12 +268,21 @@ dl_verify_fetch() {
     if [[ -z "$sha" ]] && rt="$(_dl_gh_repo_tag "$url")"; then
         sha="$(dl_asset_digest "${rt%%$'\t'*}" "${rt#*$'\t'}" "$asset")"
     fi
+    # 静态表只补位，不覆盖上游哈希：上游拿得到就以上游为准
+    if [[ -z "$sha" && -n "$static_sha" ]]; then
+        sha="$static_sha"
+        static_used=1
+    fi
     if [[ -n "$sha" ]]; then
         if ! dl_verify_sha "$out" "$sha"; then
             rm -f -- "$out"
             return 1
         fi
-        oc_ok "SHA256 校验通过：$(basename "$out")"
+        if (( static_used )); then
+            oc_ok "SHA256 校验通过（代码内置哈希表）：$(basename "$out")"
+        else
+            oc_ok "SHA256 校验通过：$(basename "$out")"
+        fi
         return 0
     fi
     if _dl_unverified_blocked "$url"; then

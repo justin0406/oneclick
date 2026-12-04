@@ -76,7 +76,7 @@ ocp_anytls_fetch_singbox() {
     #   → 代码内静态表（API 不可用时的离线兜底）
     #   → 结构校验（魔数，仅挡镜像错误页）
     if ! dl_verify_fetch "https://github.com/SagerNet/sing-box/releases/download/v${ver}/${asset}" \
-            "$tmpdir/sing-box.tar.gz" none "$asset"; then
+            "$tmpdir/sing-box.tar.gz" none "$asset" "${OC_SINGBOX_SHA256[$asset]:-}"; then
         rm -rf -- "$tmpdir"
         return 1
     fi
@@ -120,9 +120,9 @@ ocp_anytls_write_config() {
     mkdir -p "$dir" || return 1
     chmod 700 "$dir" 2>/dev/null || true
     tmp="${cfg}.tmp.$$"
-    if ! jq -n \
+    # 密码走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
+    if ! OC_JQ_PW="$pw" jq -n \
         --argjson port "$port" \
-        --arg pw "$pw" \
         --arg sni "$sni" \
         --arg cert "$cert" \
         --arg key "$key" \
@@ -134,7 +134,7 @@ ocp_anytls_write_config() {
                 tag: "oneclick-anytls",
                 listen: $bind,
                 listen_port: $port,
-                users: [{name: "oneclick", password: $pw}],
+                users: [{name: "oneclick", password: env.OC_JQ_PW}],
                 tls: {
                     enabled: true,
                     server_name: $sni,
@@ -220,7 +220,7 @@ proto_anytls_meta() {
 }
 
 proto_anytls_install() {
-    local unit port mode sni_hint crt_file key_file sni pw have arch
+    local unit port mode sni_hint crt_file key_file sni pw have arch old
 
     oc_require_root
     [[ -n "${OC_ARCH:-}" ]] || os_detect
@@ -244,7 +244,9 @@ proto_anytls_install() {
     fi
     ocp_anytls_port_ok "$port" || oc_die "端口无效：${port:-空}（需 1-65535）"
     port=$((10#$port))
-    if net_port_in_use "$port" tcp; then
+    # 重装且端口等于旧端口时跳过占用检查：那是我们自己的监听，稍后会 stop。
+    old="$(db_get anytls port "")"
+    if [[ "$port" != "$old" ]] && net_port_in_use "$port" tcp; then
         oc_die "TCP 端口 ${port} 已被占用；建议改用空闲端口：$(net_port_pick "$port" tcp)"
     fi
 
@@ -414,11 +416,11 @@ proto_anytls_upgrade() {
     digest="$(dl_asset_digest SagerNet/sing-box "$tag" "$asset")"
     if [[ -n "$digest" ]]; then
         dl_verify_fetch "https://github.com/SagerNet/sing-box/releases/download/$tag/$asset" \
-            "$tmp/sb.tar.gz" none "$asset" || { rm -rf "$tmp"; return 1; }
+            "$tmp/sb.tar.gz" none "$asset" "${OC_SINGBOX_SHA256[$asset]:-}" || { rm -rf "$tmp"; return 1; }
         dl_verify_sha "$tmp/sb.tar.gz" "$digest" || { rm -rf "$tmp"; return 1; }
     else
         dl_verify_fetch "https://github.com/SagerNet/sing-box/releases/download/$tag/$asset" \
-            "$tmp/sb.tar.gz" none "$asset" || { rm -rf "$tmp"; return 1; }
+            "$tmp/sb.tar.gz" none "$asset" "${OC_SINGBOX_SHA256[$asset]:-}" || { rm -rf "$tmp"; return 1; }
     fi
     if ! dl_untar "$tmp/sb.tar.gz" "$tmp/x"; then
         rm -rf "$tmp"; oc_err "sing-box 解压失败"; return 1
@@ -582,15 +584,16 @@ proto_anytls_singbox() {
     # tag 与 Clash/Surge/Loon 侧节点名保持一致
     name="$(ocp_anytls_name)"
 
-    jq -n \
+    # 密码走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
+    OC_JQ_PW="$pw" jq -n \
         --argjson port "$port" --arg server "$host" --arg tag "$name" \
-        --arg pw "$pw" --arg sni "$sni" --argjson insecure "$ins" '
+        --arg sni "$sni" --argjson insecure "$ins" '
         {
             type: "anytls",
             tag: $tag,
             server: $server,
             server_port: $port,
-            password: $pw,
+            password: env.OC_JQ_PW,
             tls: ({enabled: true, server_name: $sni}
                   + (if $insecure == 1 then {insecure: true} else {} end)
                   + {utls: {enabled: true, fingerprint: "chrome"}})

@@ -94,10 +94,13 @@ os_detect() {
         . /etc/os-release
         OC_OS_ID="${ID:-unknown}"
         OC_OS_VER="${VERSION_ID:-unknown}"
+        # 衍生版（Anolis / openEuler / alinux / amzn …）的 ID 不在支持列表里，
+        # 但会在 ID_LIKE 里写上游发行版；os_family 用它兜底。
+        OC_OS_LIKE="${ID_LIKE:-}"
     elif [[ -f /etc/redhat-release ]]; then
-        OC_OS_ID="centos"; OC_OS_VER="unknown"
+        OC_OS_ID="centos"; OC_OS_VER="unknown"; OC_OS_LIKE=""
     else
-        OC_OS_ID="unknown"; OC_OS_VER="unknown"
+        OC_OS_ID="unknown"; OC_OS_VER="unknown"; OC_OS_LIKE=""
     fi
     case "$(uname -m)" in
         x86_64|amd64)   OC_ARCH="amd64" ;;
@@ -109,11 +112,19 @@ os_detect() {
 }
 
 os_family() {
-    case "$OC_OS_ID" in
-        debian|ubuntu|armbian|raspbian|linuxmint|pop) printf 'debian' ;;
-        centos|rhel|rocky|almalinux|fedora|ol)        printf 'rhel' ;;
-        *)                                            printf 'unknown' ;;
-    esac
+    local id
+    # ID 优先、ID_LIKE 兜底：ID_LIKE 是空格分隔的上游发行版列表（如
+    # "rhel centos fedora"），Anolis / openEuler / alinux / amzn 这类 RHEL
+    # 衍生版只看 ID 会被判成 unknown，装依赖第一步就退出。
+    # 支持列表保持不变：ID_LIKE 只能命中下面已列出的发行版，不放宽到未验证的。
+    # 未加进列表的发行版（gentoo / arch / alpine 等）仍然返回 unknown。
+    for id in "$OC_OS_ID" ${OC_OS_LIKE:-}; do
+        case "$id" in
+            debian|ubuntu|armbian|raspbian|linuxmint|pop) printf 'debian'; return 0 ;;
+            centos|rhel|rocky|almalinux|fedora|ol)        printf 'rhel';   return 0 ;;
+        esac
+    done
+    printf 'unknown'
 }
 
 os_pkg_has() {
@@ -491,15 +502,6 @@ oc_ask_into() {
     printf -v "$__var" '%s' "${ans:-$def}"
 }
 
-# 不回显提问
-oc_ask_secret() {
-    local prompt="$1" ans
-    printf '%b%s%b: ' "$C_Y" "$prompt" "$C_N" >&2
-    read -rs ans || ans=""
-    printf '\n' >&2
-    printf '%s' "$ans"
-}
-
 # 菜单：stdout 输出编号（0 = 返回）
 oc_menu() {
     local title="$1"; shift
@@ -516,8 +518,14 @@ oc_menu() {
         printf '%b请选择 [0-%d]: %b' "$C_Y" "${#items[@]}" "$C_N" >&2
         if ! read -r sel; then return 1; fi
         sel="${sel//[[:space:]]/}"
-        if [[ "$sel" =~ ^[0-9]+$ ]] && ((sel >= 0 && sel <= ${#items[@]})); then
-            printf '%s' "$sel"
+        # 10# 强制十进制：bash 的算术比较会把 08 / 09 当八进制，报
+        # "value too great for base" 并让整个菜单崩掉。输出也走 10# 归一化，
+        # 否则调用方的 $((sel - 1)) 会在同一个输入上再崩一次。
+        # 限长 9 位：超过 18 位的数字会按 64 位回绕（18446744073709551616
+        # 会被算成 0），误选成"返回"；菜单项数远小于 10^9，直接判非法重试。
+        if [[ "$sel" =~ ^[0-9]+$ && ${#sel} -le 9 ]] \
+                && ((10#$sel >= 0 && 10#$sel <= ${#items[@]})); then
+            printf '%s' "$((10#$sel))"
             return 0
         fi
         oc_warn "输入无效，请重新选择"
@@ -541,7 +549,19 @@ db_init() {
     mkdir -p "$OC_BIN_DIR" 2>/dev/null || true
     chmod 700 "$OC_ROOT" 2>/dev/null || true
     if [[ ! -f "$OC_DB" ]]; then
-        printf '{"installed":[],"settings":{}}\n' > "$OC_DB"
+        # 首次建库同样要原子：先写临时文件再 mv。
+        # 直接 `> "$OC_DB"` 在并发/被中断时会留下半截 JSON，之后所有读路径都会
+        # 把它当"库坏了"拒绝服务，比"没建库"更糟。
+        local tmp
+        tmp="$(mktemp "$OC_ROOT/.db.XXXXXX")" || {
+            oc_err "状态库初始化失败：无法在 $OC_ROOT 创建临时文件"
+            return 1
+        }
+        if ! printf '{"installed":[],"settings":{}}\n' > "$tmp" || ! mv -f "$tmp" "$OC_DB"; then
+            rm -f "$tmp"
+            oc_err "状态库初始化失败：无法写入 $OC_DB"
+            return 1
+        fi
     fi
     chmod 600 "$OC_DB" 2>/dev/null || true
 }
@@ -549,18 +569,39 @@ db_init() {
 # 内部：原子应用一个 jq 过滤器。$1=过滤器，其余为 jq 参数（--arg 等）
 _db_apply() {
     local filter="$1"; shift
-    db_init
     local lockfd="" tmp
+    # 锁文件要落在 OC_ROOT 里，先保证目录存在（db_init 在锁内再跑一遍）
+    mkdir -p "$OC_ROOT" 2>/dev/null || true
     if command -v flock >/dev/null 2>&1; then
-        exec {lockfd}>"$OC_ROOT/.db.lock"
-        flock "$lockfd"
+        if ! exec {lockfd}>"$OC_ROOT/.db.lock"; then
+            oc_err "状态库加锁失败：无法打开 $OC_ROOT/.db.lock"
+            return 1
+        fi
+        # 取锁失败必须中止：没拿到锁就写，等于放弃"串行 + 原子替换"的全部保证，
+        # 两个进程会互相覆盖对方的临时文件。
+        if ! flock "$lockfd"; then
+            oc_err "状态库加锁失败：$OC_ROOT/.db.lock"
+            _db_unlock "$lockfd"
+            return 1
+        fi
+    fi
+    # 建库放到锁内：并发首次建库时不会各自写出半截文件
+    if ! db_init; then
+        _db_unlock "$lockfd"
+        return 1
     fi
     tmp="$(mktemp "$OC_ROOT/.db.XXXXXX")" || { _db_unlock "$lockfd"; return 1; }
     if jq "$@" "$filter" "$OC_DB" > "$tmp" 2>/dev/null; then
         chmod 600 "$tmp"
-        mv -f "$tmp" "$OC_DB"
+        if mv -f "$tmp" "$OC_DB"; then
+            _db_unlock "$lockfd"
+            return 0
+        fi
+        # mv 失败必须可见：原来这里无条件 return 0，调用方会以为写成功了
+        rm -f "$tmp"
         _db_unlock "$lockfd"
-        return 0
+        oc_err "状态库写入失败：无法替换 $OC_DB"
+        return 1
     fi
     rm -f "$tmp"
     _db_unlock "$lockfd"
@@ -575,20 +616,44 @@ _db_unlock() {
     exec {fd}>&- 2>/dev/null || true
 }
 
+# 内部：读路径统一前置校验。
+#   返回 0 = 库可读；
+#   返回 1 = 库文件不存在（正常情况，按"没装过"处理）；
+#   返回 2 = 库存在但已损坏（空文件 / 不是合法 JSON 对象），已 oc_err，
+#            调用方必须返回非零，绝不能静默给默认值——那会把"库坏了"伪装成"没装"。
+_db_check() {
+    [[ -f "$OC_DB" ]] || return 1
+    [[ -s "$OC_DB" ]] || { oc_err "状态库损坏：$OC_DB 是空文件"; return 2; }
+    jq -e 'type == "object"' "$OC_DB" >/dev/null 2>&1 || {
+        oc_err "状态库损坏：$OC_DB 不是合法的 JSON 对象"
+        return 2
+    }
+    return 0
+}
+
+# db_get <sec> <key> [default]
+# 语义（保持不变，勿改）：键不存在 **或** 值为空串时都返回 default。
+# 目前没有调用方需要区分这两者（调用方一律靠 default 兜底，如 db_get "$k" port '-'）；
+# 将来真要区分，请新增 db_has_field 之类的新函数，不要改这里的行为。
 db_get() {
-    local sec="$1" key="$2" def="${3:-}" out
-    [[ -f "$OC_DB" ]] || { printf '%s' "$def"; return 0; }
+    local sec="$1" key="$2" def="${3:-}" out rc
+    _db_check; rc=$?
+    if (( rc == 1 )); then
+        printf '%s' "$def"
+        return 0
+    elif (( rc != 0 )); then
+        return 1
+    fi
     out="$(jq -r --arg s "$sec" --arg k "$key" \
-        'if .[$s][$k] == null then empty else (.[$s][$k] | tostring) end' "$OC_DB" 2>/dev/null)"
+        'if .[$s][$k] == null then empty else (.[$s][$k] | tostring) end' "$OC_DB" 2>/dev/null)" || {
+        oc_err "状态库读取失败：$OC_DB（db_get $sec.$key）"
+        return 1
+    }
     printf '%s\n' "${out:-$def}"
 }
 
 db_set() {
     _db_apply '.[$s][$k] = $v' --arg s "$1" --arg k "$2" --arg v "$3"
-}
-
-db_setn() {
-    _db_apply '.[$s][$k] = $v' --arg s "$1" --arg k "$2" --argjson v "$3"
 }
 
 db_del() {
@@ -601,24 +666,33 @@ db_del() {
 }
 
 db_has() {
-    local sec="$1" key="${2:-}"
-    [[ -f "$OC_DB" ]] || return 1
+    local sec="$1" key="${2:-}" out rc
+    _db_check; rc=$?
+    # 库不存在（1）与库损坏（2，已 oc_err）都按"没有"返回 1
+    (( rc == 0 )) || return 1
     if [[ -n "$key" ]]; then
-        [[ "$(jq -r --arg s "$sec" --arg k "$key" '.[$s][$k] != null' "$OC_DB" 2>/dev/null)" == "true" ]]
+        out="$(jq -r --arg s "$sec" --arg k "$key" '.[$s][$k] != null' "$OC_DB" 2>/dev/null)" || {
+            oc_err "状态库读取失败：$OC_DB（db_has $sec.$key）"
+            return 1
+        }
     else
-        jq -e --arg s "$sec" 'has($s)' "$OC_DB" >/dev/null 2>&1
+        out="$(jq -r --arg s "$sec" 'has($s)' "$OC_DB" 2>/dev/null)" || {
+            oc_err "状态库读取失败：$OC_DB（db_has $sec）"
+            return 1
+        }
     fi
-}
-
-db_section_json() {
-    local sec="$1"
-    [[ -f "$OC_DB" ]] || { printf '{}'; return 0; }
-    jq -c --arg s "$sec" '.[$s] // {}' "$OC_DB" 2>/dev/null || printf '{}'
+    [[ "$out" == "true" ]]
 }
 
 db_is_installed() {
-    [[ -f "$OC_DB" ]] || return 1
-    [[ "$(jq -r --arg k "$1" '(.installed // []) | index($k) != null' "$OC_DB" 2>/dev/null)" == "true" ]]
+    local out rc
+    _db_check; rc=$?
+    (( rc == 0 )) || return 1
+    out="$(jq -r --arg k "$1" '(.installed // []) | index($k) != null' "$OC_DB" 2>/dev/null)" || {
+        oc_err "状态库读取失败：$OC_DB（db_is_installed $1）"
+        return 1
+    }
+    [[ "$out" == "true" ]]
 }
 
 db_mark_installed() {
@@ -661,18 +735,24 @@ dl_mirror_url() {
     printf '%s/%s' "${prefix%/}" "$url"
 }
 
-# dl_fetch <url> <out> [sha256]
+# dl_fetch <url> <out> [sha256] [direct]
+#   direct=1：只走直连，不经镜像。校验文件（sidecar）必须用它——镜像既能替换二进制，
+#   也能替换同名 .dgst/.sha256，两边都走镜像等于没校验。
 dl_fetch() {
-    local url="$1" out="$2" sha="${3:-}"
+    local url="$1" out="$2" sha="${3:-}" direct="${4:-0}"
     local -a urls=()
     local m tmp src attempt ok=0
-    m="$(dl_mirror_url "$url")"
-    # 配了镜像就优先走镜像：国内用户设镜像正是因为直连不通，
-    # 先试直连要白耗 3×10s 连接超时才轮到镜像。镜像失败再回退直连。
-    if [[ "$m" != "$url" ]]; then
-        urls=("$m" "$url")
-    else
+    if [[ "$direct" == "1" ]]; then
         urls=("$url")
+    else
+        m="$(dl_mirror_url "$url")"
+        # 配了镜像就优先走镜像：国内用户设镜像正是因为直连不通，
+        # 先试直连要白耗 3×10s 连接超时才轮到镜像。镜像失败再回退直连。
+        if [[ "$m" != "$url" ]]; then
+            urls=("$m" "$url")
+        else
+            urls=("$url")
+        fi
     fi
     mkdir -p "$(dirname "$out")" 2>/dev/null || true
     tmp="${out}.part.$$"
@@ -713,6 +793,9 @@ dl_latest_tag() {
     if [[ -z "$tag" && -n "$prefix" ]]; then
         tag="$(curl -fsSL --connect-timeout 10 --max-time 30 "${prefix%/}/$api" 2>/dev/null \
             | jq -r '.tag_name // empty' 2>/dev/null)"
+        # 版本号来自镜像：二进制仍会被直连的官方哈希校验，但"哪个是最新的"由镜像说了算，
+        # 它可以把版本钉回一个已知有漏洞的旧版。提示必须走 stderr（stdout 是返回值，会被 $() 吃掉）。
+        [[ -n "$tag" ]] && oc_warn "版本号来自镜像（${prefix%/}）：$repo → $tag" >&2
     fi
     printf '%s' "$tag"
 }
@@ -741,15 +824,13 @@ dl_hy2_latest_tag() {
 # 这样任意版本都能动态取到官方哈希，不必在代码里维护"版本 → 哈希"静态表。
 # tag 传 latest 时先解析成真实 tag。取不到（老资产无 digest / API 限流）输出空。
 dl_asset_digest() {
-    local repo="$1" tag="$2" asset="$3" api prefix json
+    local repo="$1" tag="$2" asset="$3" api json
     [[ "$tag" == "latest" ]] && tag="$(dl_latest_tag "$repo")"
     [[ -n "$tag" ]] || return 0
     api="https://api.github.com/repos/$repo/releases/tags/$tag"
-    prefix="${OC_GH_PROXY:-$(db_get settings gh_proxy "")}"
+    # 只走直连 api.github.com：镜像返回的 digest 可以和它自己替换过的二进制配套，
+    # 等于让镜像给自己发合格证。取不到就输出空，由调用方降级到静态表 / 结构校验。
     json="$(curl -fsSL --connect-timeout 10 --max-time 30 "$api" 2>/dev/null)"
-    if [[ -z "$json" && -n "$prefix" ]]; then
-        json="$(curl -fsSL --connect-timeout 10 --max-time 30 "${prefix%/}/$api" 2>/dev/null)"
-    fi
     [[ -n "$json" ]] || return 0
     printf '%s' "$json" | jq -r --arg a "$asset" '
         (.assets[]? | select(.name == $a) | .digest // empty)
@@ -780,9 +861,19 @@ dl_unzip() {
 
 # 解压 tar.*：dl_untar <tar> <destdir>
 dl_untar() {
-    local tar="$1" dest="$2"
-    mkdir -p "$dest"
-    tar -xf "$tar" -C "$dest"
+    local tar="$1" dest="$2" bad
+    mkdir -p "$dest" || return 1
+    # 成员预扫：绝对路径与 .. 组件都能写到 dest 之外（GNU tar 只剥前导 /，不剥 ..）。
+    # 报出的成员名只用于提示，先截断长度，避免超长名字撑爆错误输出。
+    bad="$(tar -tf "$tar" 2>/dev/null \
+        | awk '/^\// || /(^|\/)\.\.(\/|$)/ { print substr($0, 1, 120); exit }')"
+    if [[ -n "$bad" ]]; then
+        oc_err "压缩包含越界路径，已拒绝解压：$bad"
+        return 1
+    fi
+    # 本脚本以 root 运行：默认会保留成员自带的属主与权限（4755 成员直接落成 setuid），
+    # 换成当前用户与 umask 派生的权限。
+    tar -xf "$tar" -C "$dest" --no-same-owner --no-same-permissions
 }
 
 # ===========================================================================
@@ -824,18 +915,19 @@ dl_sidecar_sha() {
     tmp="$(mktemp "$dir/.sidecar.XXXXXX" 2>/dev/null)" || return 0
     case "$style" in
         dgst)
-            if dl_fetch "$url.dgst" "$tmp" >/dev/null 2>&1; then
+            # direct=1：校验文件只从上游直连取，不经镜像
+            if dl_fetch "$url.dgst" "$tmp" "" 1 >/dev/null 2>&1; then
                 sha="$(_dl_sha_from_dgst "$tmp")"
             fi
             ;;
         hashlist)
             # hysteria 的清单是整个 release 共用一个 hashes.txt
-            if dl_fetch "${url%/*}/hashes.txt" "$tmp" >/dev/null 2>&1; then
+            if dl_fetch "${url%/*}/hashes.txt" "$tmp" "" 1 >/dev/null 2>&1; then
                 sha="$(_dl_sha_from_hashlist "$tmp" "$asset")"
             fi
             ;;
         plain)
-            if dl_fetch "$url.sha256" "$tmp" >/dev/null 2>&1; then
+            if dl_fetch "$url.sha256" "$tmp" "" 1 >/dev/null 2>&1; then
                 sha="$(_dl_sha_from_hashlist "$tmp" "$asset")"
                 # 有些项目只写裸哈希一行
                 [[ -z "$sha" ]] && sha="$(sed -n 's/^\([0-9a-fA-F]\{64\}\)$/\1/p' "$tmp" | head -n1)"
@@ -864,15 +956,20 @@ _dl_unverified_blocked() {
     [[ "$m" != "$url" ]]
 }
 
-# dl_verify_fetch <url> <out> <style> <asset-name>
+# dl_verify_fetch <url> <out> <style> <asset-name> [static-sha256]
 #   下载资产并校验。哈希来源按可靠性递降：
-#     1) 上游 sidecar 校验文件（dgst / hashes.txt / .sha256）
-#     2) GitHub release API 的 per-asset digest（无 sidecar 的项目也能覆盖）
-#     3) 都拿不到：直连时退化为结构校验；走了镜像则默认阻断（可被
+#     1) 上游 sidecar 校验文件（dgst / hashes.txt / .sha256）——只走直连
+#     2) GitHub release API 的 per-asset digest——只走直连
+#     3) 调用方传入的代码内静态哈希表（钉死版本的官方哈希，与镜像无关）
+#     4) 都拿不到：直连时退化为结构校验；走了镜像则默认阻断（可被
 #        OC_ALLOW_UNVERIFIED=1 显式放行），避免镜像静默替换二进制。
 #   style: dgst | hashlist | plain（有上游校验文件）| none（该上游不发布校验文件）
+#   static-sha256：可选，proto 文件里钉死版本的官方哈希。sidecar 与 API 都拿不到时
+#     用它兜底，这样"配了镜像 + GitHub API 限流"仍能装上被钉死版本的资产，
+#     不必靠 OC_ALLOW_UNVERIFIED=1 永久关掉守卫。
 dl_verify_fetch() {
-    local url="$1" out="$2" style="$3" asset="$4" dir sha rt
+    local url="$1" out="$2" style="$3" asset="$4" static_sha="${5:-}" dir sha="" rt=""
+    local static_used=0
     dir="$(dirname -- "$out")"
     mkdir -p "$dir" 2>/dev/null || true
     if ! dl_fetch "$url" "$out"; then
@@ -886,12 +983,21 @@ dl_verify_fetch() {
     if [[ -z "$sha" ]] && rt="$(_dl_gh_repo_tag "$url")"; then
         sha="$(dl_asset_digest "${rt%%$'\t'*}" "${rt#*$'\t'}" "$asset")"
     fi
+    # 静态表只补位，不覆盖上游哈希：上游拿得到就以上游为准
+    if [[ -z "$sha" && -n "$static_sha" ]]; then
+        sha="$static_sha"
+        static_used=1
+    fi
     if [[ -n "$sha" ]]; then
         if ! dl_verify_sha "$out" "$sha"; then
             rm -f -- "$out"
             return 1
         fi
-        oc_ok "SHA256 校验通过：$(basename "$out")"
+        if (( static_used )); then
+            oc_ok "SHA256 校验通过（代码内置哈希表）：$(basename "$out")"
+        else
+            oc_ok "SHA256 校验通过：$(basename "$out")"
+        fi
         return 0
     fi
     if _dl_unverified_blocked "$url"; then
@@ -1044,6 +1150,11 @@ net_ipv6() {
 _net_proc_port_in_use() {
     local port="$1" proto="$2" hex f
     hex="$(printf '%04X' "$port")" || return 1
+    # 口径与上面的 ss -tan / netstat -tan 对齐：只要本地端口被任何套接字占着就算
+    # 已占用，**不过滤 TCP 状态**。原来这里只认 $4 == "0A"（LISTEN），会把
+    # TIME_WAIT / FIN_WAIT / ESTABLISHED 判成空闲，而 ss 分支判成占用——同一台机器
+    # 换条探测路径结论就相反，装完 bind 立刻 EADDRINUSE。
+    # /proc/net/udp{,6} 同理：任何以该端口为本地端口的条目都算占用。
     if [[ "$proto" == "udp" ]]; then
         for f in /proc/net/udp /proc/net/udp6; do
             [[ -r "$f" ]] || continue
@@ -1054,7 +1165,7 @@ _net_proc_port_in_use() {
     else
         for f in /proc/net/tcp /proc/net/tcp6; do
             [[ -r "$f" ]] || continue
-            if awk -v h=":$hex" 'NR > 1 && index(toupper($2), h) && $4 == "0A" { f = 1 } END { exit !f }' "$f"; then
+            if awk -v h=":$hex" 'NR > 1 && index(toupper($2), h) { f = 1 } END { exit !f }' "$f"; then
                 return 0
             fi
         done
@@ -1062,10 +1173,17 @@ _net_proc_port_in_use() {
     return 1
 }
 
-# net_port_in_use <port> <tcp|udp>：0 = 已占用
+# net_port_in_use <port> <tcp|udp>
+#   0 = 已占用（不可用）；1 = 空闲；2 = 参数非法（端口不是 1..65535 的数字）
+# 非法端口必须报错并返回 2，不能像原来那样 return 1：return 1 的含义是"空闲"，
+# 调用方（菜单改端口、各协议装前自检）会据此把 "abc"/"70000" 当成可用端口写进配置，
+# 装完必然起不来。需要严格区分的调用方请判断 $? -eq 2。
 net_port_in_use() {
     local port proto
-    port="$(_net_port_num "$1")" || return 1
+    if ! port="$(_net_port_num "${1:-}")"; then
+        oc_err "非法端口：${1:-<空>}（必须是 1..65535 的数字）"
+        return 2
+    fi
     proto="${2:-tcp}"
     if command -v ss >/dev/null 2>&1; then
         if [[ "$proto" == "udp" ]]; then
@@ -1103,6 +1221,17 @@ _net_ephemeral_range() {
 net_port_random() {
     local min="${OC_PORT_MIN:-20000}" max="${OC_PORT_MAX:-60000}"
     local i p span low high attempt
+    # 区间必须先校验：非数字会让 $(( )) 直接语法错误，越界 / MIN>MAX 会算出
+    # 负 span 或 0/65536 这种根本 bind 不了的端口，然后一路"成功"返回。
+    if [[ ! "$min" =~ ^[0-9]+$ || ! "$max" =~ ^[0-9]+$ ]]; then
+        oc_err "端口区间非法：OC_PORT_MIN=$min OC_PORT_MAX=$max（必须都是数字）"
+        return 1
+    fi
+    min=$((10#$min)); max=$((10#$max))
+    if (( min < 1 || max > 65535 || min > max )); then
+        oc_err "端口区间非法：OC_PORT_MIN=$min OC_PORT_MAX=$max（要求 1 <= MIN <= MAX <= 65535）"
+        return 1
+    fi
     span=$((max - min + 1))
     read -r low high <<< "$(_net_ephemeral_range)"
     # 两轮：第一轮避开临时端口段，第二轮（回退）不再排除——端口区间被临时段整段
@@ -1125,6 +1254,9 @@ net_port_random() {
 # net_port_pick <start_hint> <tcp|udp>：从 hint 起找空闲端口（先向上，再回头扫 1024+）
 # 每个候选都 spawn 一次 ss+awk，最坏情况逐端口扫 6.5 万次会拖死安装；
 # 封顶 500 个候选，正常机器第一个就命中，极端情况宁可让调用方报错。
+# 注：n 是两轮共用的候选预算，不是死代码——第一轮在 p > 65535 时会提前结束
+# （hint 靠近 65535 时第一轮扫不满 500 个），第二轮要接着用剩下的预算；
+# 若第一轮已经用满 500，第二轮的 `n < 500` 才真正拦住它。删掉会退化成无上限扫描。
 net_port_pick() {
     local start proto p n=0
     start="$(_net_port_num "${1:-8443}")" || start=8443
@@ -1145,26 +1277,63 @@ net_port_pick() {
     return 1
 }
 
-# IPv6 栈可用性：有栈才敢绑 ::（Linux 下绑 :: 默认双栈，IPv4 连接也能进来）
+# net.ipv6.bindv6only：0 = 绑 :: 同时接管 IPv4（双栈）；1 = :: 只管 IPv6。
+# 读不到（内核没开 IPv6 / 没有 /proc / 值不是 0/1）时返回 1 表示"未知"。
+_net_bindv6only() {
+    local v
+    [[ -r /proc/sys/net/ipv6/bindv6only ]] || return 1
+    read -r v < /proc/sys/net/ipv6/bindv6only 2>/dev/null || return 1
+    [[ "$v" =~ ^[01]$ ]] || return 1
+    printf '%s' "$v"
+    return 0
+}
+
+# IPv6 栈可用性：有栈才敢绑 ::（Linux 下绑 :: 默认双栈，IPv4 连接也能进来）。
+# 这里只回答"有没有 IPv6 栈"，**不**看 net.ipv6.bindv6only：bindv6only=1 时仍然可以同时
+# 写 0.0.0.0 与 [::] 两条监听（snell 就是这么做的，见 proto/snell.sh 的 listen 行），只有
+# "只能写一个监听地址"的配置才需要为它退回 v4，那个判断放在 oc_listen_host / oc_listen_addr。
 oc_ipv6_ready() {
-    [[ -r /proc/net/if_inet6 && -s /proc/net/if_inet6 ]] && return 0
-    command -v ip >/dev/null 2>&1 && ip -6 addr show 2>/dev/null | grep -q 'inet6 ' && return 0
+    if [[ -r /proc/net/if_inet6 && -s /proc/net/if_inet6 ]]; then
+        return 0
+    fi
+    if command -v ip >/dev/null 2>&1 && ip -6 addr show 2>/dev/null | grep -q 'inet6 '; then
+        return 0
+    fi
     return 1
 }
 
-# 监听主机：有 IPv6 栈用 "::"（双栈），否则 "0.0.0.0"
+# 单监听地址的兜底：bindv6only=1 时绑 :: 不接管 IPv4，只绑 :: 会让所有 IPv4 客户端连不上，
+# 所以这种机器退回 0.0.0.0（IPv6 客户端会连不上，但 IPv4 是绝大多数）；sysctl 读不到
+# （未知）时维持原来的双栈假设。
+# 调用方都是 `$(oc_listen_host)` 这种子壳，变量守卫跨不过去，所以每次调用都会提示一次；
+# 一次安装/重生成最多 2~3 条，不做去重。
+_net_v6only_warn() {
+    oc_warn "net.ipv6.bindv6only=1：绑定 :: 不会接管 IPv4，已退回 0.0.0.0（仅 IPv4 可连）；要双栈请把该 sysctl 设为 0"
+}
+
+# 监听主机：有 IPv6 栈且 bindv6only != 1 用 "::"（双栈），否则 "0.0.0.0"
 oc_listen_host() {
     if oc_ipv6_ready; then
+        if [[ "$(_net_bindv6only)" == "1" ]]; then
+            _net_v6only_warn
+            printf '0.0.0.0'
+            return 0
+        fi
         printf '::'
     else
         printf '0.0.0.0'
     fi
 }
 
-# 监听地址:端口：有 IPv6 栈用 "[::]:port"，否则 "0.0.0.0:port"
+# 监听地址:端口：有 IPv6 栈且 bindv6only != 1 用 "[::]:port"，否则 "0.0.0.0:port"
 oc_listen_addr() {
     local port="$1"
     if oc_ipv6_ready; then
+        if [[ "$(_net_bindv6only)" == "1" ]]; then
+            _net_v6only_warn
+            printf '0.0.0.0:%s' "$port"
+            return 0
+        fi
         printf '[::]:%s' "$port"
     else
         printf '0.0.0.0:%s' "$port"
@@ -1441,14 +1610,23 @@ cert_self() {
 # HTTP-01 前置检查：域名必须解析到本机，且 80 端口没被别的进程占着。
 # 返回 0 表示可以继续申请；返回 1 并说明原因。
 _cert_acme_precheck() {
-    local domain="$1" myip resolved
+    local domain="$1" myip resolved have_resolver=0
     # 1. 域名解析
     if command -v dig >/dev/null 2>&1; then
         resolved="$(dig +short "$domain" A 2>/dev/null | tail -n1)"
+        have_resolver=1
     elif command -v getent >/dev/null 2>&1; then
         resolved="$(getent ahostsv4 "$domain" 2>/dev/null | awk 'NR==1{print $1}')"
+        have_resolver=1
+    else
+        # 工具缺失时不能无声跳过：预检只是"提前失败"的手段，但跳过了必须让用户知道，
+        # 否则「域名没解析到本机」会一路跑到 acme.sh 报错才暴露。
+        oc_warn "预检被跳过：缺少 dig 与 getent，无法确认 $domain 是否解析到本机"
     fi
     myip="$(net_primary_ip)"
+    if [[ "$have_resolver" == "1" && -z "$resolved" ]]; then
+        oc_warn "预检未通过（仅告警）：$domain 查不到任何 A 记录，HTTP-01 很可能失败"
+    fi
     if [[ -n "$resolved" && -n "$myip" && "$resolved" != "$myip" ]]; then
         oc_err "域名解析与本机公网 IP 不一致，HTTP-01 必然失败："
         oc_kv "  $domain 解析到" "$resolved"
@@ -1457,9 +1635,19 @@ _cert_acme_precheck() {
         return 1
     fi
     # 2. 80 端口占用（standalone 需要独占）
+    # net_port_in_use 依次退到 ss / netstat / /proc/net/tcp，三者都没有时它会当成"空闲"，
+    # 这里把这种"查不了"的情况说清楚，别让占用 80 的必然失败静默通过。
+    if ! command -v ss >/dev/null 2>&1 && ! command -v netstat >/dev/null 2>&1 \
+            && [[ ! -r /proc/net/tcp && ! -r /proc/net/tcp6 ]]; then
+        oc_warn "预检被跳过：缺少 ss / netstat 且读不到 /proc/net/tcp，无法确认 80 端口是否空闲"
+    fi
     if net_port_in_use 80 tcp; then
         oc_err "80 端口已被占用，acme.sh 的 standalone 模式需要独占 80："
-        ss -ltnp 2>/dev/null | awk '$4 ~ /:80$/ {print "    " $0}' >&2 || true
+        if command -v ss >/dev/null 2>&1; then
+            ss -ltnp 2>/dev/null | awk '$4 ~ /:80$/ {print "    " $0}' >&2 || true
+        else
+            oc_info "（未安装 ss，列不出占用进程；可手动用 netstat -ltnp 或 lsof -i :80 查）"
+        fi
         oc_info "先停掉占用 80 的服务，或改用 --cert-mode self"
         return 1
     fi
@@ -1553,6 +1741,21 @@ cert_reload_cmd() {
     done
     [[ -n "$cmd" ]] || { printf 'true'; return 0; }
     printf '%s' "${cmd%; }"
+}
+
+# 还原被 --install-cert 写坏的证书对。acme.sh 是"截断再写"到最终路径，中途失败
+# 会留下半截 key/cert，把原来能用的那一对也毁掉。bak_* 为空表示安装前没有证书，
+# 直接删掉半成品。
+_cert_recover_pair() {
+    local key="$1" crt="$2" bak_key="$3" bak_crt="$4"
+    if [[ -n "$bak_key" && -f "$bak_key" && -n "$bak_crt" && -f "$bak_crt" ]]; then
+        mv -f -- "$bak_key" "$key" 2>/dev/null || rm -f -- "$bak_key"
+        mv -f -- "$bak_crt" "$crt" 2>/dev/null || rm -f -- "$bak_crt"
+        oc_warn "已还原安装前的证书对：$crt"
+        return 0
+    fi
+    rm -f -- "$key" "$crt"
+    return 0
 }
 
 # cert_acme <domain> <outdir>：acme.sh + HTTP-01（--standalone --httpport 80）
@@ -1649,6 +1852,18 @@ cert_acme() {
     # 服务仍在用旧证书，到期就断（官方 README 明确警告这一点）。
     local reloadcmd
     reloadcmd="$(cert_reload_cmd "$domain")"
+    # 装之前先备份旧证书对：--install-cert 是"截断再写"到最终路径，失败会留下半截
+    # key/cert，把原来能用的那一对也毁掉。不能改成"写临时文件再 mv"——acme.sh 会把
+    # --key-file/--fullchain-file 记进它自己的 conf 供续期用，改了续期就写不到最终
+    # 路径，证书到期即断。
+    local bak_key="" bak_crt=""
+    if [[ -f "$key" && -f "$crt" ]] \
+        && cp -f -- "$key" "${key}.old.$$" 2>/dev/null \
+        && cp -f -- "$crt" "${crt}.old.$$" 2>/dev/null; then
+        bak_key="${key}.old.$$"; bak_crt="${crt}.old.$$"
+    else
+        rm -f -- "${key}.old.$$" "${crt}.old.$$" 2>/dev/null || true
+    fi
     if ! "$acme" --install-cert -d "$domain" --ecc \
             --key-file "$key" \
             --fullchain-file "$crt" \
@@ -1664,6 +1879,7 @@ cert_acme() {
             oc_err "cert_acme: 证书安装到 $outdir 失败"
             tail -n 5 "$acme_log" 2>/dev/null | sed 's/^/    /' >&2
         fi
+        _cert_recover_pair "$key" "$crt" "$bak_key" "$bak_crt"
         rm -f -- "$acme_log"
         return 1
     fi
@@ -1671,8 +1887,11 @@ cert_acme() {
     chmod 644 "$crt" 2>/dev/null || true
     if ! _cert_pair_ok "$crt" "$key"; then
         oc_err "cert_acme: 安装后证书/私钥校验失败"
+        _cert_recover_pair "$key" "$crt" "$bak_key" "$bak_crt"
+        rm -f -- "$acme_log"
         return 1
     fi
+    rm -f -- "$bak_key" "$bak_crt" "$acme_log" 2>/dev/null || true
     oc_ok "ACME 证书已就绪：$crt（续期由 acme.sh cron 负责）"
     return 0
 }
@@ -1751,6 +1970,12 @@ _cert_ensure_acme() {
         oc_err "域名格式不合法：$domain"
         return 1
     fi
+    # 目录必须按真实域名重算：调用方传进来的 dir 是按 hint 算的（没给 hint 时是
+    # certs/pending），沿用它会把证书落到 pending/，之后 --domain 同一个域名在
+    # certs/<域名>/ 找不到，于是重复签发、白烧 Let's Encrypt 配额——而 cert_ensure
+    # 里那段"已有证书就复用"的逻辑正是为了防这个。菜单路径（99-menu.sh）本来就
+    # 是按域名算目录的，这里补齐一致。
+    dir="$OC_CERT_DIR/$(_cert_dir_name "$domain")"
     cert_acme "$domain" "$dir" || return 1
     CERT_PATH="$dir/cert.pem"
     KEY_PATH="$dir/key.pem"
@@ -2109,19 +2334,14 @@ EOF
     os_service_reload
 }
 
-# 原样写 unit（高级用）
-svc_write() {
-    local unit="$1" content="$2"
-    printf '%s\n' "$content" > "$(svc_unit_path "$unit")"
-    chmod 644 "$(svc_unit_path "$unit")"
-    os_service_reload
-}
-
 svc_start()   { systemctl start "$1" >/dev/null 2>&1; }
 svc_stop()    { systemctl stop "$1" >/dev/null 2>&1; }
 svc_restart() { systemctl restart "$1" >/dev/null 2>&1; }
 svc_enable()  { systemctl enable "$1" >/dev/null 2>&1; }
 svc_disable() { systemctl disable "$1" >/dev/null 2>&1; }
+# 清 systemd 的启动限流计数：unit 撞过 StartLimitBurst 之后 systemctl start/restart 会被
+# 直接拒（start request repeated too quickly），必须先 reset-failed 才允许再试一次。
+svc_reset_failed() { systemctl reset-failed "$1" >/dev/null 2>&1 || true; }
 
 svc_is_active() { systemctl is-active --quiet "$1" 2>/dev/null; }
 
@@ -2142,7 +2362,7 @@ svc_remove() {
     svc_disable "$unit"
     rm -f "$(svc_unit_path "$unit")"
     os_service_reload
-    systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+    svc_reset_failed "$unit"
 }
 
 svc_logs() {
@@ -2243,6 +2463,29 @@ share_dual() {
                 [[ "$ip" != *:* ]] && sfx="v4"
                 out="$(printf '%s' "$out" | jq -c --arg s "-$sfx" '.tag = ((.tag // "node") + $s)')"
             fi
+        elif [[ "$format" == "clash" && $n -gt 1 ]]; then
+            # mihomo 要求 proxies 里的 name 全局唯一，重名不是"后者覆盖前者"而是整份
+            # 配置加载失败（MetaCubeX/mihomo config/config.go:910
+            # `proxy %s is the duplicate name`）。双栈第二份给节点名加 -v4/-v6 后缀，
+            # 与上面 sing-box 的 tag 处理一致；只改第一处 name（节点自己的名字）。
+            local sfx="v6"
+            [[ "$ip" != *:* ]] && sfx="v4"
+            out="$(printf '%s\n' "$out" | awk -v s="-$sfx" '
+                !done && /^[[:space:]]*-[[:space:]]*name:[[:space:]]*"/ {
+                    sub(/"[[:space:]]*$/, s "\"", $0); done=1
+                }
+                { print }')"
+        elif [[ ( "$format" == "surge" || "$format" == "loon" ) && $n -gt 1 ]]; then
+            # Surge / Loon 的节点名在行首、后面跟 " = "，给第二份加同样的后缀，
+            # 双栈时名字唯一、用户也能分清 v4/v6。只改第一行（片段本身是单行）。
+            local sfx="v6"
+            [[ "$ip" != *:* ]] && sfx="v4"
+            out="$(printf '%s\n' "$out" | awk -v s="-$sfx" '
+                NR==1 {
+                    i = index($0, " = ")
+                    if (i > 0) $0 = substr($0, 1, i-1) s substr($0, i)
+                }
+                { print }')"
         fi
         printf '%s\n' "$out"
     done
@@ -2299,9 +2542,17 @@ share_render_uri() {
 _share_unsupported() {
     local key="$1" fmt="$2"
     case "$key:$fmt" in
-        snell:loon|mieru:surge|mieru:singbox) return 0 ;;
+        snell:loon|mieru:surge|mieru:singbox|mieru:loon) return 0 ;;
         vless_reality:singbox)
             [[ "$(db_get vless_reality transport tcp)" == "xhttp" ]] && return 0
+            ;;
+        vless_reality:loon)
+            # Loon 的 VLESS transport 只有 tcp/ws/http，没有 xhttp
+            [[ "$(db_get vless_reality transport tcp)" == "xhttp" ]] && return 0
+            ;;
+        hysteria2:surge)
+            # Surge 的 salamander-password 需要 Mac 6.4.3+，iOS 未列出
+            [[ "$(db_get hysteria2 obfs off)" == "salamander" ]] && return 0
             ;;
     esac
     return 1
@@ -2595,7 +2846,7 @@ oc_bin_version() {
         | head -n1 | sed 's/^v//'
 }
 
-# 升级会话：备份路径由调用方持有，成功收尾时删除
+# 升级会话：备份路径由调用方持有，成功收尾（commit）或还原成功（rollback）时删除
 # 用法：
 #   bak="$(oc_upgrade_begin "$target")" || return 1
 #   oc_upgrade_install "$newbin" "$target" || { 失败已自动还原; return 1; }
@@ -2614,14 +2865,28 @@ oc_upgrade_begin() {
     printf '%s' "$bak"
 }
 
-# oc_upgrade_install <newbin> <target>：替换，失败自动还原
+# oc_upgrade_install <newbin> <target>：原子替换，失败自动还原
+# 不用 install 直接写目标：它边写边 truncate，中途失败（磁盘满、被信号打断）
+# 会留下半截二进制，服务下次启动直接崩。改成"同目录临时文件 → chmod → mv"，
+# 同一文件系统内 mv 是原子的，目标要么是旧版要么是新版。
 oc_upgrade_install() {
-    local newbin="$1" target="$2"
-    if ! install -m 755 "$newbin" "$target" 2>/dev/null; then
-        oc_err "替换二进制失败：$target"
-        return 1
+    local newbin="$1" target="$2" tmp bak
+    # 与 oc_upgrade_begin 同一个备份名（$$ 在 $(...) 子壳里仍是父 shell 的 PID）
+    bak="${target}.bak.$$"
+    tmp="${target}.new.$$"
+    if cp -f -- "$newbin" "$tmp" 2>/dev/null \
+            && chmod 755 "$tmp" 2>/dev/null \
+            && mv -f -- "$tmp" "$target" 2>/dev/null; then
+        return 0
     fi
-    return 0
+    rm -f -- "$tmp" 2>/dev/null || true
+    oc_err "替换二进制失败：$target"
+    # 失败自动还原：目标可能已被写坏，用备份覆盖回去。
+    # 这里只 cp 不删备份——调用方随后的 oc_upgrade_rollback 还要用它。
+    if [[ -f "$bak" ]] && cp -f -- "$bak" "$target" 2>/dev/null; then
+        chmod 755 "$target" 2>/dev/null || true
+    fi
+    return 1
 }
 
 # oc_upgrade_commit <bak>：删除备份，升级完成
@@ -2632,11 +2897,14 @@ oc_upgrade_commit() {
 }
 
 # oc_upgrade_rollback <bak> <target>：还原并清理
+# 用 cp 而不是 mv：还原本身失败时备份必须还在，调用方可以重试或留现场排查；
+# 只有还原成功后才删备份，避免 /opt/oneclick/bin 里堆 .bak.<pid> 垃圾。
 oc_upgrade_rollback() {
     local bak="$1" target="$2"
     if [[ -n "$bak" && -f "$bak" ]]; then
-        if mv -f -- "$bak" "$target" 2>/dev/null; then
+        if cp -f -- "$bak" "$target" 2>/dev/null; then
             chmod 755 "$target" 2>/dev/null || true
+            rm -f -- "$bak" 2>/dev/null || true
             return 0
         fi
     fi
@@ -2648,11 +2916,18 @@ oc_upgrade_rollback() {
 # 同款语义）：用户手动停掉的服务，升级不该把它拉起来——新二进制在下次
 # 手动启动时自然生效。was_active=1 时重启并确认存活，0 时什么都不做。
 oc_upgrade_service_restart() {
-    local unit="$1" was_active="${2:-1}"
+    local unit="$1" was_active="${2:-1}" d
     [[ "$was_active" == "1" ]] || return 0
     svc_restart "$unit"
-    sleep 2
-    svc_is_active "$unit"
+    # 重启后立刻判活会误判：systemctl restart 返回时单元可能还在 activating
+    # （ExecStartPre、端口还没释放），慢启动的内核会被当成"启动失败"而白白回滚。
+    # 用退避重试覆盖慢启动：0.5 / 1 / 2 / 4 秒共 4 次，累计约 7.5 秒。
+    # 个别环境的 sleep 不接受小数，退回 1 秒。
+    for d in 0.5 1 2 4; do
+        sleep "$d" 2>/dev/null || sleep 1
+        svc_is_active "$unit" && return 0
+    done
+    return 1
 }
 
 # 打印升级前后版本对照
@@ -2697,9 +2972,11 @@ ocp_vless_reality_keys() {
 
 # 端口协商：OC_ARG_PORT > 交互（默认随机高位端口）；占用时提示换端口。
 ocp_vless_reality_port() {
-    local port="${OC_ARG_PORT:-}" alt def
+    local port="${OC_ARG_PORT:-}" alt def old
     # 契约顺序：OC_ARG_PORT -> 已装端口 -> 交互（Y=443，N=随机高位）
     def="$(proto_vless_reality_meta | sed -n 's/^port=//p')"
+    # 重装且端口等于旧端口时跳过占用检查：那是我们自己的监听，稍后会 stop。
+    old="$(db_get vless_reality port "")"
     if [[ -z "$port" ]]; then
         if [[ -n "$def" ]]; then
             port="$def"
@@ -2721,7 +2998,7 @@ ocp_vless_reality_port() {
     fi
     # 唯一权威校验器：与其他协议共用 _net_port_num（含位数上限与前导零处理）
     _net_port_num "$port" >/dev/null || { oc_err "端口不合法（需 1-65535）：$port"; return 1; }
-    if net_port_in_use "$port" tcp; then
+    if [[ "$port" != "$old" ]] && net_port_in_use "$port" tcp; then
         if [[ -n "$OC_ARG_PORT" ]]; then
             alt="$(net_port_pick "$port" tcp)"
             oc_err "端口 $port 已被占用（--port 指定）；可换空闲端口，例如 --port ${alt:-$def}"
@@ -2821,12 +3098,11 @@ ocp_vless_reality_cfg_write() {
     mkdir -p "$dir"
     [[ -n "$out" ]] && mkdir -p "$(dirname -- "$out")"
     tmp="${cfg}.tmp.$$"
-    if ! jq -n \
+    # 凭据（VLESS uuid / x25519 私钥 / shortId）走环境变量传给 jq，不进 argv：
+    # --arg 会把值放到命令行上，同机任何用户 ps -ef 都能读到明文私钥。
+    if ! OC_JQ_UUID="$uuid" OC_JQ_PRIV="$priv" OC_JQ_SID="$sid" jq -n \
         --argjson port "$port" \
-        --arg uuid "$uuid" \
-        --arg priv "$priv" \
         --arg sni "$sni" \
-        --arg sid "$sid" \
         --arg dest "$dest" \
         --arg path "${path:-/}" \
         --argjson xhttp "$xhttp" \
@@ -2839,7 +3115,7 @@ ocp_vless_reality_cfg_write() {
                 protocol: "vless",
                 settings: {
                     clients: [{
-                        id: $uuid,
+                        id: env.OC_JQ_UUID,
                         flow: (if $xhttp == 1 then "" else "xtls-rprx-vision" end)
                     }],
                     decryption: "none"
@@ -2852,8 +3128,8 @@ ocp_vless_reality_cfg_write() {
                         dest: $dest,
                         xver: 0,
                         serverNames: [$sni],
-                        privateKey: $priv,
-                        shortIds: [$sid]
+                        privateKey: env.OC_JQ_PRIV,
+                        shortIds: [env.OC_JQ_SID]
                     }
                 } + (if $xhttp == 1
                      then {xhttpSettings: {path: $path, mode: "auto"}}
@@ -3458,29 +3734,32 @@ proto_vless_reality_singbox() {
     pub="$(db_get "$key" public_key "")"
     name="${OC_PROTO_TITLE[$key]:-VLESS-Reality}"
     [[ -z "$ip" ]] && return 1
-    # sing-box 的 uTLS 目前不发 X25519MLKEM768 密钥共享，而 Xray >= 26.9.9 的
-    # REALITY 服务端会拒绝这类 ClientHello（SagerNet/sing-box#4520，尚未修复）。
-    # 片段仍按标准格式输出（等上游修好后即可用），但必须让用户知道现状。
-    oc_warn "sing-box 客户端暂不支持 Xray ≥26.9.9 的 REALITY（上游 issue #4520）；此节点请用 Surge/Loon/mihomo 连接" >&2
-    jq -c -n \
+    # Xray >= 26.9.8 的 REALITY 要求 ClientHello 的 key_share 里 X25519MLKEM768 排在 X25519 之前
+    # （SagerNet/sing-box#4520，issue 仍 open）。sing-box <= 1.14.4 的 uTLS 还在过滤这个 group，
+    # 连本项目服务端会被静默 fallback 到 dest、客户端报 reality verification failed；1.14.5 起
+    # 已删掉这段过滤（只覆盖 chrome 指纹，firefox/safari/edge/ios/qq 仍无混合密钥共享、
+    # randomized 不稳定）。片段仍按标准格式输出，但必须让用户知道版本边界。
+    # 另：1.14.5+ 的 ClientHello 从约 500 字节涨到约 1.7KB，部分网络（如俄区 DPI）会截断 TLS
+    # 记录甚至整 IP 封禁，临时规避是把 utls.fingerprint 改成 firefox。
+    oc_warn "sing-box ≤1.14.4 连不上 Xray ≥26.9.8 的 REALITY（上游 issue #4520），≥1.14.5 已修复；部分网络下大 ClientHello 可能被 DPI 拦截，可把 fingerprint 改成 firefox" >&2
+    # uuid / shortId 是凭据，走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
+    OC_JQ_UUID="$uuid" OC_JQ_SID="$sid" jq -c -n \
         --arg tag "$name" \
         --arg server "$ip" \
         --argjson port "$port" \
-        --arg uuid "$uuid" \
         --arg sni "$sni" \
         --arg pbk "$pub" \
-        --arg sid "$sid" \
         '{
             type: "vless",
             tag: $tag,
             server: $server,
             server_port: $port,
-            uuid: $uuid,
+            uuid: env.OC_JQ_UUID,
             flow: "xtls-rprx-vision",
             tls: {
                 enabled: true,
                 server_name: $sni,
-                reality: {enabled: true, public_key: $pbk, short_id: $sid},
+                reality: {enabled: true, public_key: $pbk, short_id: env.OC_JQ_SID},
                 utls: {enabled: true, fingerprint: "chrome"}
             }
         }'
@@ -3505,11 +3784,13 @@ proto_vless_reality_loon() {
     [[ -n "$ip" && -n "$uuid" && -n "$sid" && -n "$pub" ]] || return 1
     name="$(oc_loon_name "$key")"
     if [[ "$transport" == "xhttp" ]]; then
-        # XHTTP + REALITY：Loon 里 public-key 同样隐含 TLS；REALITY 下 alpn 只能 h2，
-        # 与官方 XHTTP 示例一致（示例未写 over-tls，靠 public-key 触发 REALITY）。
-        printf '%s = VLESS,%s,%s,"%s",transport=xhttp,path=%s,host=%s,alpn=h2,public-key="%s",short-id=%s,sni=%s,udp=true,block-quic=false\n' \
-            "$name" "$ip" "$port" "$uuid" "$path" "$sni" "$pub" "$sid" "$sni"
-        return 0
+        # Loon 官方手册（docs/cn/node.md）与示例配置（LoonExampleConfig，2026.09.11）
+        # 里 VLESS 的 transport 只有 tcp / ws / http，没有 xhttp；官方 vlessReality
+        # 示例也是 transport=tcp。给一个 Loon 不认的传输只会得到一个连不上的节点，
+        # 所以直接跳过（聚合订阅走 _share_unsupported 静默跳过）。
+        oc_err "Loon 不支持 XHTTP 传输（官方 VLESS transport 只有 tcp/ws/http），已跳过该节点"
+        oc_err "  需要 Loon 节点可把传输改为 tcp，或改用 mihomo / sing-box"
+        return 1
     fi
     # 参数对齐 Loon 官方示例（LoonExampleConfig/Nodes/ExampleNodes.list 的
     # vlessReality 行）：flow 紧跟 transport，public-key/short-id 在 sni 之前。
@@ -3557,6 +3838,39 @@ ocp_hy2_hop_ok() {
     end=$((10#$end))
     (( start < end )) || return 1
     printf '%s-%s' "$start" "$end"
+}
+
+# 密码与混淆密码的字符集校验：非法就拒绝，绝不静默改写用户输入。
+# 依据是这两个值在输出里的四处裸插位置，凡是能破坏这些格式的字符一律禁：
+#   - URI（proto_hysteria2_link）：hysteria2://<pw>@host:port/?query#name，密码在用户信息段，
+#     @ / ? # & = : % + 与空白都会截断或改写 URI 语义；
+#   - Clash/mihomo YAML（proto_hysteria2_clash）：password: "<pw>" 是双引号标量，
+#     " \ 与换行/控制字符会让整份配置解析失败；
+#   - Surge 行（proto_hysteria2_surge）：password=<pw> 在逗号分隔的参数表里，逗号与空白会被
+#     当成下一个参数；
+#   - Loon 行（proto_hysteria2_loon）："<pw>" 被双引号包住，" 与逗号同样致命。
+# sing-box 侧走 jq 环境变量本身安全，但服务端与客户端必须是同一个密码，所以统一取最严交集：
+# 只放行 URI 非保留字符 A-Za-z0-9-._~（os_random_token / os_random_hex 的输出天然满足）。
+ocp_hy2_pw_ok() {
+    local s="${1:-}"
+    [[ -n "$s" && "$s" != *[!A-Za-z0-9._~-]* ]]
+}
+
+# 渲染前的最后一道门：库里若是历史遗留的非法密码/混淆密码（早期版本没做字符集校验），
+# 裸插进 URI / Clash YAML / Surge 参数表 / Loon 行会产出解析不了的坏节点；宁可不给这个
+# 格式的节点，也不给一份坏配置。混淆密码为空（没开 salamander）时不校验。
+ocp_hy2_creds_ok() {
+    local pw="${1:-}" obfs_pw
+    obfs_pw="$(db_get hysteria2 obfs_password "")"
+    ocp_hy2_pw_ok "$pw" || {
+        oc_err "Hysteria2 密码含非法字符（只允许 A-Z a-z 0-9 . _ ~），已跳过该节点；请用「换凭据」重设"
+        return 1
+    }
+    [[ -z "$obfs_pw" ]] || ocp_hy2_pw_ok "$obfs_pw" || {
+        oc_err "Hysteria2 混淆密码含非法字符（只允许 A-Z a-z 0-9 . _ ~），已跳过该节点；请重新安装"
+        return 1
+    }
+    return 0
 }
 
 # 上游资产架构别名：amd64/arm64/arm(armv7l)/386
@@ -3734,7 +4048,7 @@ proto_hysteria2_meta() {
 
 proto_hysteria2_install() {
     local unit port defport mode sni_hint crt_file key_file sni pw obfs obfs_pw
-    local hop pubip tmpbin arch
+    local hop pubip tmpbin arch oldport
 
     oc_require_root
     [[ -n "${OC_ARCH:-}" ]] || os_detect
@@ -3759,7 +4073,9 @@ proto_hysteria2_install() {
     fi
     ocp_hy2_port_ok "$port" || oc_die "端口无效：${port:-空}（需 1-65535）"
     port=$((10#$port))
-    if net_port_in_use "$port" udp; then
+    # 重装且端口等于旧端口时跳过占用检查：那是我们自己的监听，稍后会 stop。
+    oldport="$(db_get hysteria2 port "")"
+    if [[ "$port" != "$oldport" ]] && net_port_in_use "$port" udp; then
         oc_die "UDP 端口 ${port} 已被占用；建议改用空闲端口：$(net_port_pick "$defport" udp)"
     fi
 
@@ -3810,6 +4126,7 @@ proto_hysteria2_install() {
         pw="$(os_random_hex 16)"
     fi
     [[ -n "$pw" ]] || oc_die "随机密码生成失败"
+    ocp_hy2_pw_ok "$pw" || oc_die "随机密码含非法字符（只允许 A-Z a-z 0-9 . _ ~ -），请重试"
 
     obfs="off"
     obfs_pw=""
@@ -3819,20 +4136,38 @@ proto_hysteria2_install() {
         if [[ ${#obfs_pw} -lt 16 ]]; then
             obfs_pw="$(os_random_hex 16)"
         fi
+        ocp_hy2_pw_ok "$obfs_pw" || oc_die "随机混淆密码含非法字符（只允许 A-Z a-z 0-9 . _ ~ -），请重试"
     fi
 
     hop=""
     if oc_confirm "是否启用端口跳跃（UDP 端口段，由 hysteria 自身安排转发，停止时自动清理）？" n; then
-        local hs he
+        local hs he try=0
         # 端口段避开主端口：落在 20000-30000 内就改用 40000-50000
         hs=20000; he=30000
         if ((port >= hs && port <= he)); then hs=40000; he=50000; fi
-        hs="$(oc_ask "端口段起始" "$hs")"
-        he="$(oc_ask "端口段结束" "$he")"
-        hop="$(ocp_hy2_hop_ok "$hs" "$he" || true)"
-        if [[ -z "$hop" ]]; then
-            oc_warn "端口段无效（需 1-65535 且起始 < 结束），已跳过端口跳跃"
-        fi
+        # 主端口落进端口段时 listen: :<port>,<起-止> 会让 hysteria 自身监听与端口跳跃的
+        # nft 转发抢同一批 UDP 端口（服务起不来或转发错乱）。默认值已经避开主端口，但用户
+        # 手输的段可能包含它：最多重问 3 次，仍冲突就跳过端口跳跃（宁可不开也不写坏配置）。
+        while :; do
+            hs="$(oc_ask "端口段起始" "$hs")"
+            he="$(oc_ask "端口段结束" "$he")"
+            hop="$(ocp_hy2_hop_ok "$hs" "$he" || true)"
+            if [[ -z "$hop" ]]; then
+                oc_warn "端口段无效（需 1-65535 且起始 < 结束），已跳过端口跳跃"
+                break
+            fi
+            if (( port >= 10#${hop%%-*} && port <= 10#${hop##*-} )); then
+                try=$((try + 1))
+                if (( try >= 3 )); then
+                    oc_warn "端口段 ${hop} 仍包含主端口 ${port}，已跳过端口跳跃（避免 listen 与转发规则冲突）"
+                    hop=""
+                    break
+                fi
+                oc_err "端口段 ${hop} 不能包含主端口 ${port}（会与 listen 冲突），请重新输入"
+                continue
+            fi
+            break
+        done
     fi
 
     # 6. 写配置
@@ -4023,6 +4358,7 @@ proto_hysteria2_link() {
     pw="$(db_get hysteria2 password "")"
     port="$(db_get hysteria2 port "")"
     [[ -n "$pw" && -n "$port" ]] || return 1
+    ocp_hy2_creds_ok "$pw" || return 1
     sni="$(db_get hysteria2 sni bing.com)"
     mode="$(db_get hysteria2 tls_mode self)"
     obfs="$(db_get hysteria2 obfs off)"
@@ -4044,7 +4380,7 @@ proto_hysteria2_link() {
 }
 
 proto_hysteria2_regen() {
-    local unit port pw sni crt_file key_file obfs obfs_pw hop
+    local unit port pw sni crt_file key_file obfs obfs_pw hop hs he
     oc_require_root
     if ! db_is_installed hysteria2; then
         oc_err "Hysteria2 未安装，无法重生成配置"
@@ -4063,6 +4399,32 @@ proto_hysteria2_regen() {
     # 并走回滚（oc_die 会 exit 整个进程，菜单里的失败提示与回滚都执行不到）
     ocp_hy2_port_ok "$port" || { oc_err "数据库中的端口无效：${port:-空}"; return 1; }
     [[ -n "$pw" ]] || { oc_err "数据库中的密码为空，请重新安装"; return 1; }
+    # 密码来自菜单「换凭据」的手输值，会被裸插进 URI / Clash YAML / Surge 行 / Loon 行，
+    # 非法字符直接产出坏节点；这里拒绝（不改写），让菜单回滚到原凭据。
+    ocp_hy2_pw_ok "$pw" || {
+        oc_err "密码含非法字符（只允许 A-Z a-z 0-9 . _ ~ -），会破坏订阅与节点输出，请用「换凭据」重设"
+        return 1
+    }
+    if [[ -n "$obfs_pw" ]]; then
+        ocp_hy2_pw_ok "$obfs_pw" || {
+            oc_err "混淆密码含非法字符（只允许 A-Z a-z 0-9 . _ ~ -），会破坏订阅与节点输出，请重新安装"
+            return 1
+        }
+    fi
+    # hop 在库里是 ocp_hy2_hop_ok 归一化后的单个 "起-止" 区间。主端口落进这个区间时，写出的
+    # listen: :<port>,<起-止> 会让 hysteria 自身监听与端口跳跃的 nft 转发抢同一批 UDP 端口
+    # （服务起不来或转发错乱），所以改端口必须在这里拒绝，让菜单/CLI 拿到退出码去回滚。
+    # 库里 hop 是脏数据（不是 "数字-数字"）时不做判断，保持既有行为，不因脏数据让 regen 失败。
+    if [[ -n "$hop" ]]; then
+        hs="${hop%%-*}"
+        he="${hop##*-}"
+        if [[ "$hs" =~ ^[0-9]+$ && "$he" =~ ^[0-9]+$ ]] &&
+            (( 10#$port >= 10#$hs && 10#$port <= 10#$he )); then
+            oc_err "主端口 ${port} 落在端口跳跃区间 ${hop} 内，服务端 listen 与转发规则会冲突"
+            oc_err "请把端口改到 ${hop} 之外，或重新安装以调整端口段"
+            return 1
+        fi
+    fi
     if [[ -z "$crt_file" || -z "$key_file" || ! -f "$crt_file" || ! -f "$key_file" ]]; then
         oc_err "数据库记录的证书不存在（cert=${crt_file:-空} key=${key_file:-空}），请重新安装以重新签发"
         return 1
@@ -4092,6 +4454,7 @@ proto_hysteria2_clash() {
     pw="$(db_get hysteria2 password "")"
     port="$(db_get hysteria2 port "")"
     [[ -n "$pw" && -n "$port" ]] || return 1
+    ocp_hy2_creds_ok "$pw" || return 1
     sni="$(db_get hysteria2 sni bing.com)"
     obfs="$(db_get hysteria2 obfs off)"
     obfs_pw="$(db_get hysteria2 obfs_password "")"
@@ -4119,10 +4482,20 @@ proto_hysteria2_clash() {
 }
 
 proto_hysteria2_surge() {
-    local pw port sni hop line host
+    local pw port sni hop line host obfs
     pw="$(db_get hysteria2 password "")"
     port="$(db_get hysteria2 port "")"
     [[ -n "$pw" && -n "$port" ]] || return 1
+    ocp_hy2_creds_ok "$pw" || return 1
+    # salamander 混淆在 Surge 侧是 salamander-password 参数，官方手册标注
+    # 「Mac 6.4.3+」，iOS 未列出；旧版 / iOS 遇到未知参数会整行解析失败。
+    # 服务端开了混淆而客户端不带，握手必然失败，所以宁可不给节点也不给坏节点。
+    obfs="$(db_get hysteria2 obfs off)"
+    if [[ "$obfs" == "salamander" ]]; then
+        oc_err "Surge 的 salamander 混淆需要 Mac 6.4.3+（iOS 未列出），已跳过该节点"
+        oc_err "  需要 Surge 节点可关闭服务端 salamander 混淆，或改用 Loon / sing-box / mihomo"
+        return 1
+    fi
     sni="$(db_get hysteria2 sni bing.com)"
     hop="$(db_get hysteria2 hop "")"
     host="$(ocp_hy2_ip)"
@@ -4157,19 +4530,20 @@ proto_hysteria2_singbox() {
         hop_ports="${hop/-/:}"
     fi
 
-    jq -n \
-        --argjson port "$port" --arg server "$host" --arg pw "$pw" --arg tag "$name" \
+    # 密码与混淆密码走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
+    OC_JQ_PW="$pw" OC_JQ_OBFS_PW="$obfs_pw" jq -n \
+        --argjson port "$port" --arg server "$host" --arg tag "$name" \
         --arg sni "$sni" --argjson insecure "$ins" \
-        --arg obfs "$obfs" --arg obfs_pw "$obfs_pw" --arg hop_ports "$hop_ports" '
+        --arg obfs "$obfs" --arg hop_ports "$hop_ports" '
         {
             type: "hysteria2",
             tag: $tag,
             server: $server,
             server_port: $port,
-            password: $pw
+            password: env.OC_JQ_PW
         }
-        + (if $obfs == "salamander" and $obfs_pw != "" then
-              {obfs: {type: "salamander", password: $obfs_pw}}
+        + (if $obfs == "salamander" and env.OC_JQ_OBFS_PW != "" then
+              {obfs: {type: "salamander", password: env.OC_JQ_OBFS_PW}}
            else {} end)
         + (if $hop_ports != "" then {server_ports: [$hop_ports]} else {} end)
         + {tls: ({enabled: true, server_name: $sni}
@@ -4184,6 +4558,7 @@ proto_hysteria2_loon() {
     pw="$(db_get hysteria2 password "")"
     port="$(db_get hysteria2 port "")"
     [[ -n "$pw" && -n "$port" ]] || return 1
+    ocp_hy2_creds_ok "$pw" || return 1
     sni="$(db_get hysteria2 sni bing.com)"
     hop="$(db_get hysteria2 hop "")"
     obfs="$(db_get hysteria2 obfs off)"
@@ -4619,7 +4994,7 @@ proto_snell_install() {
         url="https://dl.nssurge.com/snell/${asset}"
         tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-snell.XXXXXX")" || oc_die "创建临时目录失败"
         oc_info "下载 Snell v${release}（linux-${arch}）..."
-        if ! dl_verify_fetch "$url" "$tmp/snell.zip" none "$asset"; then
+        if ! dl_verify_fetch "$url" "$tmp/snell.zip" none "$asset" "${OC_SNELL_SHA256[$asset]:-}"; then
             rm -rf -- "$tmp"
             oc_die "Snell 下载失败（dl.nssurge.com 可能限流或不可达）；可稍后重试或手动放到 $bin"
         fi
@@ -4809,7 +5184,8 @@ proto_snell_upgrade() {
 
     asset="snell-server-v${target_ver}-linux-$(ocp_snell_dl_arch "${OC_ARCH:-}" "$major")" || return 1
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-snell-up.XXXXXX")" || return 1
-    if ! dl_verify_fetch "https://dl.nssurge.com/snell/${asset}.zip" "$tmp/snell.zip" none "${asset}.zip"; then
+    if ! dl_verify_fetch "https://dl.nssurge.com/snell/${asset}.zip" "$tmp/snell.zip" none "${asset}.zip" \
+            "${OC_SNELL_SHA256[${asset}.zip]:-}"; then
         rm -rf "$tmp"; return 1
     fi
     dl_verify_sha "$tmp/snell.zip" "${OC_SNELL_SHA256[${asset}.zip]:-}" || { rm -rf "$tmp"; return 1; }
@@ -4987,8 +5363,13 @@ proto_snell_clash() {
         fi
         printf '    udp: true\n'
     else
-        # mihomo 只实现到 Snell v1–v5，v6 会被内核拒绝
-        printf '  # mihomo 目前仅支持 Snell v1-v5；v6 请用 Surge 或 sing-box >= 1.14\n'
+        # mihomo 的 snell outbound 支持 version 1–6（v3/4/5/6 才支持 udp），v6 不会被内核拒绝；
+        # mode 是 v6 专属的可选参数（default|unshaped|unsafe-raw），写在非 v6 上会直接报错。
+        # 片段里省略 mode 是安全的：mihomo 省略时按 default 解析（transport/snell/v6.go 的
+        # ParseV6Mode("") 返回 V6ModeDefault），而本项目服务端配置固定写 mode = default
+        # （见 ocp_snell_write_config），两端一致。若把服务端 mode 改成 unshaped/unsafe-raw，
+        # 这里必须同步补 mode，否则握手失败。
+        printf '  # mihomo 支持 Snell v1-v6（v6 的 mode 可选，省略即 default，需与服务端一致）；v6 也可用 Surge 或 sing-box >= 1.14\n'
         printf '    udp: true\n'
     fi
 }
@@ -5338,9 +5719,9 @@ ocp_ssrust_write_config() {
     }
     chmod 700 "$dir" 2>/dev/null || true
     tmp="${cfg}.tmp.$$"
-    if ! jq -n \
+    # 密码走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
+    if ! OC_JQ_PASSWORD="$password" jq -n \
         --argjson port "$port" \
-        --arg password "$password" \
         --arg method "$method" \
         --arg mode "$mode" \
         --argjson timeout "$timeout" \
@@ -5348,7 +5729,7 @@ ocp_ssrust_write_config() {
         '{
             server: $bind,
             server_port: $port,
-            password: $password,
+            password: env.OC_JQ_PASSWORD,
             method: $method,
             mode: $mode,
             timeout: $timeout
@@ -5366,7 +5747,8 @@ ocp_ssrust_write_config() {
     chmod 600 "$cfg" 2>/dev/null || true
 }
 
-# 写 ShadowTLS 配置：JSON 里带密码，600；密码不进 argv，ps 里看不到。
+# 写 ShadowTLS 配置：JSON 里带密码，600；密码经环境变量传给 jq，不进 argv
+# （--arg 会让值出现在 ps -ef 里，同机任何用户都读得到）。
 # 结构照上游：v3 客户端先与 dispatch 里的 SNI 握手，未认证流量走 fallback。
 ocp_ssrust_write_stls_config() {
     local stls_port="$1" ss_port="$2" sni="$3" password="$4"
@@ -5379,11 +5761,10 @@ ocp_ssrust_write_stls_config() {
     }
     chmod 700 "$dir" 2>/dev/null || true
     tmp="${cfg}.tmp.$$"
-    if ! jq -n \
+    if ! OC_JQ_PASSWORD="$password" jq -n \
         --argjson stls_port "$stls_port" \
         --arg ss_addr "127.0.0.1:${ss_port}" \
         --arg sni "${sni}:443" \
-        --arg password "$password" \
         --arg bind "$(oc_listen_addr "$stls_port")" \
         '{
             v3: true,
@@ -5398,7 +5779,7 @@ ocp_ssrust_write_stls_config() {
                     dispatch: { ($sni): $sni },
                     fallback: $sni
                 },
-                password: $password
+                password: env.OC_JQ_PASSWORD
             }
         }' > "$tmp"; then
         rm -f -- "$tmp"
@@ -6217,11 +6598,11 @@ proto_ss_rust_singbox() {
         # 并把需要手写的两段提示到 stderr——不影响片段本身是合法 JSON。
         oc_warn "sing-box 的 ShadowTLS 需 shadowtls + shadowsocks 两段 outbound（detour 串联），单片段无法表达；本片段为直连 SS 出站，要伪装请用 Clash/Surge 或手写两段"
     fi
-    jq -c -n \
+    # 密码走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
+    OC_JQ_PASSWORD="$password" jq -c -n \
         --argjson port "$port" \
         --arg server "$host" \
         --arg method "$method" \
-        --arg password "$password" \
         --arg tag "$name" \
         '{
             type: "shadowsocks",
@@ -6229,7 +6610,7 @@ proto_ss_rust_singbox() {
             server: $server,
             server_port: $port,
             method: $method,
-            password: $password
+            password: env.OC_JQ_PASSWORD
         }'
 }
 
@@ -6345,7 +6726,7 @@ ocp_anytls_fetch_singbox() {
     #   → 代码内静态表（API 不可用时的离线兜底）
     #   → 结构校验（魔数，仅挡镜像错误页）
     if ! dl_verify_fetch "https://github.com/SagerNet/sing-box/releases/download/v${ver}/${asset}" \
-            "$tmpdir/sing-box.tar.gz" none "$asset"; then
+            "$tmpdir/sing-box.tar.gz" none "$asset" "${OC_SINGBOX_SHA256[$asset]:-}"; then
         rm -rf -- "$tmpdir"
         return 1
     fi
@@ -6389,9 +6770,9 @@ ocp_anytls_write_config() {
     mkdir -p "$dir" || return 1
     chmod 700 "$dir" 2>/dev/null || true
     tmp="${cfg}.tmp.$$"
-    if ! jq -n \
+    # 密码走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
+    if ! OC_JQ_PW="$pw" jq -n \
         --argjson port "$port" \
-        --arg pw "$pw" \
         --arg sni "$sni" \
         --arg cert "$cert" \
         --arg key "$key" \
@@ -6403,7 +6784,7 @@ ocp_anytls_write_config() {
                 tag: "oneclick-anytls",
                 listen: $bind,
                 listen_port: $port,
-                users: [{name: "oneclick", password: $pw}],
+                users: [{name: "oneclick", password: env.OC_JQ_PW}],
                 tls: {
                     enabled: true,
                     server_name: $sni,
@@ -6489,7 +6870,7 @@ proto_anytls_meta() {
 }
 
 proto_anytls_install() {
-    local unit port mode sni_hint crt_file key_file sni pw have arch
+    local unit port mode sni_hint crt_file key_file sni pw have arch old
 
     oc_require_root
     [[ -n "${OC_ARCH:-}" ]] || os_detect
@@ -6513,7 +6894,9 @@ proto_anytls_install() {
     fi
     ocp_anytls_port_ok "$port" || oc_die "端口无效：${port:-空}（需 1-65535）"
     port=$((10#$port))
-    if net_port_in_use "$port" tcp; then
+    # 重装且端口等于旧端口时跳过占用检查：那是我们自己的监听，稍后会 stop。
+    old="$(db_get anytls port "")"
+    if [[ "$port" != "$old" ]] && net_port_in_use "$port" tcp; then
         oc_die "TCP 端口 ${port} 已被占用；建议改用空闲端口：$(net_port_pick "$port" tcp)"
     fi
 
@@ -6683,11 +7066,11 @@ proto_anytls_upgrade() {
     digest="$(dl_asset_digest SagerNet/sing-box "$tag" "$asset")"
     if [[ -n "$digest" ]]; then
         dl_verify_fetch "https://github.com/SagerNet/sing-box/releases/download/$tag/$asset" \
-            "$tmp/sb.tar.gz" none "$asset" || { rm -rf "$tmp"; return 1; }
+            "$tmp/sb.tar.gz" none "$asset" "${OC_SINGBOX_SHA256[$asset]:-}" || { rm -rf "$tmp"; return 1; }
         dl_verify_sha "$tmp/sb.tar.gz" "$digest" || { rm -rf "$tmp"; return 1; }
     else
         dl_verify_fetch "https://github.com/SagerNet/sing-box/releases/download/$tag/$asset" \
-            "$tmp/sb.tar.gz" none "$asset" || { rm -rf "$tmp"; return 1; }
+            "$tmp/sb.tar.gz" none "$asset" "${OC_SINGBOX_SHA256[$asset]:-}" || { rm -rf "$tmp"; return 1; }
     fi
     if ! dl_untar "$tmp/sb.tar.gz" "$tmp/x"; then
         rm -rf "$tmp"; oc_err "sing-box 解压失败"; return 1
@@ -6851,15 +7234,16 @@ proto_anytls_singbox() {
     # tag 与 Clash/Surge/Loon 侧节点名保持一致
     name="$(ocp_anytls_name)"
 
-    jq -n \
+    # 密码走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
+    OC_JQ_PW="$pw" jq -n \
         --argjson port "$port" --arg server "$host" --arg tag "$name" \
-        --arg pw "$pw" --arg sni "$sni" --argjson insecure "$ins" '
+        --arg sni "$sni" --argjson insecure "$ins" '
         {
             type: "anytls",
             tag: $tag,
             server: $server,
             server_port: $port,
-            password: $pw,
+            password: env.OC_JQ_PW,
             tls: ({enabled: true, server_name: $sni}
                   + (if $insecure == 1 then {insecure: true} else {} end)
                   + {utls: {enabled: true, fingerprint: "chrome"}})
@@ -6973,7 +7357,7 @@ ocp_mieru_fetch() {
     tmpdir="$(mktemp -d)" || return 1
     # 校验顺序：release API 的 digest → 代码内静态表 → 结构校验（仅挡镜像错误页）
     if ! dl_verify_fetch "https://github.com/enfein/mieru/releases/download/v${ver}/${asset}" \
-            "$tmpdir/mita.tar.gz" none "$asset"; then
+            "$tmpdir/mita.tar.gz" none "$asset" "${OC_MIERU_SHA256[$asset]:-}"; then
         rm -rf -- "$tmpdir"
         return 1
     fi
@@ -7008,13 +7392,13 @@ ocp_mieru_write_config() {
     tmp="${cfg}.tmp.$$"
     # 字段名以官方 server_config JSON 示例为准（mita 报错日志里能直接看到
     # portBindings / users / loggingLevel 这些键名）。
-    if ! jq -n \
+    # 密码走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
+    if ! OC_JQ_PW="$pw" jq -n \
         --argjson port "$port" \
         --arg user "$user" \
-        --arg pw "$pw" '
-        {
+        '{
             portBindings: [{port: $port, protocol: "TCP"}],
-            users: [{name: $user, password: $pw}],
+            users: [{name: $user, password: env.OC_JQ_PW}],
             loggingLevel: "WARN",
             mtu: 1400
         }
@@ -7039,11 +7423,11 @@ ocp_mieru_write_client_config() {
     cfg="$(ocp_mieru_client_cfg)"
     [[ -n "$host" && -n "$port" && -n "$pw" ]] || return 1
     tmp="${cfg}.tmp.$$"
-    if ! jq -n \
+    # 密码走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
+    if ! OC_JQ_PW="$pw" jq -n \
         --argjson port "$port" \
         --arg server "$host" \
         --arg user "$user" \
-        --arg pw "$pw" \
         --arg name "${name:-oneclick}" '
         {
             activeProfile: $name,
@@ -7052,7 +7436,7 @@ ocp_mieru_write_client_config() {
             loggingLevel: "INFO",
             profiles: [{
                 profileName: $name,
-                user: {name: $user, password: $pw},
+                user: {name: $user, password: env.OC_JQ_PW},
                 servers: [{ipAddress: $server, portBindings: [{port: $port, protocol: "TCP"}]}],
                 mtu: 1400,
                 multiplexing: {level: "MULTIPLEXING_LOW"}
@@ -7120,6 +7504,17 @@ ocp_mieru_write_unit() {
     # UMask=0077 同时保证 socket 与日志文件不对其他本地用户开放。
     # StateDirectory=mita：mita 想在 /var/lib/mita 落流量统计（缺目录只打 INFO 警告，
     # 不影响服务），交给 systemd 建目录比手工 mkdir 干净。
+    #
+    # 重启循环兜底：ExecStartPost 30 秒没等到 RUNNING 就 exit 1，unit 会被判成 failed，而
+    # svc_create 统一写了 Restart=on-failure —— systemd 的重启判定同样覆盖 ExecStartPost
+    # 起的进程（RestartPreventExitStatus 只对主进程有效），于是变成
+    # 「起 → 等 30 秒 → 失败 → 3 秒后重启」的无限循环；默认限流（10 秒 5 次）因为一次
+    # 循环要 30 多秒而永远撞不到，必须显式限流：
+    #   RestartSec=30      覆盖 svc_create 的 3 秒，失败后别立刻重试
+    #   StartLimitInterval / StartLimitBurst：[Service] 里的兼容别名（[Service] 写
+    #     StartLimitIntervalSec= 会被 systemd 当未知键忽略，老版本 systemd 又只认
+    #     [Service] 里的短名），300 秒内最多起 3 次，撞上限后停在 failed，
+    #     由 install / regen / upgrade 里的 ocp_mieru_reset_failed 复位。
     svc_create "$(oc_unit_name mieru)" \
         "$bin run" \
         "OneClick Mieru" \
@@ -7130,8 +7525,15 @@ ocp_mieru_write_unit() {
         "RuntimeDirectoryMode=0700" \
         "StateDirectory=mita" \
         "UMask=0077" \
-        "ExecStartPost=$script"
+        "ExecStartPost=$script" \
+        "RestartSec=30" \
+        "StartLimitInterval=300" \
+        "StartLimitBurst=3"
 }
+
+# 清 systemd 的启动限流计数：unit 撞过 StartLimitBurst 之后，systemctl start/restart 会被
+# 直接拒（start request repeated too quickly），必须先 reset-failed 才允许再试一次。
+ocp_mieru_reset_failed() { svc_reset_failed "$(oc_unit_name mieru)"; }
 
 # 代理是否 RUNNING（mita status 在 IDLE 时也返回 0，必须看输出文本）
 ocp_mieru_running() {
@@ -7143,18 +7545,37 @@ ocp_mieru_running() {
 
 # 触发启动并等待 RUNNING（install / regen 用；失败由调用方处理）
 ocp_mieru_wait_running() {
-    local tries="${1:-30}" i=0 script
-    script="$(ocp_mieru_start_script)"
-    if [[ -x "$script" ]]; then
-        # 脚本自身带等待循环；失败后仍继续用下面的轮询确认一次
-        "$script" >/dev/null 2>&1 || true
-    fi
-    while [[ "$i" -lt "$tries" ]]; do
-        ocp_mieru_running && return 0
-        sleep 1
-        i=$((i + 1))
-    done
-    return 1
+    local tries="${1:-30}"
+    # 整段等待放进子 shell：非 systemd 分支要改 umask，不能污染调用方的 shell。
+    (
+        local i=0 script
+        script="$(ocp_mieru_start_script)"
+        if [[ ! -d /run/systemd/system ]]; then
+            # 非 systemd 场景（容器 / 调试时手动跑）：unit 不会注入 Environment=、UMask=、
+            # RuntimeDirectory=，必须在这里补齐等价环境，否则：
+            #   · 缺 MITA_CONFIG_JSON_FILE → mita 读默认配置路径，代理起不来
+            #   · 缺 MITA_INSECURE_UDS → mita run 要把 UDS chown 给 mita:mita（本项目不建
+            #     这个系统用户），getUid 失败直接 fatal
+            #   · 缺 /var/run/mita（systemd 的 RuntimeDirectory=mita）→ mita run listen 失败
+            #   · umask 不是 0077 → socket 比 systemd 下更宽松
+            # systemd 托管时（/run/systemd/system 存在）保持现状，unit 已经提供了这些。
+            umask 0077
+            MITA_CONFIG_JSON_FILE="$(ocp_mieru_cfg)"; export MITA_CONFIG_JSON_FILE
+            MITA_INSECURE_UDS=1; export MITA_INSECURE_UDS
+            MITA_LOG_NO_TIMESTAMP=1; export MITA_LOG_NO_TIMESTAMP
+            mkdir -p /var/run/mita 2>/dev/null && chmod 700 /var/run/mita 2>/dev/null || true
+        fi
+        if [[ -x "$script" ]]; then
+            # 脚本自身带等待循环；失败后仍继续用下面的轮询确认一次
+            "$script" >/dev/null 2>&1 || true
+        fi
+        while [[ "$i" -lt "$tries" ]]; do
+            ocp_mieru_running && exit 0
+            sleep 1
+            i=$((i + 1))
+        done
+        exit 1
+    )
 }
 
 # 对外 IP：优先 db 里缓存的 settings.ip，避免每次外联探测
@@ -7204,7 +7625,7 @@ proto_mieru_meta() {
 }
 
 proto_mieru_install() {
-    local unit port pw user have arch dir ip host
+    local unit port pw user have arch dir ip host old
     user="oneclick"
 
     oc_require_root
@@ -7228,7 +7649,9 @@ proto_mieru_install() {
     fi
     ocp_mieru_port_ok "$port" || oc_die "端口无效：${port:-空}（需 1-65535）"
     port=$((10#$port))
-    if net_port_in_use "$port" tcp; then
+    # 重装且端口等于旧端口时跳过占用检查：那是我们自己的监听，稍后会 stop。
+    old="$(db_get mieru port "")"
+    if [[ "$port" != "$old" ]] && net_port_in_use "$port" tcp; then
         oc_die "TCP 端口 ${port} 已被占用；建议改用空闲端口：$(net_port_pick "$port" tcp)"
     fi
 
@@ -7271,6 +7694,8 @@ proto_mieru_install() {
     svc_enable "$unit"
     # 重装必须先 stop，否则仍在跑旧配置
     svc_stop "$unit"
+    # 上一次若撞过 StartLimitBurst，不 reset-failed 的话 start 会被 systemd 直接拒
+    ocp_mieru_reset_failed
     svc_start "$unit"
     sleep 1
     if ! svc_is_active "$unit"; then
@@ -7420,6 +7845,7 @@ proto_mieru_regen() {
     svc_enable "$unit"
     # 配置变了必须重启：mita 只在 start 时读配置，restart 会重新跑 ExecStartPost，
     # 由它把代理拉回 RUNNING。
+    ocp_mieru_reset_failed
     svc_restart "$unit"
     sleep 1
     if ! svc_is_active "$unit"; then
@@ -7462,27 +7888,20 @@ proto_mieru_clash() {
 
 # Surge 没有 Mieru 协议（手册 policies 清单里没有该项），聚合渲染侧静默跳过
 proto_mieru_surge() {
-    oc_err "Surge 不支持 Mieru 协议；该节点请用官方客户端 / mihomo / Loon"
+    oc_err "Surge 不支持 Mieru 协议；该节点请用官方客户端 / mihomo"
     return 1
 }
 
 # sing-box 没有 Mieru 出站类型
 proto_mieru_singbox() {
-    oc_err "sing-box 不支持 Mieru 协议；该节点请用官方客户端 / mihomo / Loon"
+    oc_err "sing-box 不支持 Mieru 协议；该节点请用官方客户端 / mihomo"
     return 1
 }
 
 # Loon 官方文档的 Mieru 节点格式：名称 = mieru,服务器,端口,"用户名","密码"
 proto_mieru_loon() {
-    local user pw port ip line
-    user="$(db_get mieru username oneclick)"
-    pw="$(db_get mieru password "")"
-    port="$(db_get mieru port "")"
-    [[ -n "$pw" && -n "$port" ]] || return 1
-    ip="$(ocp_mieru_ip)"
-    [[ -n "$ip" ]] || return 1
-    line="$(oc_loon_name mieru) = mieru,${ip},${port},\"${user}\",\"${pw}\""
-    printf '%s\n' "$line"
+    oc_err "Loon 不支持 Mieru 协议（官方协议清单与示例配置均无 mieru）；该节点请用官方客户端 / mihomo"
+    return 1
 }
 
 # 升级 mita。两道关卡：新二进制能否执行 → 重启后代理是否回到 RUNNING。
@@ -7499,6 +7918,8 @@ proto_mieru_upgrade() {
     unit="$(oc_unit_name mieru)"
     local was_active=0
     svc_is_active "$unit" && was_active=1
+    # 之前若撞过 StartLimitBurst，升级里的 restart 会被 systemd 直接拒，先清计数
+    ocp_mieru_reset_failed
     local arch
     arch="$(ocp_mieru_arch)" || { oc_err "当前架构 ${OC_ARCH} 无 mita 构建"; return 1; }
 
@@ -7516,7 +7937,7 @@ proto_mieru_upgrade() {
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-mita-up.XXXXXX")" || return 1
     digest="$(dl_asset_digest enfein/mieru "$tag" "$asset")"
     if ! dl_verify_fetch "https://github.com/enfein/mieru/releases/download/$tag/$asset" \
-            "$tmp/mita.tar.gz" none "$asset"; then
+            "$tmp/mita.tar.gz" none "$asset" "${OC_MIERU_SHA256[$asset]:-}"; then
         rm -rf "$tmp"; return 1
     fi
     [[ -n "$digest" ]] && { dl_verify_sha "$tmp/mita.tar.gz" "$digest" || { rm -rf "$tmp"; return 1; }; }
@@ -7764,7 +8185,11 @@ _menu_change_port() {
     # ss_rust / shadowtls 是 tcp+udp，meta 只能标一个；这类协议两侧都要查，
     # 否则改完端口 ssserver 会因 TCP 侧被占而起不来。
     local -a protos=("tcp")
-    if [[ "$(oc_meta_field "$k" udp)" == "yes" ]]; then
+    if [[ "$k" == "hysteria2" ]]; then
+        # HY2 只监听 UDP/QUIC（安装时的端口协商也只查 udp）：跟着 meta 的 udp=yes
+        # 去查 tcp 会把"只被 TCP 占着"的端口误判成冲突，白白拒绝一个本来可用的端口。
+        protos=(udp)
+    elif [[ "$(oc_meta_field "$k" udp)" == "yes" ]]; then
         protos=(tcp udp)
     fi
     local p
@@ -7804,9 +8229,27 @@ _menu_change_pw() {
         oc_err "UUID 格式不合法（需 8-4-4-4-12 十六进制），已取消"
         return 1
     fi
+    # Hysteria2 的密码会被原样插进 config.yaml、节点 URI 与 Clash/Surge/Loon 片段
+    # （src/proto/hysteria2.sh 对 URI/Clash/Surge/Loon 都不转义，config.yaml 只转义 \ 与 "），
+    # 引号、逗号、空格、@ / ? # % 与控制字符都会让配置或分享链接解析失败。
+    # 只放行 URI 非保留字符 A-Za-z0-9-._~，非法直接拒绝，不静默改写用户输入。
+    # 用 LC_ALL=C 的 tr 按字节过滤：UTF-8 locale 下 [A-Za-z] 可能把非 ASCII 字符算进来，
+    # 而密码要进 URI 的 userinfo，非 ASCII 一样会破坏链接。
+    if [[ "$k" == "hysteria2" ]]; then
+        local bad_bytes
+        bad_bytes="$(printf '%s' "$new" | LC_ALL=C tr -d 'A-Za-z0-9._~-' | wc -c)"
+        if (( bad_bytes > 0 )); then
+            oc_err "Hysteria2 密码只能包含字母、数字与 - . _ ~（引号/逗号/空格/@ ? # % 等会破坏配置与分享链接），已取消"
+            return 1
+        fi
+    fi
     db_set "$k" "$field" "$new"
     if oc_call "$k" regen; then
         oc_ok "凭据已更新"
+        # 打印的必须是最终生效值：SS2022 下 regen 会判定手输/随机的密码不合规
+        # （SIP022 要求 base64 解码后恰好 16/32 字节），自动换成新密钥并写回 db，
+        # 此时 $new 已经不是库里那个值了。
+        new="$(db_get "$k" "$field" "$new")"
         oc_kv "新凭据" "$new"
         return 0
     fi
@@ -7862,7 +8305,17 @@ menu_cert() {
                    oc_err "自签失败"
                fi
                oc_pause ;;
-            4) reality_keypair "$OC_CERT_DIR/reality.json" && oc_ok "已写入 $OC_CERT_DIR/reality.json" || oc_err "生成失败"
+            4) local rc=0
+               reality_keypair "$OC_CERT_DIR/reality.json" || rc=$?
+               # reality_keypair 的返回码语义（见 lib/cert.sh）：0=公私钥都写好了；
+               # 2=没有 xray，只用 openssl 写出了私钥（公钥导不出来）；1=真失败。
+               # 之前用 `&& oc_ok || oc_err` 把 2 当成失败，私钥明明已经落盘却报"生成失败"。
+               case "$rc" in
+                   0) oc_ok "已写入 $OC_CERT_DIR/reality.json" ;;
+                   2) oc_warn "已写入私钥，但当前没有 xray，公钥无法用 openssl 导出：$OC_CERT_DIR/reality.json"
+                      oc_info "装好 xray 后可用 xray x25519 -i <私钥> 补出公钥" ;;
+                   *) oc_err "生成失败" ;;
+               esac
                oc_pause ;;
         esac
     done
@@ -7917,6 +8370,9 @@ menu_backup() {
 
 _bk_backup() {
     local f
+    # 备份目录默认 /root，但 OC_BACKUP_DIR 允许用环境变量改掉；目录不存在时 tar 会直接
+    # 失败并只留下一句"备份失败"，看不出是目录问题。这里先补建，建不出来就明确报错。
+    mkdir -p -- "$OC_BACKUP_DIR" 2>/dev/null || { oc_err "备份目录不可用：$OC_BACKUP_DIR"; return 1; }
     f="$OC_BACKUP_DIR/oneclick-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
     if tar -czf "$f" -C / etc/oneclick 2>/dev/null; then
         chmod 600 "$f"
@@ -7928,24 +8384,46 @@ _bk_backup() {
 }
 
 _bk_restore() {
-    local f bad members
+    local f bad badtype members types n_members n_types
     f="$(oc_ask "备份文件路径" "")"
     [[ -f "$f" ]] || { oc_err "文件不存在"; return 1; }
     # 解压目标是 /，而 GNU tar 不会拦 ../ 之类的成员名：先列出成员逐个校验，
     # 只允许 etc/oneclick 下的内容，避免恶意/损坏的备份写到任意路径。
     # 注意先单独跑 tar：管道里 $? 是 awk 的，tar 损坏会被吞掉。
     members="$(mktemp)" || return 1
-    if ! tar -tzf "$f" > "$members" 2>/dev/null; then
-        rm -f "$members"
+    types="$(mktemp)" || { rm -f "$members"; return 1; }
+    # 两个列表命令任一失败都拒绝恢复：类型白名单依赖 -tv 的输出，读不出来就不能放行。
+    if ! tar -tzf "$f" > "$members" 2>/dev/null || ! tar -tvzf "$f" > "$types" 2>/dev/null; then
+        rm -f "$members" "$types"
         oc_err "备份包无法读取（不是有效 tar.gz？）"
         return 1
     fi
+    # 类型白名单：tar -tv 每行首字符就是成员类型，只放行普通文件(-)与目录(d)。
+    # 软链(l)/硬链(h) 成员名可以完全合法（etc/oneclick/evil -> /etc/passwd），名字检查
+    # 拦不住，但解压后能把 /etc/oneclick 之外的内容写出去或把写操作落到别的 inode 上，
+    # 所以必须按类型单独拒绝。空行同样按异常处理（拒绝），宁可误拒不可放行。
+    # GNU tar（属主写 0/0、日期带时分）与 bsdtar（属主写 root、字段更宽）的 -tv 输出
+    # 格式不同，这里只读每行第一个字符，两种实现下都稳定。
+    badtype="$(awk 'substr($0, 1, 1) != "-" && substr($0, 1, 1) != "d" { print; next }' "$types" | head -5)"
     bad="$(awk '
         /^\// { print; next }                        # 绝对路径
         /(^|\/)\.\.(\/|$)/ { print; next }           # 路径穿越
         $0 !~ /^etc\/oneclick(\/|$)/ { print; next }  # 越界内容
     ' "$members" | head -5)"
-    rm -f "$members"
+    # 两次列表来自同一份归档，行数必须对齐；对不上说明 tar 对某个成员的呈现不一致
+    # （名字含换行等），此时按"读不懂"处理，直接拒绝解压。
+    n_members="$(wc -l < "$members" | tr -d ' ')"
+    n_types="$(wc -l < "$types" | tr -d ' ')"
+    rm -f "$members" "$types"
+    if [[ -n "$badtype" ]]; then
+        oc_err "备份包含有软链/硬链等非普通文件成员，已拒绝解压："
+        printf '  %s\n' $badtype >&2
+        return 1
+    fi
+    if [[ "$n_members" != "$n_types" ]]; then
+        oc_err "备份成员列表无法对齐（$n_members/$n_types），已拒绝解压"
+        return 1
+    fi
     if [[ -n "$bad" ]]; then
         oc_err "备份包含有非法或越界的成员，已拒绝解压："
         printf '  %s\n' $bad >&2
@@ -7972,6 +8450,58 @@ _bk_uninstall_all() {
     oc_ok "全部协议已卸载"
 }
 
+# 彻底卸载要 rm -rf 的目录来自环境变量与 $HOME（OC_ROOT / OC_LOG_DIR / OC_BIN_ROOT /
+# $HOME/.acme.sh）。这些变量被改错、写空或带 .. 时，原来的 rm -rf 只挡了 "/"，仍可能
+# 把 /etc 之类的目录整个删掉，所以删除前统一过白名单：
+#   1) 必须是绝对路径；
+#   2) 规范化（消掉 //、.、..）后仍落在白名单前缀内；
+#   3) 规范化后至少两级目录，/ /etc /root /opt 这类顶层目录即使被写进变量也拒绝；
+#      白名单前缀本身也要求至少两级，OC_ROOT=/etc 这种坏值会让整条清理失效而不是放行。
+# 规范化用纯 bash 实现：不依赖 readlink -m / realpath -m（BSD 与 busybox 上没有）。
+_oc_norm_path() {
+    local p="$1" part
+    local -a parts=() stack=()
+    [[ "$p" == /* ]] || return 1
+    IFS=/ read -r -a parts <<< "$p"
+    for part in "${parts[@]}"; do
+        case "$part" in
+            ''|.) continue ;;
+            ..) if (( ${#stack[@]} > 0 )); then unset "stack[$(( ${#stack[@]} - 1 ))]"; fi ;;
+            *) stack+=("$part") ;;
+        esac
+    done
+    if (( ${#stack[@]} == 0 )); then
+        printf '/'
+    else
+        printf '/%s' "${stack[@]}"
+    fi
+}
+
+# $1 = 已规范化的绝对路径；命中白名单前缀（或其子路径）返回 0
+_oc_purge_allowed() {
+    local n="$1" w wn
+    [[ "$n" == */*/* ]] || return 1
+    for w in "$OC_ROOT" "$OC_CERT_DIR" "$OC_SUB_DIR" "$OC_LOG_DIR" \
+             "$OC_BIN_ROOT" "$OC_BIN_DIR" "${HOME:-}/.acme.sh"; do
+        [[ -n "$w" ]] || continue
+        wn="$(_oc_norm_path "$w")" || continue
+        [[ "$wn" == */*/* ]] || continue
+        [[ "$n" == "$wn" || "$n" == "$wn"/* ]] && return 0
+    done
+    return 1
+}
+
+# 白名单内才真正删；被拒绝时只提示、不改写路径，调用方继续走后面的清理步骤
+_oc_purge_rm() {
+    local p="$1" n
+    n="$(_oc_norm_path "$p")" || n=""
+    if [[ -z "$n" ]] || ! _oc_purge_allowed "$n"; then
+        oc_err "已跳过不在清理白名单内的路径：${p:-<空>}"
+        return 1
+    fi
+    rm -rf -- "$n"
+}
+
 # 彻底卸载：协议、unit、私有内核、配置、脚本入口、acme 残留。
 # 只删本脚本自己创建的东西；用户原有的服务与二进制（如 snell-server.service）不碰。
 _bk_purge() {
@@ -7979,7 +8509,7 @@ _bk_purge() {
     oc_warn "彻底卸载会删除全部协议、/etc/oneclick、私有内核、脚本入口与 acme 续期任务。"
     ans="$(oc_ask "输入 PURGE 确认（其他任意输入取消）" "")"
     [[ "$ans" == "PURGE" ]] || { oc_info "已取消"; return 0; }
-    local k t ch line bin_root_abs
+    local k t ch line
     for k in "${OC_PROTOS[@]}"; do
         if db_has "$k" || db_is_installed "$k"; then
             OC_YES=1 oc_call "$k" uninstall >/dev/null 2>&1 || true
@@ -7996,12 +8526,13 @@ _bk_purge() {
             crontab -l 2>/dev/null | grep -vF "$HOME/.acme.sh/acme.sh" | crontab - 2>/dev/null || true
             [[ -z "$(crontab -l 2>/dev/null)" ]] && crontab -r 2>/dev/null || true
         fi
-        rm -rf -- "$HOME/.acme.sh"
+        _oc_purge_rm "$HOME/.acme.sh" || true
         oc_info "已清理 acme.sh 与续期任务"
     fi
-    rm -rf -- "$OC_ROOT" "$OC_LOG_DIR"
-    bin_root_abs="$OC_BIN_ROOT"
-    [[ -n "$bin_root_abs" && "$bin_root_abs" != "/" ]] && rm -rf -- "$bin_root_abs"
+    # 目录删除一律走白名单（见 _oc_purge_rm），坏值只跳过并提示，不删任何东西
+    _oc_purge_rm "$OC_ROOT" || true
+    _oc_purge_rm "$OC_LOG_DIR" || true
+    _oc_purge_rm "$OC_BIN_ROOT" || true
     rm -f -- "$OC_ENTRY" "$OC_ENTRY_DIR/oc"
     oc_ok "已彻底卸载（内核、配置、unit、脚本入口均已清理）"
 }
@@ -8179,6 +8710,10 @@ main_menu() {
 # --check-ip：重新探测公网 v4/v6 并刷新缓存，供订阅渲染与节点链接使用。
 cli_check_ip() {
     local v4 v6
+    # net_ipv6 命中 settings.ip6 缓存就直接返回，不先清掉就永远刷不出新地址
+    # （VPS 换 IPv6 后订阅会一直输出旧地址）。探测失败时 net_ipv6 输出空，
+    # 下面不写空值，旧缓存仍然保留。
+    db_del settings ip6
     v4="$(net_primary_ip)"
     v6="$(net_ipv6)"
     [[ -n "$v4" ]] && db_setting ip "$v4"

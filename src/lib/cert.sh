@@ -267,14 +267,23 @@ cert_self() {
 # HTTP-01 前置检查：域名必须解析到本机，且 80 端口没被别的进程占着。
 # 返回 0 表示可以继续申请；返回 1 并说明原因。
 _cert_acme_precheck() {
-    local domain="$1" myip resolved
+    local domain="$1" myip resolved have_resolver=0
     # 1. 域名解析
     if command -v dig >/dev/null 2>&1; then
         resolved="$(dig +short "$domain" A 2>/dev/null | tail -n1)"
+        have_resolver=1
     elif command -v getent >/dev/null 2>&1; then
         resolved="$(getent ahostsv4 "$domain" 2>/dev/null | awk 'NR==1{print $1}')"
+        have_resolver=1
+    else
+        # 工具缺失时不能无声跳过：预检只是"提前失败"的手段，但跳过了必须让用户知道，
+        # 否则「域名没解析到本机」会一路跑到 acme.sh 报错才暴露。
+        oc_warn "预检被跳过：缺少 dig 与 getent，无法确认 $domain 是否解析到本机"
     fi
     myip="$(net_primary_ip)"
+    if [[ "$have_resolver" == "1" && -z "$resolved" ]]; then
+        oc_warn "预检未通过（仅告警）：$domain 查不到任何 A 记录，HTTP-01 很可能失败"
+    fi
     if [[ -n "$resolved" && -n "$myip" && "$resolved" != "$myip" ]]; then
         oc_err "域名解析与本机公网 IP 不一致，HTTP-01 必然失败："
         oc_kv "  $domain 解析到" "$resolved"
@@ -283,9 +292,19 @@ _cert_acme_precheck() {
         return 1
     fi
     # 2. 80 端口占用（standalone 需要独占）
+    # net_port_in_use 依次退到 ss / netstat / /proc/net/tcp，三者都没有时它会当成"空闲"，
+    # 这里把这种"查不了"的情况说清楚，别让占用 80 的必然失败静默通过。
+    if ! command -v ss >/dev/null 2>&1 && ! command -v netstat >/dev/null 2>&1 \
+            && [[ ! -r /proc/net/tcp && ! -r /proc/net/tcp6 ]]; then
+        oc_warn "预检被跳过：缺少 ss / netstat 且读不到 /proc/net/tcp，无法确认 80 端口是否空闲"
+    fi
     if net_port_in_use 80 tcp; then
         oc_err "80 端口已被占用，acme.sh 的 standalone 模式需要独占 80："
-        ss -ltnp 2>/dev/null | awk '$4 ~ /:80$/ {print "    " $0}' >&2 || true
+        if command -v ss >/dev/null 2>&1; then
+            ss -ltnp 2>/dev/null | awk '$4 ~ /:80$/ {print "    " $0}' >&2 || true
+        else
+            oc_info "（未安装 ss，列不出占用进程；可手动用 netstat -ltnp 或 lsof -i :80 查）"
+        fi
         oc_info "先停掉占用 80 的服务，或改用 --cert-mode self"
         return 1
     fi
@@ -379,6 +398,21 @@ cert_reload_cmd() {
     done
     [[ -n "$cmd" ]] || { printf 'true'; return 0; }
     printf '%s' "${cmd%; }"
+}
+
+# 还原被 --install-cert 写坏的证书对。acme.sh 是"截断再写"到最终路径，中途失败
+# 会留下半截 key/cert，把原来能用的那一对也毁掉。bak_* 为空表示安装前没有证书，
+# 直接删掉半成品。
+_cert_recover_pair() {
+    local key="$1" crt="$2" bak_key="$3" bak_crt="$4"
+    if [[ -n "$bak_key" && -f "$bak_key" && -n "$bak_crt" && -f "$bak_crt" ]]; then
+        mv -f -- "$bak_key" "$key" 2>/dev/null || rm -f -- "$bak_key"
+        mv -f -- "$bak_crt" "$crt" 2>/dev/null || rm -f -- "$bak_crt"
+        oc_warn "已还原安装前的证书对：$crt"
+        return 0
+    fi
+    rm -f -- "$key" "$crt"
+    return 0
 }
 
 # cert_acme <domain> <outdir>：acme.sh + HTTP-01（--standalone --httpport 80）
@@ -475,6 +509,18 @@ cert_acme() {
     # 服务仍在用旧证书，到期就断（官方 README 明确警告这一点）。
     local reloadcmd
     reloadcmd="$(cert_reload_cmd "$domain")"
+    # 装之前先备份旧证书对：--install-cert 是"截断再写"到最终路径，失败会留下半截
+    # key/cert，把原来能用的那一对也毁掉。不能改成"写临时文件再 mv"——acme.sh 会把
+    # --key-file/--fullchain-file 记进它自己的 conf 供续期用，改了续期就写不到最终
+    # 路径，证书到期即断。
+    local bak_key="" bak_crt=""
+    if [[ -f "$key" && -f "$crt" ]] \
+        && cp -f -- "$key" "${key}.old.$$" 2>/dev/null \
+        && cp -f -- "$crt" "${crt}.old.$$" 2>/dev/null; then
+        bak_key="${key}.old.$$"; bak_crt="${crt}.old.$$"
+    else
+        rm -f -- "${key}.old.$$" "${crt}.old.$$" 2>/dev/null || true
+    fi
     if ! "$acme" --install-cert -d "$domain" --ecc \
             --key-file "$key" \
             --fullchain-file "$crt" \
@@ -490,6 +536,7 @@ cert_acme() {
             oc_err "cert_acme: 证书安装到 $outdir 失败"
             tail -n 5 "$acme_log" 2>/dev/null | sed 's/^/    /' >&2
         fi
+        _cert_recover_pair "$key" "$crt" "$bak_key" "$bak_crt"
         rm -f -- "$acme_log"
         return 1
     fi
@@ -497,8 +544,11 @@ cert_acme() {
     chmod 644 "$crt" 2>/dev/null || true
     if ! _cert_pair_ok "$crt" "$key"; then
         oc_err "cert_acme: 安装后证书/私钥校验失败"
+        _cert_recover_pair "$key" "$crt" "$bak_key" "$bak_crt"
+        rm -f -- "$acme_log"
         return 1
     fi
+    rm -f -- "$bak_key" "$bak_crt" "$acme_log" 2>/dev/null || true
     oc_ok "ACME 证书已就绪：$crt（续期由 acme.sh cron 负责）"
     return 0
 }
@@ -577,6 +627,12 @@ _cert_ensure_acme() {
         oc_err "域名格式不合法：$domain"
         return 1
     fi
+    # 目录必须按真实域名重算：调用方传进来的 dir 是按 hint 算的（没给 hint 时是
+    # certs/pending），沿用它会把证书落到 pending/，之后 --domain 同一个域名在
+    # certs/<域名>/ 找不到，于是重复签发、白烧 Let's Encrypt 配额——而 cert_ensure
+    # 里那段"已有证书就复用"的逻辑正是为了防这个。菜单路径（99-menu.sh）本来就
+    # 是按域名算目录的，这里补齐一致。
+    dir="$OC_CERT_DIR/$(_cert_dir_name "$domain")"
     cert_acme "$domain" "$dir" || return 1
     CERT_PATH="$dir/cert.pem"
     KEY_PATH="$dir/key.pem"
