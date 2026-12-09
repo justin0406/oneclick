@@ -104,13 +104,6 @@ ocp_anytls_fetch_singbox() {
     rm -rf -- "$tmpdir"
 }
 
-ocp_anytls_json_escape() {
-    local s="${1:-}"
-    s="${s//\\/\\\\}"
-    s="${s//\"/\\\"}"
-    printf '%s' "$s"
-}
-
 # 写 sing-box 配置（/etc/oneclick/anytls/config.json，600）；内容无变化时不重写
 ocp_anytls_write_config() {
     local port="$1" pw="$2" sni="$3" cert="$4" key="$5"
@@ -356,25 +349,29 @@ proto_anytls_install() {
 }
 
 proto_anytls_uninstall() {
-    local unit port dir
+    local unit dir
     oc_require_root
     unit="$(oc_unit_name anytls)"
-    if ! db_is_installed anytls && [[ ! -f "$(svc_unit_path "$unit")" ]]; then
+    # 状态库没了但 unit 还在（恢复备份/手工删库）也允许卸载，否则残留服务永远清不掉
+    if ! db_has anytls && [[ "$(svc_status "$unit")" == "not-found" ]]; then
         oc_warn "AnyTLS 未安装"
         return 0
     fi
-    oc_confirm "确认卸载 AnyTLS（停止服务并删除配置）？" y || {
-        oc_info "已取消"
-        return 0
-    }
-    port="$(db_get anytls port "")"
+    # 默认 n（回车取消）。OC_YES=1 必须跳过询问：oc_confirm 在 def=n 下会返回"否"，
+    # 不跳过的话无人值守卸载会被自己的确认框拒掉。
+    if [[ "${OC_YES:-0}" != "1" ]]; then
+        oc_confirm "确认卸载 AnyTLS（停止服务并删除配置）？" n || {
+            oc_info "已取消"
+            return 0
+        }
+    fi
     svc_remove "$unit"
     dir="$(ocp_anytls_dir)"
     if [[ -n "$dir" && "$dir" == "${OC_ROOT}/"* && -d "$dir" ]]; then
         rm -rf -- "$dir"
     fi
     # 注销证书使用登记：卸载后不该再被 reloadcmd 重启
-    cert_unregister_user "$(oc_unit_name anytls)" 2>/dev/null || true
+    cert_unregister_user "$unit" 2>/dev/null || true
     db_unmark_installed anytls
     db_del anytls
     oc_ok "AnyTLS 已卸载（sing-box 二进制与证书保留，其它协议可复用）"
@@ -463,20 +460,23 @@ proto_anytls_upgrade() {
 }
 
 proto_anytls_status() {
-    local unit port pid
+    local unit port pid st
     unit="$(oc_unit_name anytls)"
-    if ! db_is_installed anytls && [[ ! -f "$(svc_unit_path "$unit")" ]]; then
+    # 状态库没了但 unit 还在（恢复备份/手工删库）时也要给出真实状态，
+    # 否则残留服务在菜单里永远显示"未安装"、永远清不掉。
+    if ! db_has anytls && [[ "$(svc_status "$unit")" == "not-found" ]]; then
         printf '未安装\n'
         return 0
     fi
     port="$(db_get anytls port '-')"
-    if svc_is_active "$unit"; then
+    st="$(svc_status "$unit")"
+    if [[ "$st" == "active" ]]; then
         pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
         printf '运行中 pid=%s port=%s\n' "${pid:-0}" "$port"
-        return 0
-    fi
-    if [[ "$(svc_status "$unit")" == "failed" ]]; then
+    elif [[ "$st" == "failed" ]]; then
         printf '已停止（failed）\n'
+    elif [[ "$st" == "not-found" ]]; then
+        printf '已停止（unit 缺失）\n'
     else
         printf '已停止\n'
     fi

@@ -33,6 +33,12 @@ jobs:
             bash -n "$f"
             shellcheck -S warning -e SC1091,SC2034,SC2155 "$f"
           done
+          # tests/helpers.bash 是纯 bash（bats 语法只在 unit.bats 里，shellcheck
+          # 解析不了 @test 块），它负责把 dist 剥成可 source 的函数库，
+          # 剥错一行会让全部用例静默测不到东西，所以单独纳入检查。
+          echo "-- tests/helpers.bash"
+          bash -n tests/helpers.bash
+          shellcheck -S warning -e SC1091,SC2034,SC2155 tests/helpers.bash
           echo "✓ 辅助脚本检查通过"
 
       # dist/oneclick.sh 是用户直接 curl 下载的产物，必须与 src/ 完全一致。

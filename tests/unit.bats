@@ -592,13 +592,39 @@ EOS
     [ "$status" -ne 0 ]
 }
 
-# ---------- 每个已装协议都必须提供 upgrade 函数 ----------
+# ---------- 协议契约：oc_call / _share_fn 全靠函数名动态派发 ----------
+#
+# oc_call 走 "proto_${k}_${suf}"、_share_fn 走 "proto_${k}_${format}"，
+# 都是运行时拼名字，build.sh 的未定义函数扫描（只扫字面量命令位）扫不到。
+# 少写一个 proto_X_loon 不会让构建失败，只会在用户生成 Loon 订阅时炸，
+# 所以这里对注册表里每个协议把 12 个动作逐一断言。
 
-@test "every_protocol_has_upgrade_function" {
-    local k
+@test "every_protocol_implements_full_contract" {
+    local k a
+    local -a actions=(meta install uninstall upgrade status link regen
+                      clash surge singbox loon)
     for k in "${OC_PROTOS[@]}"; do
-        declare -F "proto_${k}_upgrade" >/dev/null || {
-            echo "缺少 proto_${k}_upgrade"; return 1; }
+        for a in "${actions[@]}"; do
+            declare -F "proto_${k}_${a}" >/dev/null || {
+                echo "缺少 proto_${k}_${a}"; return 1; }
+        done
+        # 注册表三件套必须同步：新协议只加 OC_PROTOS 会让菜单显示空标题、
+        # cli_list 排序错乱
+        [[ -n "${OC_PROTO_TITLE[$k]:-}" ]] || { echo "OC_PROTO_TITLE 缺 $k"; return 1; }
+        [[ -n "${OC_PROTO_ORDER[$k]:-}" ]] || { echo "OC_PROTO_ORDER 缺 $k"; return 1; }
+    done
+}
+
+@test "protocol_registry_has_no_stray_entries" {
+    # 反向检查：注册表里的 key 必须都有对应的 proto 文件段，否则菜单会调到一个
+    # 不存在的函数（oc_call 不做存在性检查）
+    local k
+    for k in "${!OC_PROTO_TITLE[@]}"; do
+        [[ " ${OC_PROTOS[*]} " == *" $k "* ]] || { echo "OC_PROTO_TITLE 有未注册项 $k"; return 1; }
+        declare -F "proto_${k}_meta" >/dev/null || { echo "$k 没有 proto_${k}_meta"; return 1; }
+    done
+    for k in "${!OC_PROTO_ORDER[@]}"; do
+        [[ " ${OC_PROTOS[*]} " == *" $k "* ]] || { echo "OC_PROTO_ORDER 有未注册项 $k"; return 1; }
     done
 }
 

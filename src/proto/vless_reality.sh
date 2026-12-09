@@ -452,20 +452,23 @@ proto_vless_reality_install() {
 }
 
 proto_vless_reality_uninstall() {
-    local key="vless_reality" unit dir bin port
+    local key="vless_reality" unit dir bin
     oc_require_root
-    if ! db_has "$key"; then
+    unit="$(oc_unit_name "$key")"
+    # 状态库没了但 unit 还在（恢复备份/手工删库）也允许卸载，否则残留服务永远清不掉
+    if ! db_has "$key" && [[ "$(svc_status "$unit")" == "not-found" ]]; then
         oc_warn "VLESS-Reality 未安装"
         return 0
     fi
-    if [[ "$OC_YES" != "1" ]] && ! oc_confirm "确认卸载 VLESS-Reality？" n; then
-        oc_info "已取消"
-        return 0
+    # 默认 n（回车取消）。OC_YES=1 必须跳过询问：oc_confirm 在 def=n 下会返回"否"，
+    # 不跳过的话无人值守卸载会被自己的确认框拒掉。
+    if [[ "${OC_YES:-0}" != "1" ]]; then
+        oc_confirm "确认卸载 VLESS-Reality（停止服务并删除配置）？" n || {
+            oc_info "已取消"
+            return 0
+        }
     fi
-
-    unit="$(oc_unit_name "$key")"
     dir="$(oc_proto_dir "$key")"
-    port="$(db_get "$key" port "")"
 
     svc_remove "$unit"
     oc_ok "已停止并移除服务：$unit"
@@ -474,12 +477,12 @@ proto_vless_reality_uninstall() {
     if svc_bin_referenced "$bin"; then
         oc_warn "检测到其他 systemd 服务仍在引用 $bin（如 x-ui），保留不删"
     elif [[ "$OC_YES" != "1" ]] && oc_confirm "同时删除 xray 二进制 $bin ？" n; then
-        rm -f "$bin"
+        rm -f -- "$bin"
         oc_ok "已删除 $bin"
     fi
 
-    if [[ -d "$dir" ]]; then
-        rm -rf "${dir:?}"
+    if [[ -n "$dir" && "$dir" == "${OC_ROOT}/"* && -d "$dir" ]]; then
+        rm -rf -- "$dir"
         oc_ok "已删除配置目录：$dir"
     fi
 
@@ -562,22 +565,26 @@ proto_vless_reality_upgrade() {
 }
 
 proto_vless_reality_status() {
-    local key="vless_reality" unit port st pid
-    if ! db_has "$key"; then
+    local key="vless_reality" unit port pid st
+    unit="$(oc_unit_name "$key")"
+    # 状态库没了但 unit 还在（恢复备份/手工删库）时也要给出真实状态，
+    # 否则残留服务在菜单里永远显示"未安装"、永远清不掉。
+    if ! db_has "$key" && [[ "$(svc_status "$unit")" == "not-found" ]]; then
         printf '未安装\n'
         return 0
     fi
-    unit="$(oc_unit_name "$key")"
-    port="$(db_get "$key" port "?")"
+    port="$(db_get "$key" port '-')"
     st="$(svc_status "$unit")"
-    case "$st" in
-        active)
-            pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null)"
-            printf '运行中 pid=%s port=%s\n' "${pid:-?}" "$port"
-            ;;
-        not-found) printf '已停止（unit 缺失）\n' ;;
-        *)         printf '已停止\n' ;;
-    esac
+    if [[ "$st" == "active" ]]; then
+        pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
+        printf '运行中 pid=%s port=%s\n' "${pid:-0}" "$port"
+    elif [[ "$st" == "failed" ]]; then
+        printf '已停止（failed）\n'
+    elif [[ "$st" == "not-found" ]]; then
+        printf '已停止（unit 缺失）\n'
+    else
+        printf '已停止\n'
+    fi
 }
 
 proto_vless_reality_link() {

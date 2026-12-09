@@ -479,14 +479,19 @@ proto_mieru_uninstall() {
     local unit dir bin
     oc_require_root
     unit="$(oc_unit_name mieru)"
-    if ! db_is_installed mieru && [[ ! -f "$(svc_unit_path "$unit")" ]]; then
+    # 状态库没了但 unit 还在（恢复备份/手工删库）也允许卸载，否则残留服务永远清不掉
+    if ! db_has mieru && [[ "$(svc_status "$unit")" == "not-found" ]]; then
         oc_warn "Mieru 未安装"
         return 0
     fi
-    oc_confirm "确认卸载 Mieru（停止服务并删除配置）？" y || {
-        oc_info "已取消"
-        return 0
-    }
+    # 默认 n（回车取消）。OC_YES=1 必须跳过询问：oc_confirm 在 def=n 下会返回"否"，
+    # 不跳过的话无人值守卸载会被自己的确认框拒掉。
+    if [[ "${OC_YES:-0}" != "1" ]]; then
+        oc_confirm "确认卸载 Mieru（停止服务并删除配置）？" n || {
+            oc_info "已取消"
+            return 0
+        }
+    fi
     svc_remove "$unit"
     dir="$(ocp_mieru_dir)"
     if [[ -n "$dir" && "$dir" == "${OC_ROOT}/"* && -d "$dir" ]]; then
@@ -505,14 +510,17 @@ proto_mieru_uninstall() {
 }
 
 proto_mieru_status() {
-    local unit port pid
+    local unit port pid st
     unit="$(oc_unit_name mieru)"
-    if ! db_is_installed mieru && [[ ! -f "$(svc_unit_path "$unit")" ]]; then
+    # 状态库没了但 unit 还在（恢复备份/手工删库）时也要给出真实状态，
+    # 否则残留服务在菜单里永远显示"未安装"、永远清不掉。
+    if ! db_has mieru && [[ "$(svc_status "$unit")" == "not-found" ]]; then
         printf '未安装\n'
         return 0
     fi
     port="$(db_get mieru port '-')"
-    if svc_is_active "$unit"; then
+    st="$(svc_status "$unit")"
+    if [[ "$st" == "active" ]]; then
         pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
         if ocp_mieru_running; then
             printf '运行中 pid=%s port=%s\n' "${pid:-0}" "$port"
@@ -520,10 +528,10 @@ proto_mieru_status() {
             # 守护进程在但代理 IDLE：最常见是配置文件被改坏或端口被抢
             printf '已停止（守护进程在但代理未启动）pid=%s port=%s\n' "${pid:-0}" "$port"
         fi
-        return 0
-    fi
-    if [[ "$(svc_status "$unit")" == "failed" ]]; then
+    elif [[ "$st" == "failed" ]]; then
         printf '已停止（failed）\n'
+    elif [[ "$st" == "not-found" ]]; then
+        printf '已停止（unit 缺失）\n'
     else
         printf '已停止\n'
     fi

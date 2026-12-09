@@ -240,13 +240,6 @@ oc_require_root() {
     [[ "${EUID:-$(id -u)}" -eq 0 ]] || oc_die "请用 root 运行（sudo -i 后重试）"
 }
 
-oc_require_cmd() {
-    local c
-    for c in "$@"; do
-        command -v "$c" >/dev/null 2>&1 || oc_die "缺少命令：$c"
-    done
-}
-
 # ===== src/lib/ui.sh =====
 # lib/ui.sh —— 颜色、日志、交互、菜单
 
@@ -3391,20 +3384,23 @@ proto_vless_reality_install() {
 }
 
 proto_vless_reality_uninstall() {
-    local key="vless_reality" unit dir bin port
+    local key="vless_reality" unit dir bin
     oc_require_root
-    if ! db_has "$key"; then
+    unit="$(oc_unit_name "$key")"
+    # 状态库没了但 unit 还在（恢复备份/手工删库）也允许卸载，否则残留服务永远清不掉
+    if ! db_has "$key" && [[ "$(svc_status "$unit")" == "not-found" ]]; then
         oc_warn "VLESS-Reality 未安装"
         return 0
     fi
-    if [[ "$OC_YES" != "1" ]] && ! oc_confirm "确认卸载 VLESS-Reality？" n; then
-        oc_info "已取消"
-        return 0
+    # 默认 n（回车取消）。OC_YES=1 必须跳过询问：oc_confirm 在 def=n 下会返回"否"，
+    # 不跳过的话无人值守卸载会被自己的确认框拒掉。
+    if [[ "${OC_YES:-0}" != "1" ]]; then
+        oc_confirm "确认卸载 VLESS-Reality（停止服务并删除配置）？" n || {
+            oc_info "已取消"
+            return 0
+        }
     fi
-
-    unit="$(oc_unit_name "$key")"
     dir="$(oc_proto_dir "$key")"
-    port="$(db_get "$key" port "")"
 
     svc_remove "$unit"
     oc_ok "已停止并移除服务：$unit"
@@ -3413,12 +3409,12 @@ proto_vless_reality_uninstall() {
     if svc_bin_referenced "$bin"; then
         oc_warn "检测到其他 systemd 服务仍在引用 $bin（如 x-ui），保留不删"
     elif [[ "$OC_YES" != "1" ]] && oc_confirm "同时删除 xray 二进制 $bin ？" n; then
-        rm -f "$bin"
+        rm -f -- "$bin"
         oc_ok "已删除 $bin"
     fi
 
-    if [[ -d "$dir" ]]; then
-        rm -rf "${dir:?}"
+    if [[ -n "$dir" && "$dir" == "${OC_ROOT}/"* && -d "$dir" ]]; then
+        rm -rf -- "$dir"
         oc_ok "已删除配置目录：$dir"
     fi
 
@@ -3501,22 +3497,26 @@ proto_vless_reality_upgrade() {
 }
 
 proto_vless_reality_status() {
-    local key="vless_reality" unit port st pid
-    if ! db_has "$key"; then
+    local key="vless_reality" unit port pid st
+    unit="$(oc_unit_name "$key")"
+    # 状态库没了但 unit 还在（恢复备份/手工删库）时也要给出真实状态，
+    # 否则残留服务在菜单里永远显示"未安装"、永远清不掉。
+    if ! db_has "$key" && [[ "$(svc_status "$unit")" == "not-found" ]]; then
         printf '未安装\n'
         return 0
     fi
-    unit="$(oc_unit_name "$key")"
-    port="$(db_get "$key" port "?")"
+    port="$(db_get "$key" port '-')"
     st="$(svc_status "$unit")"
-    case "$st" in
-        active)
-            pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null)"
-            printf '运行中 pid=%s port=%s\n' "${pid:-?}" "$port"
-            ;;
-        not-found) printf '已停止（unit 缺失）\n' ;;
-        *)         printf '已停止\n' ;;
-    esac
+    if [[ "$st" == "active" ]]; then
+        pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
+        printf '运行中 pid=%s port=%s\n' "${pid:-0}" "$port"
+    elif [[ "$st" == "failed" ]]; then
+        printf '已停止（failed）\n'
+    elif [[ "$st" == "not-found" ]]; then
+        printf '已停止（unit 缺失）\n'
+    else
+        printf '已停止\n'
+    fi
 }
 
 proto_vless_reality_link() {
@@ -4240,18 +4240,22 @@ proto_hysteria2_install() {
 }
 
 proto_hysteria2_uninstall() {
-    local unit port dir
+    local unit dir
     oc_require_root
     unit="$(oc_unit_name hysteria2)"
-    if ! db_is_installed hysteria2 && [[ ! -f "$(svc_unit_path "$unit")" ]]; then
+    # 状态库没了但 unit 还在（恢复备份/手工删库）也允许卸载，否则残留服务永远清不掉
+    if ! db_has hysteria2 && [[ "$(svc_status "$unit")" == "not-found" ]]; then
         oc_warn "Hysteria2 未安装"
         return 0
     fi
-    oc_confirm "确认卸载 Hysteria2（停止服务并删除配置）？" y || {
-        oc_info "已取消"
-        return 0
-    }
-    port="$(db_get hysteria2 port "")"
+    # 默认 n（回车取消）。OC_YES=1 必须跳过询问：oc_confirm 在 def=n 下会返回"否"，
+    # 不跳过的话无人值守卸载会被自己的确认框拒掉。
+    if [[ "${OC_YES:-0}" != "1" ]]; then
+        oc_confirm "确认卸载 Hysteria2（停止服务并删除配置）？" n || {
+            oc_info "已取消"
+            return 0
+        }
+    fi
     svc_remove "$unit"
     # 端口跳跃的转发规则本应由 hysteria 退出时自清，实测 stop 后仍会残留
     # （常见于 IPv6 表），这里按表名兜底清理，避免规则越积越多。
@@ -4266,7 +4270,7 @@ proto_hysteria2_uninstall() {
         rm -f -- "${OC_BIN_DIR}/hysteria"
     fi
     # 注销证书使用登记：卸载后不该再被 reloadcmd 重启
-    cert_unregister_user "$(oc_unit_name hysteria2)" 2>/dev/null || true
+    cert_unregister_user "$unit" 2>/dev/null || true
     db_unmark_installed hysteria2
     db_del hysteria2
     oc_ok "Hysteria2 已卸载（证书保留在 ${OC_CERT_DIR}，可复用）"
@@ -4334,20 +4338,23 @@ proto_hysteria2_upgrade() {
 }
 
 proto_hysteria2_status() {
-    local unit port pid
+    local unit port pid st
     unit="$(oc_unit_name hysteria2)"
-    if ! db_is_installed hysteria2 && [[ ! -f "$(svc_unit_path "$unit")" ]]; then
+    # 状态库没了但 unit 还在（恢复备份/手工删库）时也要给出真实状态，
+    # 否则残留服务在菜单里永远显示"未安装"、永远清不掉。
+    if ! db_has hysteria2 && [[ "$(svc_status "$unit")" == "not-found" ]]; then
         printf '未安装\n'
         return 0
     fi
     port="$(db_get hysteria2 port '-')"
-    if svc_is_active "$unit"; then
+    st="$(svc_status "$unit")"
+    if [[ "$st" == "active" ]]; then
         pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
-        printf '运行中 pid=%s port=%s\n' "${pid:-0}" "${port:-0}"
-        return 0
-    fi
-    if [[ "$(svc_status "$unit")" == "failed" ]]; then
+        printf '运行中 pid=%s port=%s\n' "${pid:-0}" "$port"
+    elif [[ "$st" == "failed" ]]; then
         printf '已停止（failed）\n'
+    elif [[ "$st" == "not-found" ]]; then
+        printf '已停止（unit 缺失）\n'
     else
         printf '已停止\n'
     fi
@@ -5088,7 +5095,7 @@ proto_snell_install() {
 }
 
 proto_snell_uninstall() {
-    local unit dir bin port cfg
+    local unit dir bin
     oc_require_root
     unit="$(ocp_snell_unit)"
 
@@ -5106,9 +5113,6 @@ proto_snell_uninstall() {
 
     dir="$(ocp_snell_dir)"
     bin="$(ocp_snell_bin)"
-    cfg="$(ocp_snell_cfg)"
-    port="$(db_get snell port "")"
-    [[ -z "$port" ]] && port="$(ocp_snell_cfg_port "$cfg")"
 
     svc_remove "$unit"
     oc_ok "已停止并移除服务：$unit"
@@ -5237,17 +5241,23 @@ proto_snell_upgrade() {
 proto_snell_status() {
     local unit port pid st
     unit="$(ocp_snell_unit)"
+    # 状态库没了但 unit 还在（恢复备份/手工删库）时也要给出真实状态，
+    # 否则残留服务在菜单里永远显示"未安装"、永远清不掉。
     if ! db_has snell && [[ "$(svc_status "$unit")" == "not-found" ]]; then
         printf '未安装\n'
         return 0
     fi
     port="$(db_get snell port '-')"
     st="$(svc_status "$unit")"
-    # SPEC 要求状态行只有这三种形态（菜单用 grep 提取"运行中/已停止"），
-    # 所以不在这一行附带重建提示，避免上层解析出歧义。
+    # 状态行统一四种形态（六个协议一致）：菜单用 grep 提取"运行中/已停止"，
+    # 括号里的补充说明不影响提取，所以这里可以带上 failed / unit 缺失。
     if [[ "$st" == "active" ]]; then
         pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
         printf '运行中 pid=%s port=%s\n' "${pid:-0}" "$port"
+    elif [[ "$st" == "failed" ]]; then
+        printf '已停止（failed）\n'
+    elif [[ "$st" == "not-found" ]]; then
+        printf '已停止（unit 缺失）\n'
     else
         printf '已停止\n'
     fi
@@ -6167,7 +6177,7 @@ proto_ss_rust_install() {
 }
 
 proto_ss_rust_uninstall() {
-    local unit stl_unit dir port stls_port
+    local unit stl_unit dir
     oc_require_root
     unit="$(ocp_ssrust_unit)"
     stl_unit="$(ocp_ssrust_stls_unit)"
@@ -6185,11 +6195,6 @@ proto_ss_rust_uninstall() {
             return 0
         }
     fi
-
-    port="$(db_get ss_rust port "")"
-    [[ -z "$port" ]] && port="$(ocp_ssrust_cfg_port "$(ocp_ssrust_cfg)")"
-    stls_port="$(db_get ss_rust stls_port "")"
-    [[ -z "$stls_port" ]] && stls_port="$(ocp_ssrust_cfg_stls_port "$(ocp_ssrust_stls_cfg)")"
 
     # 上游 ss-rust.sh 的已知 bug：卸载只 disable 不删 unit。两个单元都必须 svc_remove，
     # 否则下次安装的 svc_start 会对着旧 ExecStart 直接"成功"，改了配置也不生效。
@@ -6327,17 +6332,23 @@ proto_ss_rust_upgrade() {
 proto_ss_rust_status() {
     local unit port pid st
     unit="$(ocp_ssrust_unit)"
+    # 状态库没了但 unit 还在（恢复备份/手工删库）时也要给出真实状态，
+    # 否则残留服务在菜单里永远显示"未安装"、永远清不掉。
     if ! db_has ss_rust && [[ "$(svc_status "$unit")" == "not-found" ]]; then
         printf '未安装\n'
         return 0
     fi
     port="$(db_get ss_rust port '-')"
     st="$(svc_status "$unit")"
-    # SPEC 要求状态行只有这三种形态（菜单用 grep 提取"运行中/已停止"），
-    # 所以不在这一行附带 ShadowTLS 入口/重建提示，避免上层解析出歧义。
+    # 状态行统一四种形态（六个协议一致）：菜单用 grep 提取"运行中/已停止"，
+    # 括号里的补充说明不影响提取，所以这里可以带上 failed / unit 缺失。
     if [[ "$st" == "active" ]]; then
         pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
         printf '运行中 pid=%s port=%s\n' "${pid:-0}" "$port"
+    elif [[ "$st" == "failed" ]]; then
+        printf '已停止（failed）\n'
+    elif [[ "$st" == "not-found" ]]; then
+        printf '已停止（unit 缺失）\n'
     else
         printf '已停止\n'
     fi
@@ -6754,13 +6765,6 @@ ocp_anytls_fetch_singbox() {
     rm -rf -- "$tmpdir"
 }
 
-ocp_anytls_json_escape() {
-    local s="${1:-}"
-    s="${s//\\/\\\\}"
-    s="${s//\"/\\\"}"
-    printf '%s' "$s"
-}
-
 # 写 sing-box 配置（/etc/oneclick/anytls/config.json，600）；内容无变化时不重写
 ocp_anytls_write_config() {
     local port="$1" pw="$2" sni="$3" cert="$4" key="$5"
@@ -7006,25 +7010,29 @@ proto_anytls_install() {
 }
 
 proto_anytls_uninstall() {
-    local unit port dir
+    local unit dir
     oc_require_root
     unit="$(oc_unit_name anytls)"
-    if ! db_is_installed anytls && [[ ! -f "$(svc_unit_path "$unit")" ]]; then
+    # 状态库没了但 unit 还在（恢复备份/手工删库）也允许卸载，否则残留服务永远清不掉
+    if ! db_has anytls && [[ "$(svc_status "$unit")" == "not-found" ]]; then
         oc_warn "AnyTLS 未安装"
         return 0
     fi
-    oc_confirm "确认卸载 AnyTLS（停止服务并删除配置）？" y || {
-        oc_info "已取消"
-        return 0
-    }
-    port="$(db_get anytls port "")"
+    # 默认 n（回车取消）。OC_YES=1 必须跳过询问：oc_confirm 在 def=n 下会返回"否"，
+    # 不跳过的话无人值守卸载会被自己的确认框拒掉。
+    if [[ "${OC_YES:-0}" != "1" ]]; then
+        oc_confirm "确认卸载 AnyTLS（停止服务并删除配置）？" n || {
+            oc_info "已取消"
+            return 0
+        }
+    fi
     svc_remove "$unit"
     dir="$(ocp_anytls_dir)"
     if [[ -n "$dir" && "$dir" == "${OC_ROOT}/"* && -d "$dir" ]]; then
         rm -rf -- "$dir"
     fi
     # 注销证书使用登记：卸载后不该再被 reloadcmd 重启
-    cert_unregister_user "$(oc_unit_name anytls)" 2>/dev/null || true
+    cert_unregister_user "$unit" 2>/dev/null || true
     db_unmark_installed anytls
     db_del anytls
     oc_ok "AnyTLS 已卸载（sing-box 二进制与证书保留，其它协议可复用）"
@@ -7113,20 +7121,23 @@ proto_anytls_upgrade() {
 }
 
 proto_anytls_status() {
-    local unit port pid
+    local unit port pid st
     unit="$(oc_unit_name anytls)"
-    if ! db_is_installed anytls && [[ ! -f "$(svc_unit_path "$unit")" ]]; then
+    # 状态库没了但 unit 还在（恢复备份/手工删库）时也要给出真实状态，
+    # 否则残留服务在菜单里永远显示"未安装"、永远清不掉。
+    if ! db_has anytls && [[ "$(svc_status "$unit")" == "not-found" ]]; then
         printf '未安装\n'
         return 0
     fi
     port="$(db_get anytls port '-')"
-    if svc_is_active "$unit"; then
+    st="$(svc_status "$unit")"
+    if [[ "$st" == "active" ]]; then
         pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
         printf '运行中 pid=%s port=%s\n' "${pid:-0}" "$port"
-        return 0
-    fi
-    if [[ "$(svc_status "$unit")" == "failed" ]]; then
+    elif [[ "$st" == "failed" ]]; then
         printf '已停止（failed）\n'
+    elif [[ "$st" == "not-found" ]]; then
+        printf '已停止（unit 缺失）\n'
     else
         printf '已停止\n'
     fi
@@ -7749,14 +7760,19 @@ proto_mieru_uninstall() {
     local unit dir bin
     oc_require_root
     unit="$(oc_unit_name mieru)"
-    if ! db_is_installed mieru && [[ ! -f "$(svc_unit_path "$unit")" ]]; then
+    # 状态库没了但 unit 还在（恢复备份/手工删库）也允许卸载，否则残留服务永远清不掉
+    if ! db_has mieru && [[ "$(svc_status "$unit")" == "not-found" ]]; then
         oc_warn "Mieru 未安装"
         return 0
     fi
-    oc_confirm "确认卸载 Mieru（停止服务并删除配置）？" y || {
-        oc_info "已取消"
-        return 0
-    }
+    # 默认 n（回车取消）。OC_YES=1 必须跳过询问：oc_confirm 在 def=n 下会返回"否"，
+    # 不跳过的话无人值守卸载会被自己的确认框拒掉。
+    if [[ "${OC_YES:-0}" != "1" ]]; then
+        oc_confirm "确认卸载 Mieru（停止服务并删除配置）？" n || {
+            oc_info "已取消"
+            return 0
+        }
+    fi
     svc_remove "$unit"
     dir="$(ocp_mieru_dir)"
     if [[ -n "$dir" && "$dir" == "${OC_ROOT}/"* && -d "$dir" ]]; then
@@ -7775,14 +7791,17 @@ proto_mieru_uninstall() {
 }
 
 proto_mieru_status() {
-    local unit port pid
+    local unit port pid st
     unit="$(oc_unit_name mieru)"
-    if ! db_is_installed mieru && [[ ! -f "$(svc_unit_path "$unit")" ]]; then
+    # 状态库没了但 unit 还在（恢复备份/手工删库）时也要给出真实状态，
+    # 否则残留服务在菜单里永远显示"未安装"、永远清不掉。
+    if ! db_has mieru && [[ "$(svc_status "$unit")" == "not-found" ]]; then
         printf '未安装\n'
         return 0
     fi
     port="$(db_get mieru port '-')"
-    if svc_is_active "$unit"; then
+    st="$(svc_status "$unit")"
+    if [[ "$st" == "active" ]]; then
         pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
         if ocp_mieru_running; then
             printf '运行中 pid=%s port=%s\n' "${pid:-0}" "$port"
@@ -7790,10 +7809,10 @@ proto_mieru_status() {
             # 守护进程在但代理 IDLE：最常见是配置文件被改坏或端口被抢
             printf '已停止（守护进程在但代理未启动）pid=%s port=%s\n' "${pid:-0}" "$port"
         fi
-        return 0
-    fi
-    if [[ "$(svc_status "$unit")" == "failed" ]]; then
+    elif [[ "$st" == "failed" ]]; then
         printf '已停止（failed）\n'
+    elif [[ "$st" == "not-found" ]]; then
+        printf '已停止（unit 缺失）\n'
     else
         printf '已停止\n'
     fi

@@ -152,10 +152,3 @@ os_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 oc_require_root() {
     [[ "${EUID:-$(id -u)}" -eq 0 ]] || oc_die "请用 root 运行（sudo -i 后重试）"
 }
-
-oc_require_cmd() {
-    local c
-    for c in "$@"; do
-        command -v "$c" >/dev/null 2>&1 || oc_die "缺少命令：$c"
-    done
-}

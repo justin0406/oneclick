@@ -716,7 +716,7 @@ proto_ss_rust_install() {
 }
 
 proto_ss_rust_uninstall() {
-    local unit stl_unit dir port stls_port
+    local unit stl_unit dir
     oc_require_root
     unit="$(ocp_ssrust_unit)"
     stl_unit="$(ocp_ssrust_stls_unit)"
@@ -734,11 +734,6 @@ proto_ss_rust_uninstall() {
             return 0
         }
     fi
-
-    port="$(db_get ss_rust port "")"
-    [[ -z "$port" ]] && port="$(ocp_ssrust_cfg_port "$(ocp_ssrust_cfg)")"
-    stls_port="$(db_get ss_rust stls_port "")"
-    [[ -z "$stls_port" ]] && stls_port="$(ocp_ssrust_cfg_stls_port "$(ocp_ssrust_stls_cfg)")"
 
     # 上游 ss-rust.sh 的已知 bug：卸载只 disable 不删 unit。两个单元都必须 svc_remove，
     # 否则下次安装的 svc_start 会对着旧 ExecStart 直接"成功"，改了配置也不生效。
@@ -876,17 +871,23 @@ proto_ss_rust_upgrade() {
 proto_ss_rust_status() {
     local unit port pid st
     unit="$(ocp_ssrust_unit)"
+    # 状态库没了但 unit 还在（恢复备份/手工删库）时也要给出真实状态，
+    # 否则残留服务在菜单里永远显示"未安装"、永远清不掉。
     if ! db_has ss_rust && [[ "$(svc_status "$unit")" == "not-found" ]]; then
         printf '未安装\n'
         return 0
     fi
     port="$(db_get ss_rust port '-')"
     st="$(svc_status "$unit")"
-    # SPEC 要求状态行只有这三种形态（菜单用 grep 提取"运行中/已停止"），
-    # 所以不在这一行附带 ShadowTLS 入口/重建提示，避免上层解析出歧义。
+    # 状态行统一四种形态（六个协议一致）：菜单用 grep 提取"运行中/已停止"，
+    # 括号里的补充说明不影响提取，所以这里可以带上 failed / unit 缺失。
     if [[ "$st" == "active" ]]; then
         pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
         printf '运行中 pid=%s port=%s\n' "${pid:-0}" "$port"
+    elif [[ "$st" == "failed" ]]; then
+        printf '已停止（failed）\n'
+    elif [[ "$st" == "not-found" ]]; then
+        printf '已停止（unit 缺失）\n'
     else
         printf '已停止\n'
     fi
