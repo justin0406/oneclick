@@ -1738,3 +1738,106 @@ EOF
     # status 轮询仍会发生（要判断 RUNNING），关键是绝不能起 daemon
     ! grep -qx 'run' "$log" 2>/dev/null || { echo "systemd 场景不该调用 mita run"; return 1; }
 }
+
+@test "snell_choose_major_returns_single_value" {
+    # 回归：ocp_snell_major_of 是取值函数，写成 `ocp_snell_major_of "$x" || {...}` 会把
+    # 版本号漏进 stdout，$(ocp_snell_choose_major) 拿到 "55"，release 表查不到 → 回落 v6。
+    # 线上表现就是「选了 5 却装了 v6」。
+    write_db '{"installed":[],"settings":{}}'
+    export OC_ARCH=amd64 OC_YES=0
+    oc_ask() { printf '%s' "5"; }
+    run ocp_snell_choose_major
+    [ "$status" -eq 0 ] || { echo "选 5 失败"; return 1; }
+    [ "$output" = "5" ] || { echo "choose_major 输出被污染：<$output>（应为 5）"; return 1; }
+
+    oc_ask() { printf '%s' "4"; }
+    run ocp_snell_choose_major
+    [ "$output" = "4" ] || { echo "选 4 时输出：<$output>"; return 1; }
+
+    # --snell-version 4 / v4 / 4.1.1 都要认
+    for v in 4 v4 4.1.1; do
+        OC_ARG_SNELL_MAJOR="$v"
+        run ocp_snell_choose_major
+        [ "$output" = "4" ] || { echo "--snell-version $v 应解析为 4，实际 <$output>"; return 1; }
+    done
+}
+
+@test "snell_v4_config_and_units_use_legacy_keys" {
+    export OC_ARCH=amd64
+    run ocp_snell_write_config 6160 psk123 4 http www.example.com default
+    [ "$status" -eq 0 ] || { echo "写 v4 配置失败：$output"; return 1; }
+    local cfg="${OC_ROOT}/snell/snell-server.conf"
+    [ -f "$cfg" ] || { echo "配置不存在：$cfg"; return 1; }
+    # v4 的 listen 只接受单个地址，写双栈形式会 "Invalid listen address"
+    grep -qx 'listen = 0.0.0.0:6160' "$cfg" || { echo "v4 的 listen 不该是双栈形式：$(grep '^listen' "$cfg")"; return 1; }
+    grep -qx 'obfs = http' "$cfg" || { echo "v4 缺 obfs 键"; return 1; }
+    grep -qx 'obfs-host = www.example.com' "$cfg" || { echo "v4 缺 obfs-host"; return 1; }
+    ! grep -q '^mode = ' "$cfg" || { echo "v4 不该写 mode"; return 1; }
+    ! grep -q '^dns-ip-preference = ' "$cfg" || { echo "v4 不该写 dns-ip-preference"; return 1; }
+    # v5 仍然写 dns-ip-preference，且 listen 也不能是多地址写法（v5.0.1 会拒绝启动）
+    run ocp_snell_write_config 6160 psk123 5 off "" prefer-ipv4
+    [ "$status" -eq 0 ] || return 1
+    grep -qx 'dns-ip-preference = prefer-ipv4' "$cfg" || { echo "v5 应写 dns-ip-preference"; return 1; }
+    grep -qx 'listen = 0.0.0.0:6160' "$cfg" || { echo "v5 的 listen 只能是单地址：$(grep '^listen' "$cfg")"; return 1; }
+}
+
+@test "snell_v4_renders_across_clients" {
+    write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4"},
+      "snell":{"port":"6160","psk":"psk123","version":"4.1.1","major":"4","obfs":"off"}}'
+    export OC_ARCH=amd64
+
+    run proto_snell_loon
+    [ "$status" -eq 0 ] || { echo "Loon v4 应能渲染：$output"; return 1; }
+    [ "$output" = 'Snell = Snell,1.2.3.4,6160,"psk123",version=4' ] || {
+        echo "Loon v4 行不对（v4 不该带 udp）：$output"; return 1; }
+
+    run proto_snell_surge
+    [ "$status" -eq 0 ] || { echo "Surge v4 应能渲染：$output"; return 1; }
+    [[ "$output" == *"version=4"* && "$output" != *"mode="* ]] || {
+        echo "Surge v4 行不对：$output"; return 1; }
+
+    run proto_snell_singbox
+    [ "$status" -eq 0 ] || { echo "sing-box 支持 v4，不该报错：$output"; return 1; }
+    [[ "$output" == *'"version":4'* && "$output" != *'"mode"'* ]] || {
+        echo "sing-box v4 对象不对：$output"; return 1; }
+
+    run proto_snell_clash
+    [ "$status" -eq 0 ] || { echo "mihomo v4 应能渲染：$output"; return 1; }
+    [[ "$output" == *"version: 4"* && "$output" != *"udp: true"* ]] || {
+        echo "mihomo v4 不该声明 udp：$output"; return 1; }
+
+    run _share_unsupported snell loon
+    [ "$status" -ne 0 ] || { echo "snell v4/loon 不该跳过"; return 1; }
+
+    # URI 也要按实际大版本输出（曾经硬编码 version=6&mode=default）
+    run proto_snell_link
+    [ "$status" -eq 0 ] || { echo "URI 渲染失败：$output"; return 1; }
+    [[ "$output" == *"version=4"* && "$output" != *"version=6"* ]] || {
+        echo "v4 的 URI 版本不对：$output"; return 1; }
+    [[ "$output" != *"mode="* ]] || { echo "v4 的 URI 不该带 mode：$output"; return 1; }
+}
+
+@test "snell_v4_does_not_render_ipv6_node" {
+    # v4 只监听 0.0.0.0，双栈渲染会给一个连不上的 v6 地址
+    write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4","ip6":"2a0e:1::9b2"},
+      "snell":{"port":"6160","psk":"psk123","version":"4.1.1","major":"4","obfs":"off"}}'
+    export OC_ARCH=amd64
+    net_ipv6() { printf '%s' "2a0e:1::9b2"; }
+    run proto_snell_loon
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" != *"2a0e"* ]] || { echo "v4 不该出现 IPv6 地址：$output"; return 1; }
+
+    # v5 同样只绑 0.0.0.0
+    write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4","ip6":"2a0e:1::9b2"},
+      "snell":{"port":"6160","psk":"psk123","version":"5.0.1","major":"5","obfs":"off"}}'
+    run share_dual snell clash
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" != *"2a0e"* ]] || { echo "v5 不该出现 IPv6 地址：$output"; return 1; }
+
+    # v6 仍然双栈
+    write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4","ip6":"2a0e:1::9b2"},
+      "snell":{"port":"6160","psk":"psk123","version":"6.0.1","major":"6","obfs":"off"}}'
+    run share_dual snell clash
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *"2a0e:1::9b2"* ]] || { echo "v6 应保留 IPv6 节点：$output"; return 1; }
+}

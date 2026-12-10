@@ -18,7 +18,7 @@ if (( BASH_VERSINFO[0] < 4 )); then
     exit 1
 fi
 
-OC_VERSION="1.0.3"
+OC_VERSION="1.0.4"
 OC_ROOT="${OC_ROOT:-/etc/oneclick}"
 OC_DB="${OC_DB:-$OC_ROOT/db.json}"
 OC_CERT_DIR="$OC_ROOT/certs"
@@ -2447,6 +2447,21 @@ share_ip_list() {
     return 0
 }
 
+# 协议自身是否支持 IPv6 节点（默认支持）。Snell v4 只监听 0.0.0.0，
+# 给它渲染 IPv6 节点等于发一个连不上的地址。
+_share_ipv6_ok() {
+    local key="$1"
+    case "$key" in
+        # v4/v5 只绑 0.0.0.0（只有 v6 的 listen 支持多地址写法），别给它们发 v6 节点
+        snell)
+            case "$(ocp_snell_db_major)" in
+                4|5) return 1 ;;
+            esac
+            ;;
+    esac
+    return 0
+}
+
 # share_dual <key> <format> —— 输出该协议在全部可用地址上的片段（每地址一份）
 # 单栈时就是一份，与改造前行为一致。
 share_dual() {
@@ -2454,7 +2469,11 @@ share_dual() {
     local -a ips=()
     fn="$(_share_fn "$key" "$format")"
     while IFS= read -r ip; do
-        [[ -n "$ip" ]] && ips+=("$ip")
+        [[ -n "$ip" ]] || continue
+        if [[ "$ip" == *:* ]] && ! _share_ipv6_ok "$key"; then
+            continue
+        fi
+        ips+=("$ip")
     done < <(share_ip_list)
     if [[ ${#ips[@]} -eq 0 ]]; then
         # 一个地址都取不到：交给渲染函数自己报错（保持原有错误语义）
@@ -2560,7 +2579,10 @@ _share_unsupported() {
         mieru:surge|mieru:singbox) return 0 ;;
         snell:loon)
             # Loon 3.5.4 起支持 Snell v4/v5；v6 与 tls 混淆还没有实现
-            [[ "$(ocp_snell_db_major)" != "5" ]] && return 0
+            case "$(ocp_snell_db_major)" in
+                4|5) ;;
+                *) return 0 ;;
+            esac
             [[ "$(db_get snell obfs off)" == "tls" ]] && return 0
             ;;
         vless_reality:singbox)
@@ -4632,13 +4654,16 @@ proto_hysteria2_loon() {
 # ipv6 键已 deprecated，保留成注释行，需要时用户自己打开。
 # ============================================================
 
-# 支持的大版本（v5 / v6）。默认 v6；v5 是 QUIC 代理，需要 TCP+UDP 双协议入站，
-# 且 v5 有 armv7l 构建而 v6 没有——这是选 v5 的主要理由（老 ARM 机器）。
+# 支持的大版本（v4 / v5 / v6）。默认 v6。
+#   v6：纯 TCP，mode 取代 obfs；无 armv7l 构建
+#   v5：QUIC，需 TCP+UDP 双协议入站；有 armv7l 构建
+#   v4：老版本，只有 TCP，支持 obfs(http|tls)；Loon 等老客户端只认到 v4/v5
 OC_SNELL_VER="${OC_SNELL_VER:-6.0.0}"
 OC_SNELL_MAJOR="${OC_SNELL_MAJOR:-6}"
 
 # 每个大版本对应的具体发行版（升级只改这里）
 declare -gA OC_SNELL_RELEASE=(
+    [4]="4.1.1"
     [5]="5.0.1"
     [6]="6.0.0"
 )
@@ -4655,6 +4680,11 @@ declare -gA OC_SNELL_SHA256=(
     [snell-server-v5.0.1-linux-aarch64.zip]=2f178bf5ac468ce1a130454efa40a0603fbbe4e47ecc4880a989f4abc7f824cf
     [snell-server-v5.0.1-linux-i386.zip]=6a3e30928315427d6f747f26408d0f74eb88f460344d0e1fcb3f7c32c708a09d
     [snell-server-v5.0.1-linux-armv7l.zip]=14489f3e857569c8835dd3598b7ea6bca5371d4290ac7cf0f6c8dfb3381c1fb2
+    # v4.1.1（四个架构都有构建）
+    [snell-server-v4.1.1-linux-amd64.zip]=cc2271b79c7506888b34e651e8741b3aa7fc7d5f60aa65ef8bb096f3313a193b
+    [snell-server-v4.1.1-linux-aarch64.zip]=38d4cdc03dcdb3608af8594df83e1795265167fafc5d802f815148908902d758
+    [snell-server-v4.1.1-linux-i386.zip]=09579fceebf69ff291453b8e252a9f74c7ca82246ec8572a6e2376008df25ae1
+    [snell-server-v4.1.1-linux-armv7l.zip]=d00b98ed803be4039f0f0630b810932cd3d3d87ee3e6ed224106fdc63347d8e6
 )
 
 # ---------- 内部辅助 ----------
@@ -4669,7 +4699,7 @@ ocp_snell_dl_arch() {
         i386)   printf 'i386' ;;
         armv7l)
             if [[ "$major" == "6" ]]; then
-                oc_err "Snell v6 官方未提供 armv7l 构建；本机是 armv7l，请改用 v5（--snell-version 5）"
+                oc_err "Snell v6 官方未提供 armv7l 构建；本机是 armv7l，请改用 v4/v5（--snell-version 5）"
                 return 1
             fi
             printf 'armv7l'
@@ -4699,6 +4729,7 @@ ocp_snell_installed_major() {
     local v
     v="$(db_get snell version "")"
     case "$v" in
+        4*) printf '4' ;;
         5*) printf '5' ;;
         6*) printf '6' ;;
         *)  printf '' ;;
@@ -4718,6 +4749,7 @@ ocp_snell_major_of() {
     local v="${1:-}"
     v="${v#v}"
     case "$v" in
+        4|4.*) printf '4' ;;
         5|5.*) printf '5' ;;
         6|6.*) printf '6' ;;
         *)     return 1 ;;
@@ -4767,6 +4799,7 @@ ocp_snell_port_ok() {
 #   v6 只走 TCP。少查一侧会导致装完起不来或悄悄不通。
 ocp_snell_ask_port() {
     local def old port alt major="${1:-$OC_SNELL_MAJOR}" proto
+    # v4 只有 TCP；v5 是 QUIC，需要 TCP+UDP 双协议入站；v6 回到纯 TCP
     local -a protos=(tcp)
     [[ "$major" == "5" ]] && protos=(tcp udp)
     def="$(ocp_snell_default_port)"
@@ -4776,7 +4809,7 @@ ocp_snell_ask_port() {
         if [[ "$major" == "5" ]]; then
             port="$(oc_ask "Snell v5 监听端口（TCP+UDP）" "$def")"
         else
-            port="$(oc_ask "Snell v6 监听端口（TCP）" "$def")"
+            port="$(oc_ask "Snell v${major} 监听端口（TCP）" "$def")"
         fi
     fi
     port="${port//[[:space:]]/}"
@@ -4802,11 +4835,14 @@ ocp_snell_ask_port() {
 ocp_snell_choose_major() {
     local asked="${OC_ARG_SNELL_MAJOR:-}" installed avail=""
     if [[ -n "$asked" ]]; then
-        ocp_snell_major_of "$asked" || {
-            oc_err "不支持的 Snell 版本：$asked（可选 5 或 6）"
+        # 注意：不能写成 `ocp_snell_major_of "$asked" || { ... }`——这个函数是"打印版本号"
+        # 的取值函数，裸调用会把 "5" 直接漏进本函数的 stdout，调用方 $(...) 拿到 "55"，
+        # 于是 release 表查不到、回落到默认 v6（用户选了 5 却装成 v6 的事故）。
+        local m
+        m="$(ocp_snell_major_of "$asked")" || {
+            oc_err "不支持的 Snell 版本：$asked（可选 4、5 或 6）"
             return 1
         }
-        local m; m="$(ocp_snell_major_of "$asked")"
         ocp_snell_version_supported "$m" || {
             oc_err "Snell v$m 在 ${OC_ARCH} 上没有官方构建"
             return 1
@@ -4826,13 +4862,14 @@ ocp_snell_choose_major() {
     # 交互：只列出当前架构能装的
     [[ "$(ocp_snell_version_supported 6 && echo y)" == "y" ]] && avail+="6 "
     [[ "$(ocp_snell_version_supported 5 && echo y)" == "y" ]] && avail+="5 "
+    [[ "$(ocp_snell_version_supported 4 && echo y)" == "y" ]] && avail+="4 "
     local sel
-    sel="$(oc_ask "Snell 大版本（6=纯 TCP，抗探测强；5=QUIC，需 TCP+UDP，支持老 ARM）[可选：${avail}]" "$OC_SNELL_MAJOR")"
-    ocp_snell_major_of "$sel" || {
-        oc_err "无效版本：$sel（可选 5 或 6）"
+    sel="$(oc_ask "Snell 大版本（6=纯 TCP 抗探测强；5=QUIC 需 TCP+UDP；4=老版本，只有 TCP，老客户端只认到 v4/v5）[可选：${avail}]" "$OC_SNELL_MAJOR")"
+    local m
+    m="$(ocp_snell_major_of "$sel")" || {
+        oc_err "无效版本：$sel（可选 4、5 或 6）"
         return 1
     }
-    local m; m="$(ocp_snell_major_of "$sel")"
     ocp_snell_version_supported "$m" || {
         oc_err "Snell v$m 在 ${OC_ARCH} 上没有官方构建"
         return 1
@@ -4889,18 +4926,25 @@ ocp_snell_write_config() {
     {
         printf '# OneClick 生成（Snell v%s）；改动后执行 oneclick --regen snell 让服务重载\n' "$major"
         printf '[snell-server]\n'
-        if oc_ipv6_ready; then
+        if [[ "$major" == "4" || "$major" == "5" ]]; then
+            # 只有 v6 的 listen 认 "0.0.0.0:p,[::]:p" 这种多地址写法；
+            # v4.1.1 与 v5.0.1 都会直接 "Invalid listen address" 起不来
+            # （v4 的 ipv6 = true 也不生效）。老版本统一只绑 IPv4。
+            printf 'listen = 0.0.0.0:%s\n' "$port"
+        elif oc_ipv6_ready; then
             printf 'listen = 0.0.0.0:%s,[::]:%s\n' "$port" "$port"
         else
             printf 'listen = 0.0.0.0:%s\n' "$port"
         fi
         printf 'psk = %s\n' "$psk"
-        if [[ "$major" == "5" ]]; then
+        if [[ "$major" == "5" || "$major" == "4" ]]; then
+            # v4/v5 都支持 obfs，没有 mode 键
             if [[ "$obfs" == "http" || "$obfs" == "tls" ]]; then
                 printf 'obfs = %s\n' "$obfs"
                 [[ -n "$obfs_host" ]] && printf 'obfs-host = %s\n' "$obfs_host"
             fi
-            printf "dns-ip-preference = %s\n" "$dns"
+            # dns-ip-preference 是 v5 才引入的键，v4 不写
+            [[ "$major" == "5" ]] && printf "dns-ip-preference = %s\n" "$dns"
         else
             printf "mode = default\n"
             printf "dns-ip-preference = %s\n" "$dns"
@@ -4957,7 +5001,11 @@ proto_snell_meta() {
     local major
     major="$(ocp_snell_db_major)"
     printf 'title=%s\n' "$(ocp_snell_name)"
-    printf 'desc=Snell v6 单端口 TCP，抗主动探测强；v6 用 mode 取代 obfs\n'
+    case "$major" in
+        4) printf 'desc=Snell v4 单端口 TCP（老版本，支持 obfs，仅 IPv4 监听；Loon 等老客户端只认到 v4/v5）\n' ;;
+        5) printf 'desc=Snell v5 QUIC，需 TCP+UDP 入站，支持 obfs 与 armv7l（仅 IPv4 监听）\n' ;;
+        *) printf 'desc=Snell v6 单端口 TCP，抗主动探测强；v6 用 mode 取代 obfs\n' ;;
+    esac
     printf 'port=%s\n' "$(db_get snell port "")"
     # v5 是 QUIC，TCP+UDP 都要；菜单改端口靠这个字段决定查几侧占用
     [[ "$major" == "5" ]] && printf 'udp=yes\n' || printf 'udp=no\n'
@@ -5162,7 +5210,7 @@ proto_snell_uninstall() {
 # 升级 / 切换 snell-server 版本。
 # dl.nssurge.com 没有版本索引，所以"最新版"无从查询——但支持切大版本：
 # 不给版本时保持当前大版本并提示；给 --kernel-version 可升到指定发行版，
-# 给 --snell-version 5|6 可整体切换大版本（配置键与客户端参数会随之改变）。
+# 给 --snell-version 4|5|6 可整体切换大版本（配置键与客户端参数会随之改变）。
 proto_snell_upgrade() {
     local bin cfg unit cur major prev_major target_ver release asset tmp bak now
     local arg="${1:-}"
@@ -5190,7 +5238,7 @@ proto_snell_upgrade() {
         oc_warn "dl.nssurge.com 不提供版本列表，无法自动查询最新版"
         oc_info "当前版本：${cur:-未知}；已知发行版：v5→${OC_SNELL_RELEASE[5]}  v6→${OC_SNELL_RELEASE[6]}"
         oc_info "升级到指定版本：oneclick --upgrade snell --kernel-version <x.y.z>"
-        oc_info "切换大版本：    oneclick --upgrade snell --snell-version 5|6"
+        oc_info "切换大版本：    oneclick --upgrade snell --snell-version 4|5|6"
         return 0
     fi
 
@@ -5310,8 +5358,8 @@ proto_snell_link() {
     major="$(ocp_snell_db_major)"
     # 官方没有标准化 URI。PSK 直接放 userinfo（不 base64）。
     # v6 带 mode；v5 带 obfs（若启用）。空格编码成 %20。
-    if [[ "$major" == "5" ]]; then
-        q="version=5"
+    if [[ "$major" == "4" || "$major" == "5" ]]; then
+        q="version=${major}"
         local obfs; obfs="$(db_get snell obfs "off")"
         [[ "$obfs" == "http" || "$obfs" == "tls" ]] && q+="&obfs=${obfs}"
     else
@@ -5391,14 +5439,19 @@ proto_snell_clash() {
     printf '    port: %s\n' "$port"
     printf '    psk: "%s"\n' "$psk"
     printf '    version: %s\n' "$major"
-    if [[ "$major" == "5" ]]; then
+    if [[ "$major" == "5" || "$major" == "4" ]]; then
         obfs="$(db_get snell obfs "off")"
         if [[ "$obfs" == "http" || "$obfs" == "tls" ]]; then
             printf '    obfs-opts:\n'
             printf '      mode: %s\n' "$obfs"
             [[ -n "$(db_get snell obfs_host "")" ]] && printf '      host: %s\n' "$(db_get snell obfs_host "")"
         fi
-        printf '    udp: true\n'
+        # v4 只有 TCP，不声明 UDP；v5 才有
+        # 注意写成 if 而不是 `[[ ... ]] && printf`：后者在 v4 上返回 1，
+        # 会把整个函数（以及批量渲染）判成失败。
+        if [[ "$major" == "5" ]]; then
+            printf '    udp: true\n'
+        fi
     else
         # mihomo 的 snell outbound 支持 version 1–6（v3/4/5/6 才支持 udp），v6 不会被内核拒绝；
         # mode 是 v6 专属的可选参数（default|unshaped|unsafe-raw），写在非 v6 上会直接报错。
@@ -5427,8 +5480,8 @@ proto_snell_surge() {
     name="$(ocp_snell_name)"
     major="$(ocp_snell_db_major)"
     # v6 用 mode；v5 用 obfs。reuse/ecn 是 Surge 侧优化项，对端不支持会自动忽略。
-    if [[ "$major" == "5" ]]; then
-        line="$name = snell, $host, $port, psk=$psk, version=5"
+    if [[ "$major" == "5" || "$major" == "4" ]]; then
+        line="$name = snell, $host, $port, psk=$psk, version=$major"
         obfs="$(db_get snell obfs "off")"
         [[ "$obfs" == "http" || "$obfs" == "tls" ]] && line+=", obfs=$obfs"
         [[ -n "$(db_get snell obfs_host "")" && "$obfs" != "off" ]] && line+=", obfs-host=$(db_get snell obfs_host "")"
@@ -5459,7 +5512,7 @@ proto_snell_singbox() {
     # sing-box 的 snell outbound 只支持 v4/v6，不认 v5（实测 1.14.4：
     # version=5 直接 "unsupported version: 5"）。与其产出起不来的配置，不如报错。
     if [[ "$major" == "5" ]]; then
-        oc_err "sing-box 不支持 Snell v5（仅支持 v4/v6）；请改用 Surge，或把节点切到 v6"
+        oc_err "sing-box 不支持 Snell v5（仅支持 v4/v6）；请改用 Surge 或 Loon，或把节点切到 v4/v6"
         return 1
     fi
     jq -c -n \
@@ -5497,12 +5550,12 @@ proto_snell_loon() {
         return 1
     }
     major="$(ocp_snell_db_major)"
-    if [[ "$major" != "5" ]]; then
+    if [[ "$major" != "4" && "$major" != "5" ]]; then
         oc_err "Loon 只支持 Snell v4/v5，不支持 v${major}；该节点请用 Surge"
         return 1
     fi
     name="$(oc_loon_name snell)"
-    line="${name} = Snell,${host},${port},\"${psk}\",version=5"
+    line="${name} = Snell,${host},${port},\"${psk}\",version=${major}"
     obfs="$(db_get snell obfs "off")"
     case "$obfs" in
         http)
@@ -5514,7 +5567,8 @@ proto_snell_loon() {
             return 1
             ;;
     esac
-    line+=",udp=true"
+    # v4 只有 TCP，不声明 UDP；v5 才有 UDP 转发
+    [[ "$major" == "5" ]] && line+=",udp=true"
     printf '%s\n' "$line"
 }
 
@@ -8912,7 +8966,7 @@ _cli_upgrade() {
     if [[ "$OC_CLI_KEY" == "snell" && -n "$OC_ARG_SNELL_MAJOR" ]]; then
         local m
         m="$(ocp_snell_major_of "$OC_ARG_SNELL_MAJOR")" || {
-            oc_die "--snell-version 只能是 5 或 6（收到：$OC_ARG_SNELL_MAJOR）"
+            oc_die "--snell-version 只能是 4 / 5 / 6（收到：$OC_ARG_SNELL_MAJOR）"
         }
         target="${OC_SNELL_RELEASE[$m]:-}"
         [[ -n "$target" ]] || oc_die "代码内没有 v${m} 的发行版记录"
@@ -8930,9 +8984,7 @@ cli_link() {
         clash)  share_dual "$k" clash ;;
         surge)  share_dual "$k" surge ;;
         loon)
-            if [[ "$k" == "snell" ]]; then
-                oc_die "Loon 不支持 Snell；Snell 请用 --format surge|clash|singbox|uri"
-            fi
+            # Loon 3.5.4 起支持 Snell v4/v5；v6 或 tls 混淆仍由渲染函数自己报错
             share_dual "$k" loon ;;
         singbox|sing-box) share_dual "$k" singbox ;;
         qr) share_dual "$k" link | while read -r l; do share_qr "$l"; done ;;
@@ -8976,8 +9028,8 @@ OneClick 一键多协议代理安装器
   oneclick --regen <key>
   oneclick --upgrade <key|all>                 升级已装协议的内核（备份/自检/失败回滚）
   oneclick --upgrade snell --kernel-version X.Y.Z  snell 无版本接口，需显式指定
-  oneclick --install snell --snell-version 5|6    选择 Snell 大版本（v5=QUIC 需 TCP+UDP，v6=纯 TCP）
-  oneclick --upgrade snell --snell-version 5|6    切换 Snell 大版本
+  oneclick --install snell --snell-version 4|5|6  选择 Snell 大版本（v4=老版本仅 TCP；v5=QUIC 需 TCP+UDP；v6=纯 TCP）
+  oneclick --upgrade snell --snell-version 4|5|6  切换 Snell 大版本
   oneclick --install snell --snell-dns PREF       Snell 的 DNS 解析偏好：
                                                  default | prefer-ipv4 | prefer-ipv6 |
                                                  ipv4-only | ipv6-only
@@ -9011,7 +9063,7 @@ oc_parse_args() {
             --cert-mode) [[ -n "${2:-}" ]] || oc_die "--cert-mode 需要值"; OC_ARG_CERT_MODE="$2"; shift 2 ;;
             --format) [[ -n "${2:-}" ]] || oc_die "--format 需要值"; OC_ARG_FORMAT="$2"; shift 2 ;;
             --kernel-version) [[ -n "${2:-}" ]] || oc_die "--kernel-version 需要版本号"; OC_ARG_VERSION="$2"; shift 2 ;;
-            --snell-version) [[ -n "${2:-}" ]] || oc_die "--snell-version 需要 5 或 6"; OC_ARG_SNELL_MAJOR="$2"; shift 2 ;;
+            --snell-version) [[ -n "${2:-}" ]] || oc_die "--snell-version 需要 4 / 5 / 6"; OC_ARG_SNELL_MAJOR="$2"; shift 2 ;;
             --snell-dns) [[ -n "${2:-}" ]] || oc_die "--snell-dns 需要 dns-ip-preference 的取值"; OC_ARG_SNELL_DNS="$2"; shift 2 ;;
             --transport) [[ -n "${2:-}" ]] || oc_die "--transport 需要 tcp 或 xhttp"; OC_ARG_TRANSPORT="$2"; shift 2 ;;
             -y|--yes) OC_YES=1; shift ;;

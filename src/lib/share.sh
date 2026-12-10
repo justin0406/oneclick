@@ -45,6 +45,21 @@ share_ip_list() {
     return 0
 }
 
+# 协议自身是否支持 IPv6 节点（默认支持）。Snell v4 只监听 0.0.0.0，
+# 给它渲染 IPv6 节点等于发一个连不上的地址。
+_share_ipv6_ok() {
+    local key="$1"
+    case "$key" in
+        # v4/v5 只绑 0.0.0.0（只有 v6 的 listen 支持多地址写法），别给它们发 v6 节点
+        snell)
+            case "$(ocp_snell_db_major)" in
+                4|5) return 1 ;;
+            esac
+            ;;
+    esac
+    return 0
+}
+
 # share_dual <key> <format> —— 输出该协议在全部可用地址上的片段（每地址一份）
 # 单栈时就是一份，与改造前行为一致。
 share_dual() {
@@ -52,7 +67,11 @@ share_dual() {
     local -a ips=()
     fn="$(_share_fn "$key" "$format")"
     while IFS= read -r ip; do
-        [[ -n "$ip" ]] && ips+=("$ip")
+        [[ -n "$ip" ]] || continue
+        if [[ "$ip" == *:* ]] && ! _share_ipv6_ok "$key"; then
+            continue
+        fi
+        ips+=("$ip")
     done < <(share_ip_list)
     if [[ ${#ips[@]} -eq 0 ]]; then
         # 一个地址都取不到：交给渲染函数自己报错（保持原有错误语义）
@@ -158,7 +177,10 @@ _share_unsupported() {
         mieru:surge|mieru:singbox) return 0 ;;
         snell:loon)
             # Loon 3.5.4 起支持 Snell v4/v5；v6 与 tls 混淆还没有实现
-            [[ "$(ocp_snell_db_major)" != "5" ]] && return 0
+            case "$(ocp_snell_db_major)" in
+                4|5) ;;
+                *) return 0 ;;
+            esac
             [[ "$(db_get snell obfs off)" == "tls" ]] && return 0
             ;;
         vless_reality:singbox)

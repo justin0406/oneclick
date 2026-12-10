@@ -792,7 +792,7 @@ _cli_upgrade() {
     if [[ "$OC_CLI_KEY" == "snell" && -n "$OC_ARG_SNELL_MAJOR" ]]; then
         local m
         m="$(ocp_snell_major_of "$OC_ARG_SNELL_MAJOR")" || {
-            oc_die "--snell-version 只能是 5 或 6（收到：$OC_ARG_SNELL_MAJOR）"
+            oc_die "--snell-version 只能是 4 / 5 / 6（收到：$OC_ARG_SNELL_MAJOR）"
         }
         target="${OC_SNELL_RELEASE[$m]:-}"
         [[ -n "$target" ]] || oc_die "代码内没有 v${m} 的发行版记录"
@@ -810,9 +810,7 @@ cli_link() {
         clash)  share_dual "$k" clash ;;
         surge)  share_dual "$k" surge ;;
         loon)
-            if [[ "$k" == "snell" ]]; then
-                oc_die "Loon 不支持 Snell；Snell 请用 --format surge|clash|singbox|uri"
-            fi
+            # Loon 3.5.4 起支持 Snell v4/v5；v6 或 tls 混淆仍由渲染函数自己报错
             share_dual "$k" loon ;;
         singbox|sing-box) share_dual "$k" singbox ;;
         qr) share_dual "$k" link | while read -r l; do share_qr "$l"; done ;;
@@ -856,8 +854,8 @@ OneClick 一键多协议代理安装器
   oneclick --regen <key>
   oneclick --upgrade <key|all>                 升级已装协议的内核（备份/自检/失败回滚）
   oneclick --upgrade snell --kernel-version X.Y.Z  snell 无版本接口，需显式指定
-  oneclick --install snell --snell-version 5|6    选择 Snell 大版本（v5=QUIC 需 TCP+UDP，v6=纯 TCP）
-  oneclick --upgrade snell --snell-version 5|6    切换 Snell 大版本
+  oneclick --install snell --snell-version 4|5|6  选择 Snell 大版本（v4=老版本仅 TCP；v5=QUIC 需 TCP+UDP；v6=纯 TCP）
+  oneclick --upgrade snell --snell-version 4|5|6  切换 Snell 大版本
   oneclick --install snell --snell-dns PREF       Snell 的 DNS 解析偏好：
                                                  default | prefer-ipv4 | prefer-ipv6 |
                                                  ipv4-only | ipv6-only
@@ -891,7 +889,7 @@ oc_parse_args() {
             --cert-mode) [[ -n "${2:-}" ]] || oc_die "--cert-mode 需要值"; OC_ARG_CERT_MODE="$2"; shift 2 ;;
             --format) [[ -n "${2:-}" ]] || oc_die "--format 需要值"; OC_ARG_FORMAT="$2"; shift 2 ;;
             --kernel-version) [[ -n "${2:-}" ]] || oc_die "--kernel-version 需要版本号"; OC_ARG_VERSION="$2"; shift 2 ;;
-            --snell-version) [[ -n "${2:-}" ]] || oc_die "--snell-version 需要 5 或 6"; OC_ARG_SNELL_MAJOR="$2"; shift 2 ;;
+            --snell-version) [[ -n "${2:-}" ]] || oc_die "--snell-version 需要 4 / 5 / 6"; OC_ARG_SNELL_MAJOR="$2"; shift 2 ;;
             --snell-dns) [[ -n "${2:-}" ]] || oc_die "--snell-dns 需要 dns-ip-preference 的取值"; OC_ARG_SNELL_DNS="$2"; shift 2 ;;
             --transport) [[ -n "${2:-}" ]] || oc_die "--transport 需要 tcp 或 xhttp"; OC_ARG_TRANSPORT="$2"; shift 2 ;;
             -y|--yes) OC_YES=1; shift ;;
