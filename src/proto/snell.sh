@@ -537,17 +537,23 @@ proto_snell_install() {
 }
 
 proto_snell_uninstall() {
-    local unit dir bin
+    local unit dir bin label major
     oc_require_root
     unit="$(ocp_snell_unit)"
+    # 文案别写死 v6：v4/v5 也走这里，写死会让人以为装的是 v6
+    if db_has snell; then
+        major="$(ocp_snell_db_major 2>/dev/null || true)"
+    fi
+    label="Snell"
+    [[ -n "$major" ]] && label="Snell v$major"
 
     # 状态库没了但 unit 还在（恢复备份/手工删库）也允许卸载，否则残留服务永远清不掉
     if ! db_has snell && [[ "$(svc_status "$unit")" == "not-found" ]]; then
-        oc_warn "Snell v6 未安装"
+        oc_warn "${label} 未安装"
         return 0
     fi
     if [[ "${OC_YES:-0}" != "1" ]]; then
-        oc_confirm "确认卸载 Snell v6（停止服务并删除配置）？" n || {
+        oc_confirm "确认卸载 ${label}（停止服务并删除配置）？" n || {
             oc_info "已取消"
             return 0
         }
@@ -571,7 +577,7 @@ proto_snell_uninstall() {
     fi
     db_del snell
     db_unmark_installed snell
-    oc_ok "Snell v6 已卸载"
+    oc_ok "${label} 已卸载"
 }
 
 # 升级 / 切换 snell-server 版本。

@@ -18,7 +18,7 @@ if (( BASH_VERSINFO[0] < 4 )); then
     exit 1
 fi
 
-OC_VERSION="1.0.4"
+OC_VERSION="1.0.5"
 OC_ROOT="${OC_ROOT:-/etc/oneclick}"
 OC_DB="${OC_DB:-$OC_ROOT/db.json}"
 OC_CERT_DIR="$OC_ROOT/certs"
@@ -606,7 +606,12 @@ _db_unlock() {
     local fd="$1"
     [[ -n "$fd" ]] || return 0
     flock -u "$fd" 2>/dev/null || true
-    exec {fd}>&- 2>/dev/null || true
+    # 关闭锁 fd。这里不能写成 `exec {fd}>&- 2>/dev/null`：exec 的重定向作用于
+    # **当前 shell 且永久生效**，那个 2>/dev/null 会把整条进程的 stderr 换成
+    # /dev/null。历史症状：删完节点后回到主菜单，只见 banner 不见菜单项——
+    # 菜单项全走 stderr，被这里吞掉了，看起来像"卡死"。见 unit.bats 的
+    # db_unlock_keeps_stderr 用例。
+    exec {fd}>&- || true
 }
 
 # 内部：读路径统一前置校验。
@@ -2831,16 +2836,13 @@ share_print_info() {
                 ;;
             loon)
                 oc_info "Loon："
-                case "$key" in
-                    snell) printf '  不支持（Loon 没有 Snell 协议）\n' ;;
-                    *)
-                        if out="$(share_dual "$key" loon 2>/dev/null)" && [[ -n "$out" ]]; then
-                            printf '%s\n' "$out" | sed 's/^/  /'
-                        else
-                            oc_warn "生成失败"
-                        fi
-                        ;;
-                esac
+                # 不再按协议写死"不支持"：Loon 3.5.4 起就有 Snell v4/v5 与 Mieru，
+                # 能否渲染交给各自的 proto_*_loon 判定（v6 会在那里明确报错）。
+                if out="$(share_dual "$key" loon 2>/dev/null)" && [[ -n "$out" ]]; then
+                    printf '%s\n' "$out" | sed 's/^/  /'
+                else
+                    oc_warn "不支持或生成失败（该协议/版本在 Loon 上没有对应写法）"
+                fi
                 ;;
             *)
                 oc_warn "未知格式：$f（可选 uri|surge|loon）"
@@ -5170,17 +5172,23 @@ proto_snell_install() {
 }
 
 proto_snell_uninstall() {
-    local unit dir bin
+    local unit dir bin label major
     oc_require_root
     unit="$(ocp_snell_unit)"
+    # 文案别写死 v6：v4/v5 也走这里，写死会让人以为装的是 v6
+    if db_has snell; then
+        major="$(ocp_snell_db_major 2>/dev/null || true)"
+    fi
+    label="Snell"
+    [[ -n "$major" ]] && label="Snell v$major"
 
     # 状态库没了但 unit 还在（恢复备份/手工删库）也允许卸载，否则残留服务永远清不掉
     if ! db_has snell && [[ "$(svc_status "$unit")" == "not-found" ]]; then
-        oc_warn "Snell v6 未安装"
+        oc_warn "${label} 未安装"
         return 0
     fi
     if [[ "${OC_YES:-0}" != "1" ]]; then
-        oc_confirm "确认卸载 Snell v6（停止服务并删除配置）？" n || {
+        oc_confirm "确认卸载 ${label}（停止服务并删除配置）？" n || {
             oc_info "已取消"
             return 0
         }
@@ -5204,7 +5212,7 @@ proto_snell_uninstall() {
     fi
     db_del snell
     db_unmark_installed snell
-    oc_ok "Snell v6 已卸载"
+    oc_ok "${label} 已卸载"
 }
 
 # 升级 / 切换 snell-server 版本。

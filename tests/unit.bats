@@ -32,6 +32,26 @@ setup() { setup_lib; }
     [ "$status" -eq 0 ]
 }
 
+# ---------- 状态库锁 ----------
+
+# _db_unlock 里的 `exec {fd}>&- 2>/dev/null` 会把当前 shell 的 stderr 永久换成
+# /dev/null（exec 的重定向是永久的）。回归：删节点后回主菜单只见 banner、菜单项
+# 全丢（菜单项走 stderr），看起来像卡死。
+@test "db_write_keeps_stderr_alive" {
+    db_set settings probe 1 || true
+    run oc_warn "看得见"
+    [[ "$output" == *"看得见"* ]] || { echo "stderr 被吞了：$output"; return 1; }
+}
+
+@test "db_unlock_does_not_swap_fd2" {
+    [[ -e /proc/self/fd/2 ]] || skip "没有 /proc，跳过 fd 身份断言"
+    local before after
+    before="$(readlink /proc/self/fd/2)"
+    db_set settings probe 2 || true
+    after="$(readlink /proc/self/fd/2)"
+    [ "$before" = "$after" ] || { echo "stderr 被换成 $after（原为 $before）"; return 1; }
+}
+
 # ---------- 公网 IP 校验 ----------
 
 # _net_is_ipv4: 合法地址

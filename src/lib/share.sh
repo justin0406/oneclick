@@ -429,16 +429,13 @@ share_print_info() {
                 ;;
             loon)
                 oc_info "Loon："
-                case "$key" in
-                    snell) printf '  不支持（Loon 没有 Snell 协议）\n' ;;
-                    *)
-                        if out="$(share_dual "$key" loon 2>/dev/null)" && [[ -n "$out" ]]; then
-                            printf '%s\n' "$out" | sed 's/^/  /'
-                        else
-                            oc_warn "生成失败"
-                        fi
-                        ;;
-                esac
+                # 不再按协议写死"不支持"：Loon 3.5.4 起就有 Snell v4/v5 与 Mieru，
+                # 能否渲染交给各自的 proto_*_loon 判定（v6 会在那里明确报错）。
+                if out="$(share_dual "$key" loon 2>/dev/null)" && [[ -n "$out" ]]; then
+                    printf '%s\n' "$out" | sed 's/^/  /'
+                else
+                    oc_warn "不支持或生成失败（该协议/版本在 Loon 上没有对应写法）"
+                fi
                 ;;
             *)
                 oc_warn "未知格式：$f（可选 uri|surge|loon）"

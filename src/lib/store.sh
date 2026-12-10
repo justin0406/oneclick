@@ -73,7 +73,12 @@ _db_unlock() {
     local fd="$1"
     [[ -n "$fd" ]] || return 0
     flock -u "$fd" 2>/dev/null || true
-    exec {fd}>&- 2>/dev/null || true
+    # 关闭锁 fd。这里不能写成 `exec {fd}>&- 2>/dev/null`：exec 的重定向作用于
+    # **当前 shell 且永久生效**，那个 2>/dev/null 会把整条进程的 stderr 换成
+    # /dev/null。历史症状：删完节点后回到主菜单，只见 banner 不见菜单项——
+    # 菜单项全走 stderr，被这里吞掉了，看起来像"卡死"。见 unit.bats 的
+    # db_unlock_keeps_stderr 用例。
+    exec {fd}>&- || true
 }
 
 # 内部：读路径统一前置校验。
