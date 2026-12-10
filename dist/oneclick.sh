@@ -18,7 +18,7 @@ if (( BASH_VERSINFO[0] < 4 )); then
     exit 1
 fi
 
-OC_VERSION="1.0.1"
+OC_VERSION="1.0.2"
 OC_ROOT="${OC_ROOT:-/etc/oneclick}"
 OC_DB="${OC_DB:-$OC_ROOT/db.json}"
 OC_CERT_DIR="$OC_ROOT/certs"
@@ -2281,10 +2281,33 @@ svc_unit_path() { printf '%s/%s.service' "$OC_UNIT_DIR" "$1"; }
 # 每个额外参数独占一行。曾经用 extra="$*" 拼成一行，传多个参数时
 # 全部挤进同一个指令里（如 Environment=... CapabilityBoundingSet=...），
 # systemd 报 "Invalid environment assignment" 并整行忽略，沙箱静默失效。
+#
+# 模板里的键（Type/User/ExecStart/Restart/RestartSec/LimitNOFILE）如果调用方也给了，
+# 模板那行就不写：systemd 对重复键取最后一条，写两遍能跑，但读 unit 时看不出
+# 哪条生效（mieru 曾同时出现 RestartSec=3 和 RestartSec=30）。
 svc_create() {
     local unit="$1" exec="$2" desc="$3"; shift 3
-    local path line
+    local path line key keep
+    local -a extra_keys=() tmpl=() shown=()
     path="$(svc_unit_path "$unit")"
+    for line in "$@"; do
+        [[ "$line" == *=* ]] && extra_keys+=("${line%%=*}")
+    done
+    tmpl=(
+        "Type=simple"
+        "User=root"
+        "ExecStart=$exec"
+        "Restart=on-failure"
+        "RestartSec=3"
+        "LimitNOFILE=32767"
+    )
+    for line in "${tmpl[@]}"; do
+        keep=1
+        for key in "${extra_keys[@]}"; do
+            [[ "$key" == "${line%%=*}" ]] && { keep=0; break; }
+        done
+        [[ "$keep" == 1 ]] && shown+=("$line")
+    done
     {
         cat <<EOF
 [Unit]
@@ -2293,12 +2316,11 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
-User=root
-ExecStart=$exec
-Restart=on-failure
-RestartSec=3
-LimitNOFILE=32767
+EOF
+        for line in "${shown[@]}"; do
+            printf '%s\n' "$line"
+        done
+        cat <<EOF
 # 通用加固：五个内核都不需要写家目录/系统目录、加载内核模块或提权。
 # hysteria 的 CAP_NET_ADMIN 走 netlink 管 nft 规则，不受 ProtectKernelTunables 影响。
 NoNewPrivileges=true
@@ -7547,12 +7569,27 @@ ocp_mieru_write_unit() {
 # 直接拒（start request repeated too quickly），必须先 reset-failed 才允许再试一次。
 ocp_mieru_reset_failed() { svc_reset_failed "$(oc_unit_name mieru)"; }
 
+# systemd 是否在场：决定 unit 注入的环境能不能指望（测试里可覆盖这个判定）
+ocp_mieru_have_systemd() { [[ -d /run/systemd/system ]]; }
+
+# 守护进程是否在跑：mita status 在 daemon 没起时会打印
+#   get mita server status failed: ... dial unix /var/run/mita/mita.sock: no such file
+# 只有连上 daemon 才会有 server status 这一行。用它跟"代理是否 RUNNING"区分开：
+# mita start 只是给已在跑的 daemon 下指令，daemon 不在时无从下起。
+ocp_mieru_daemon_up() {
+    # 变量别叫 bin：ocp_mieru_bin 被桩成"读调用方 $bin"时会自我遮蔽成空
+    local mita_bin
+    mita_bin="$(ocp_mieru_bin)"
+    [[ -x "$mita_bin" ]] || return 1
+    "$mita_bin" status 2>&1 | grep -q 'server status is'
+}
+
 # 代理是否 RUNNING（mita status 在 IDLE 时也返回 0，必须看输出文本）
 ocp_mieru_running() {
-    local bin
-    bin="$(ocp_mieru_bin)"
-    [[ -x "$bin" ]] || return 1
-    "$bin" status 2>&1 | grep -q RUNNING
+    local mita_bin
+    mita_bin="$(ocp_mieru_bin)"
+    [[ -x "$mita_bin" ]] || return 1
+    "$mita_bin" status 2>&1 | grep -q RUNNING
 }
 
 # 触发启动并等待 RUNNING（install / regen 用；失败由调用方处理）
@@ -7560,9 +7597,11 @@ ocp_mieru_wait_running() {
     local tries="${1:-30}"
     # 整段等待放进子 shell：非 systemd 分支要改 umask，不能污染调用方的 shell。
     (
-        local i=0 script
+        # 变量名别用 bin/log：ocp_mieru_bin 之类的桩函数可能读同名全局变量，
+        # local 声明会把它遮蔽成未初始化的局部变量（set -u 下直接报 unbound）。
+        local i=0 script mita_bin mita_log wait_i
         script="$(ocp_mieru_start_script)"
-        if [[ ! -d /run/systemd/system ]]; then
+        if ! ocp_mieru_have_systemd; then
             # 非 systemd 场景（容器 / 调试时手动跑）：unit 不会注入 Environment=、UMask=、
             # RuntimeDirectory=，必须在这里补齐等价环境，否则：
             #   · 缺 MITA_CONFIG_JSON_FILE → mita 读默认配置路径，代理起不来
@@ -7576,6 +7615,30 @@ ocp_mieru_wait_running() {
             MITA_INSECURE_UDS=1; export MITA_INSECURE_UDS
             MITA_LOG_NO_TIMESTAMP=1; export MITA_LOG_NO_TIMESTAMP
             mkdir -p /var/run/mita 2>/dev/null && chmod 700 /var/run/mita 2>/dev/null || true
+            # 环境补齐还不够：mita start 只是给"已经在跑的 daemon"下指令，容器里没人托管
+            # mita run，不自己拉起来就会一直报
+            #   dial unix /var/run/mita/mita.sock: no such file or directory
+            # 已有 daemon 时（手工起过 / 上一轮留下的）不重复起第二个，避免抢同一个 UDS。
+            if ! ocp_mieru_daemon_up; then
+                mita_bin="$(ocp_mieru_bin)"
+                mita_log="${OC_LOG_DIR}/mita-run.log"
+                if [[ -x "$mita_bin" ]]; then
+                    mkdir -p "$OC_LOG_DIR" 2>/dev/null || true
+                    # setsid 有就彻底脱离会话（没有 setsid 的镜像里退回普通后台进程）
+                    if command -v setsid >/dev/null 2>&1; then
+                        setsid "$mita_bin" run >>"$mita_log" 2>&1 </dev/null &
+                    else
+                        "$mita_bin" run >>"$mita_log" 2>&1 </dev/null &
+                    fi
+                    # 等 daemon 建出 UDS 再让启动脚本下指令（最多 5 秒，脚本自己还会轮询 30 秒）
+                    wait_i=0
+                    while [[ "$wait_i" -lt 5 ]]; do
+                        ocp_mieru_daemon_up && break
+                        sleep 1
+                        wait_i=$((wait_i + 1))
+                    done
+                fi
+            fi
         fi
         if [[ -x "$script" ]]; then
             # 脚本自身带等待循环；失败后仍继续用下面的轮询确认一次

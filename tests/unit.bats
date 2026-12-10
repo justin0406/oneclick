@@ -1633,3 +1633,70 @@ write_db_vless() {
     [[ "$output" == *'server: "2a0e:97c0:3f0:1::9b2"'* ]] || {
         echo "Clash 字段里 IPv6 不该带方括号：$output"; return 1; }
 }
+
+@test "svc_create_keeps_one_definition_per_key" {
+    local dir="${BATS_TEST_TMPDIR}/units"
+    mkdir -p "$dir"
+    export OC_UNIT_DIR="$dir"
+    os_service_reload() { :; }
+    # mieru 传了自己的 RestartSec=30，模板里不能再写一遍 RestartSec=3
+    run svc_create demo "/bin/true" "Demo" "RestartSec=30" "Environment=A=1"
+    [ "$status" -eq 0 ] || { echo "svc_create 失败"; return 1; }
+    local f="$dir/demo.service"
+    [ -f "$f" ] || { echo "unit 未生成：$f"; return 1; }
+    local n; n="$(grep -c '^RestartSec=' "$f")"
+    [ "$n" -eq 1 ] || { echo "RestartSec 出现 $n 次，应为 1 次"; return 1; }
+    grep -qx 'RestartSec=30' "$f" || { echo "生效值不是调用方给的 30"; return 1; }
+    grep -qx 'Restart=on-failure' "$f" || { echo "模板默认 Restart 丢了"; return 1; }
+    grep -qx 'Environment=A=1' "$f" || { echo "额外行丢失"; return 1; }
+    # 不传覆盖时模板默认仍在
+    run svc_create demo2 "/bin/true" "Demo2"
+    [ "$status" -eq 0 ] || return 1
+    grep -qx 'RestartSec=3' "$dir/demo2.service" || { echo "默认 RestartSec=3 丢了"; return 1; }
+}
+
+@test "mieru_non_systemd_launches_daemon" {
+    local bin="${BATS_TEST_TMPDIR}/mita" state="${BATS_TEST_TMPDIR}/state" log="${BATS_TEST_TMPDIR}/calls"
+    cat > "$bin" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$1" >> "$FAKE_MITA_CALLS"
+case "$1" in
+    run) : > "$FAKE_MITA_STATE" ;;
+    status)
+        if [[ -f "$FAKE_MITA_STATE" ]]; then
+            printf 'mita server status is "RUNNING"\n'
+            exit 0
+        fi
+        printf 'get mita server status failed: dial unix /var/run/mita/mita.sock: no such file or directory\n' >&2
+        exit 2
+        ;;
+    start) exit 0 ;;
+esac
+EOF
+    chmod +x "$bin"
+    export FAKE_MITA_CALLS="$log" FAKE_MITA_STATE="$state"
+    export OC_LOG_DIR="${BATS_TEST_TMPDIR}/log"
+    ocp_mieru_have_systemd() { return 1; }
+    ocp_mieru_bin() { printf '%s' "$bin"; }
+    ocp_mieru_start_script() { printf '%s/nonexistent.sh' "$BATS_TEST_TMPDIR"; }
+    ocp_mieru_cfg() { printf '%s/mieru.json' "$BATS_TEST_TMPDIR"; }
+
+    # 非 systemd：daemon 不在时必须自己拉起，否则 start 无从下起
+    run ocp_mieru_wait_running 6
+    [ "$status" -eq 0 ] || { echo "非 systemd 分支没能拉起 mita run"; return 1; }
+    grep -qx 'run' "$log" || { echo "没有调用 mita run（calls: $(tr '\n' ' ' < "$log")）"; return 1; }
+    [ "$(grep -c '^run$' "$log")" -eq 1 ] || { echo "mita run 被起了多次"; return 1; }
+
+    # daemon 已在跑：不该再起第二个（会抢同一个 UDS）
+    run ocp_mieru_wait_running 3
+    [ "$status" -eq 0 ] || { echo "已有 daemon 时仍应判定 RUNNING"; return 1; }
+    [ "$(grep -c '^run$' "$log")" -eq 1 ] || { echo "重复拉起了第二个 mita run"; return 1; }
+
+    # systemd 场景：不碰 daemon（unit 负责）
+    rm -f "$state" "$log"
+    ocp_mieru_have_systemd() { return 0; }
+    run ocp_mieru_wait_running 2
+    [ "$status" -ne 0 ] || { echo "systemd 场景不该由脚本兜底起 daemon"; return 1; }
+    # status 轮询仍会发生（要判断 RUNNING），关键是绝不能起 daemon
+    ! grep -qx 'run' "$log" 2>/dev/null || { echo "systemd 场景不该调用 mita run"; return 1; }
+}

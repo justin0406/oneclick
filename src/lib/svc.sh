@@ -7,10 +7,33 @@ svc_unit_path() { printf '%s/%s.service' "$OC_UNIT_DIR" "$1"; }
 # 每个额外参数独占一行。曾经用 extra="$*" 拼成一行，传多个参数时
 # 全部挤进同一个指令里（如 Environment=... CapabilityBoundingSet=...），
 # systemd 报 "Invalid environment assignment" 并整行忽略，沙箱静默失效。
+#
+# 模板里的键（Type/User/ExecStart/Restart/RestartSec/LimitNOFILE）如果调用方也给了，
+# 模板那行就不写：systemd 对重复键取最后一条，写两遍能跑，但读 unit 时看不出
+# 哪条生效（mieru 曾同时出现 RestartSec=3 和 RestartSec=30）。
 svc_create() {
     local unit="$1" exec="$2" desc="$3"; shift 3
-    local path line
+    local path line key keep
+    local -a extra_keys=() tmpl=() shown=()
     path="$(svc_unit_path "$unit")"
+    for line in "$@"; do
+        [[ "$line" == *=* ]] && extra_keys+=("${line%%=*}")
+    done
+    tmpl=(
+        "Type=simple"
+        "User=root"
+        "ExecStart=$exec"
+        "Restart=on-failure"
+        "RestartSec=3"
+        "LimitNOFILE=32767"
+    )
+    for line in "${tmpl[@]}"; do
+        keep=1
+        for key in "${extra_keys[@]}"; do
+            [[ "$key" == "${line%%=*}" ]] && { keep=0; break; }
+        done
+        [[ "$keep" == 1 ]] && shown+=("$line")
+    done
     {
         cat <<EOF
 [Unit]
@@ -19,12 +42,11 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
-User=root
-ExecStart=$exec
-Restart=on-failure
-RestartSec=3
-LimitNOFILE=32767
+EOF
+        for line in "${shown[@]}"; do
+            printf '%s\n' "$line"
+        done
+        cat <<EOF
 # 通用加固：五个内核都不需要写家目录/系统目录、加载内核模块或提权。
 # hysteria 的 CAP_NET_ADMIN 走 netlink 管 nft 规则，不受 ProtectKernelTunables 影响。
 NoNewPrivileges=true
