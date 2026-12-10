@@ -18,7 +18,7 @@ if (( BASH_VERSINFO[0] < 4 )); then
     exit 1
 fi
 
-OC_VERSION="1.0.2"
+OC_VERSION="1.0.3"
 OC_ROOT="${OC_ROOT:-/etc/oneclick}"
 OC_DB="${OC_DB:-$OC_ROOT/db.json}"
 OC_CERT_DIR="$OC_ROOT/certs"
@@ -2557,7 +2557,12 @@ share_render_uri() {
 _share_unsupported() {
     local key="$1" fmt="$2"
     case "$key:$fmt" in
-        snell:loon|mieru:surge|mieru:singbox|mieru:loon) return 0 ;;
+        mieru:surge|mieru:singbox) return 0 ;;
+        snell:loon)
+            # Loon 3.5.4 起支持 Snell v4/v5；v6 与 tls 混淆还没有实现
+            [[ "$(ocp_snell_db_major)" != "5" ]] && return 0
+            [[ "$(db_get snell obfs off)" == "tls" ]] && return 0
+            ;;
         vless_reality:singbox)
             [[ "$(db_get vless_reality transport tcp)" == "xhttp" ]] && return 0
             ;;
@@ -5474,10 +5479,43 @@ proto_snell_singbox() {
         + (if $ver == 6 then {mode: "default"} else {} end)'
 }
 
-# Loon 没有 Snell 支持：保留空实现，避免按格式批量调用时出现“找不到函数”。
-# 生成 Loon 订阅时会在 share_render_loon 里直接跳过 snell。
+# Loon 自 3.5.4(1017) 起支持 Snell v4/v5（官方文档 docs/Node，标题 Snell）：
+#   名称 = Snell,服务器,端口,"PSK",version=5
+# 本脚本只装 v5/v6，所以只有 v5 能渲染；v6 Loon 还没实现，必须报错而不是产出
+# 一条起不来的节点。Loon 侧只实现了 obfs=http（没有 obfs-uri 之外的 tls 混淆）。
 proto_snell_loon() {
-    return 1
+    local port psk host name major line obfs
+    if ! db_has snell; then
+        oc_err "Snell 未安装"
+        return 1
+    fi
+    port="$(db_get snell port "")"
+    psk="$(db_get snell psk "")"
+    host="$(ocp_snell_ip)"
+    [[ -n "$host" ]] || {
+        oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"
+        return 1
+    }
+    major="$(ocp_snell_db_major)"
+    if [[ "$major" != "5" ]]; then
+        oc_err "Loon 只支持 Snell v4/v5，不支持 v${major}；该节点请用 Surge"
+        return 1
+    fi
+    name="$(oc_loon_name snell)"
+    line="${name} = Snell,${host},${port},\"${psk}\",version=5"
+    obfs="$(db_get snell obfs "off")"
+    case "$obfs" in
+        http)
+            line+=",obfs=http"
+            [[ -n "$(db_get snell obfs_host "")" ]] && line+=",obfs-host=$(db_get snell obfs_host "")"
+            ;;
+        tls)
+            oc_err "Loon 只实现了 Snell 的 http 混淆，tls 混淆无法渲染；请改用 Surge 或关掉混淆"
+            return 1
+            ;;
+    esac
+    line+=",udp=true"
+    printf '%s\n' "$line"
 }
 
 # ===== src/proto/ss_rust.sh =====
@@ -7981,10 +8019,21 @@ proto_mieru_singbox() {
     return 1
 }
 
-# Loon 官方文档的 Mieru 节点格式：名称 = mieru,服务器,端口,"用户名","密码"
+# Loon 3.5.4 起支持 Mieru（官方文档 docs/Node：「Loon 使用 Mieru 的 TCP 传输」）：
+#   名称 = mieru,服务器,端口,"用户名","密码"
+# 服务器填 mita 的 TCP 监听地址。udp=true 表示业务 UDP 数据报也走这条 TCP 转发，
+# 与 mihomo 侧的 multiplexing 是同一个能力（mita 把 UDP 复用在 TCP 流里）。
 proto_mieru_loon() {
-    oc_err "Loon 不支持 Mieru 协议（官方协议清单与示例配置均无 mieru）；该节点请用官方客户端 / mihomo"
-    return 1
+    local user pw port host line
+    user="$(db_get mieru username oneclick)"
+    pw="$(db_get mieru password "")"
+    port="$(db_get mieru port "")"
+    [[ -n "$pw" && -n "$port" ]] || return 1
+    host="$(ocp_mieru_ip)"
+    [[ -n "$host" ]] || return 1
+    line="$(oc_loon_name mieru) = mieru,${host},${port},\"${user}\",\"${pw}\""
+    line+=",udp=true"
+    printf '%s\n' "$line"
 }
 
 # 升级 mita。两道关卡：新二进制能否执行 → 重启后代理是否回到 RUNNING。

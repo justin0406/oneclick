@@ -677,10 +677,21 @@ proto_mieru_singbox() {
     return 1
 }
 
-# Loon 官方文档的 Mieru 节点格式：名称 = mieru,服务器,端口,"用户名","密码"
+# Loon 3.5.4 起支持 Mieru（官方文档 docs/Node：「Loon 使用 Mieru 的 TCP 传输」）：
+#   名称 = mieru,服务器,端口,"用户名","密码"
+# 服务器填 mita 的 TCP 监听地址。udp=true 表示业务 UDP 数据报也走这条 TCP 转发，
+# 与 mihomo 侧的 multiplexing 是同一个能力（mita 把 UDP 复用在 TCP 流里）。
 proto_mieru_loon() {
-    oc_err "Loon 不支持 Mieru 协议（官方协议清单与示例配置均无 mieru）；该节点请用官方客户端 / mihomo"
-    return 1
+    local user pw port host line
+    user="$(db_get mieru username oneclick)"
+    pw="$(db_get mieru password "")"
+    port="$(db_get mieru port "")"
+    [[ -n "$pw" && -n "$port" ]] || return 1
+    host="$(ocp_mieru_ip)"
+    [[ -n "$host" ]] || return 1
+    line="$(oc_loon_name mieru) = mieru,${host},${port},\"${user}\",\"${pw}\""
+    line+=",udp=true"
+    printf '%s\n' "$line"
 }
 
 # 升级 mita。两道关卡：新二进制能否执行 → 重启后代理是否回到 RUNNING。

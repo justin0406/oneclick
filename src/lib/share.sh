@@ -155,7 +155,12 @@ share_render_uri() {
 _share_unsupported() {
     local key="$1" fmt="$2"
     case "$key:$fmt" in
-        snell:loon|mieru:surge|mieru:singbox|mieru:loon) return 0 ;;
+        mieru:surge|mieru:singbox) return 0 ;;
+        snell:loon)
+            # Loon 3.5.4 起支持 Snell v4/v5；v6 与 tls 混淆还没有实现
+            [[ "$(ocp_snell_db_major)" != "5" ]] && return 0
+            [[ "$(db_get snell obfs off)" == "tls" ]] && return 0
+            ;;
         vless_reality:singbox)
             [[ "$(db_get vless_reality transport tcp)" == "xhttp" ]] && return 0
             ;;

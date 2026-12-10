@@ -1503,14 +1503,45 @@ write_db_vless() {
     grep -qx '    password: "deadbeef"' <<< "$output" || { echo "缺 password"; return 1; }
 }
 
-@test "mieru_loon_reports_unsupported" {
-    # Loon 官方协议清单（docs/cn/node.md）与示例配置里都没有 mieru，
-    # 之前输出的 `mieru,ip,port,"user","pw"` 在 Loon 里是解析不了的坏节点。
+@test "mieru_loon_renders_documented_form" {
+    # Loon 3.5.4 起支持 Mieru，官方语法：名称 = mieru,服务器,端口,"用户名","密码"
     write_db '{"installed":["mieru"],"settings":{"ip":"1.2.3.4"},
       "mieru":{"port":"2090","password":"deadbeef","username":"oneclick"}}'
     run proto_mieru_loon
-    [ "$status" -ne 0 ] || { echo "Loon 侧应报不支持"; return 1; }
-    [[ "$output" == *"不支持 Mieru"* ]] || { echo "错误信息没说明原因：$output"; return 1; }
+    [ "$status" -eq 0 ] || { echo "Loon 侧渲染失败：$output"; return 1; }
+    [[ "$output" == 'Mieru = mieru,1.2.3.4,2090,"oneclick","deadbeef",udp=true' ]] || {
+        echo "Loon 节点行不符合官方语法：$output"; return 1; }
+}
+
+@test "snell_loon_renders_v5_and_rejects_v6" {
+    # Loon 自 3.5.4(1017) 起支持 Snell v4/v5；本脚本只装 v5/v6
+    write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4"},
+      "snell":{"port":"6160","psk":"psk123","version":"5.0.1","major":"5","obfs":"off"}}'
+    run proto_snell_loon
+    [ "$status" -eq 0 ] || { echo "v5 应能渲染：$output"; return 1; }
+    [[ "$output" == 'Snell = Snell,1.2.3.4,6160,"psk123",version=5,udp=true' ]] || {
+        echo "v5 节点行不符合官方语法：$output"; return 1; }
+
+    # obfs=http 要带上 obfs-host
+    write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4"},
+      "snell":{"port":"6160","psk":"psk123","version":"5.0.1","major":"5","obfs":"http","obfs_host":"www.example.com"}}'
+    run proto_snell_loon
+    [ "$status" -eq 0 ] || { echo "v5+http 混淆应能渲染：$output"; return 1; }
+    [[ "$output" == *',obfs=http,obfs-host=www.example.com'* ]] || {
+        echo "缺 obfs/http 参数：$output"; return 1; }
+
+    # tls 混淆 Loon 没实现
+    write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4"},
+      "snell":{"port":"6160","psk":"psk123","version":"5.0.1","major":"5","obfs":"tls"}}'
+    run proto_snell_loon
+    [ "$status" -ne 0 ] || { echo "tls 混淆应报不支持"; return 1; }
+
+    # v6 不能渲染
+    write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4"},
+      "snell":{"port":"6160","psk":"psk123","version":"6.0.1","major":"6","obfs":"off"}}'
+    run proto_snell_loon
+    [ "$status" -ne 0 ] || { echo "v6 应报不支持（Loon 只到 v5）"; return 1; }
+    [[ "$output" == *"v6"* ]] || { echo "报错没点明版本：$output"; return 1; }
 }
 
 @test "mieru_surge_and_singbox_report_unsupported" {
@@ -1526,9 +1557,16 @@ write_db_vless() {
     run _share_unsupported mieru surge
     [ "$status" -eq 0 ] || { echo "mieru/surge 应跳过"; return 1; }
     run _share_unsupported mieru loon
-    [ "$status" -eq 0 ] || { echo "mieru/loon 应跳过（Loon 无 mieru 协议）"; return 1; }
+    [ "$status" -ne 0 ] || { echo "mieru/loon 不该跳过（Loon 3.5.4 起支持）"; return 1; }
+    write_db '{"installed":["snell"],"snell":{"version":"6.0.1","major":"6","obfs":"off"}}'
     run _share_unsupported snell loon
-    [ "$status" -eq 0 ] || { echo "snell/loon 应跳过"; return 1; }
+    [ "$status" -eq 0 ] || { echo "snell v6/loon 应跳过"; return 1; }
+    write_db '{"installed":["snell"],"snell":{"version":"5.0.1","major":"5","obfs":"off"}}'
+    run _share_unsupported snell loon
+    [ "$status" -ne 0 ] || { echo "snell v5/loon 不该跳过"; return 1; }
+    write_db '{"installed":["snell"],"snell":{"version":"5.0.1","major":"5","obfs":"tls"}}'
+    run _share_unsupported snell loon
+    [ "$status" -eq 0 ] || { echo "snell v5 tls 混淆/loon 应跳过"; return 1; }
     write_db '{"installed":["vless_reality"],"vless_reality":{"transport":"xhttp"}}'
     run _share_unsupported vless_reality singbox
     [ "$status" -eq 0 ] || { echo "xhttp/singbox 应跳过"; return 1; }
