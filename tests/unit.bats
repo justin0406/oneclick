@@ -1433,14 +1433,21 @@ write_db_vless() {
     [[ "$output" != *"flow="* ]] || { echo "XHTTP 行不该带 flow"; return 1; }
 }
 
-@test "vless_xhttp_loon_reports_unsupported" {
-    # Loon 官方手册（docs/cn/node.md）与示例配置（LoonExampleConfig 2026.09.11）里
-    # VLESS 的 transport 只有 tcp / ws / http，没有 xhttp；给一个不认的传输只会得到
-    # 一个连不上的节点，所以必须报不支持而不是硬输出。
+@test "vless_xhttp_loon_uses_documented_params" {
+    # Loon 3.5.4 起支持 XHTTP；参数按官方 docs/Node 的 XHTTP 一节：
+    # transport=xhttp + path/host/alpn=h2 + over-tls=true + REALITY 的
+    # public-key/short-id/sni，xhttp-mode 默认 auto（REALITY 下取 stream-one）。
     write_db_vless ',"transport":"xhttp","xhttp_path":"/abcd1234"'
     run proto_vless_reality_loon
-    [ "$status" -ne 0 ] || { echo "Loon 没有 xhttp，应该报不支持"; return 1; }
-    [[ "$output" == *"不支持 XHTTP"* ]] || { echo "错误信息没说明原因：$output"; return 1; }
+    [ "$status" -eq 0 ] || { echo "xhttp 应能渲染：$output"; return 1; }
+    [[ "$output" == *"transport=xhttp"* ]] || { echo "缺 transport=xhttp：$output"; return 1; }
+    [[ "$output" == *"path=/abcd1234"* ]] || { echo "缺 path：$output"; return 1; }
+    [[ "$output" == *"alpn=h2"* ]] || { echo "REALITY 固定 HTTP/2：$output"; return 1; }
+    [[ "$output" == *"over-tls=true"* ]] || { echo "VLESS+REALITY XHTTP 必须带 over-tls=true：$output"; return 1; }
+    [[ "$output" == *"public-key="* && "$output" == *"short-id="* && "$output" == *"sni="* ]] || {
+        echo "缺 REALITY 参数：$output"; return 1; }
+    [[ "$output" != *"flow="* ]] || { echo "XHTTP 行不该带 flow：$output"; return 1; }
+
     # tcp 传输仍然要正常出节点
     write_db_vless ',"transport":"tcp"'
     run proto_vless_reality_loon
@@ -1591,7 +1598,7 @@ write_db_vless() {
     run _share_unsupported vless_reality singbox
     [ "$status" -eq 0 ] || { echo "xhttp/singbox 应跳过"; return 1; }
     run _share_unsupported vless_reality loon
-    [ "$status" -eq 0 ] || { echo "xhttp/loon 应跳过（Loon 无 xhttp 传输）"; return 1; }
+    [ "$status" -ne 0 ] || { echo "xhttp/loon 不该跳过（Loon 3.5.4 起支持 XHTTP）"; return 1; }
     write_db '{"installed":["vless_reality"],"vless_reality":{"transport":"tcp"}}'
     run _share_unsupported vless_reality singbox
     [ "$status" -ne 0 ] || { echo "tcp/singbox 不该跳过"; return 1; }

@@ -852,13 +852,16 @@ proto_vless_reality_loon() {
     [[ -n "$ip" && -n "$uuid" && -n "$sid" && -n "$pub" ]] || return 1
     name="$(oc_loon_name "$key")"
     if [[ "$transport" == "xhttp" ]]; then
-        # Loon 官方手册（docs/cn/node.md）与示例配置（LoonExampleConfig，2026.09.11）
-        # 里 VLESS 的 transport 只有 tcp / ws / http，没有 xhttp；官方 vlessReality
-        # 示例也是 transport=tcp。给一个 Loon 不认的传输只会得到一个连不上的节点，
-        # 所以直接跳过（聚合订阅走 _share_unsupported 静默跳过）。
-        oc_err "Loon 不支持 XHTTP 传输（官方 VLESS transport 只有 tcp/ws/http），已跳过该节点"
-        oc_err "  需要 Loon 节点可把传输改为 tcp，或改用 mihomo / sing-box"
-        return 1
+        # Loon 3.5.4 起支持 XHTTP（官方文档 docs/Node 的 XHTTP 一节，DL/2026-12 更新）。
+        # 参数依据官方「基础参数 / 传输模式 / ALPN 与 HTTP 版本」：
+        #   - VLESS + REALITY 要显式 over-tls=true（public-key 并不自动开启 TLS）
+        #   - REALITY 固定走 HTTP/2 → alpn=h2
+        #   - 没配置独立下行时 xhttp-mode=auto 取 stream-one（服务端 mode=auto 接受）
+        #   - XHTTP 下不带 flow（Vision 只用于 RAW/TCP）
+        # 其余 TLS/REALITY 参数与 tcp 分支一致（tls-profile=chrome147 等）。
+        printf '%s = VLESS,%s,%s,"%s",transport=xhttp,path=%s,host=%s,alpn=h2,over-tls=true,public-key="%s",short-id=%s,sni=%s,tls-profile=chrome147,xhttp-mode=auto,udp=true,block-quic=false\n' \
+            "$name" "$ip" "$port" "$uuid" "$path" "$sni" "$pub" "$sid" "$sni"
+        return 0
     fi
     # 参数对齐 Loon 官方示例（LoonExampleConfig/Nodes/ExampleNodes.list 的
     # vlessReality 行）：flow 紧跟 transport，public-key/short-id 在 sni 之前。

@@ -53,7 +53,7 @@ sudo oc --link snell --format surge
 >
 > - **mihomo:** needs v1.19.22+ to accept `network: xhttp`; the snippet carries `xhttp-opts.path` and `mode: auto`.
 > - **Surge:** `xhttp=true, xhttp-path=...` in the line; Surge's VLESS policy type needs iOS 6.0.0+ / Mac 6.12.0+.
-> - **Loon:** XHTTP arrived in Loon 3.5.4 (`transport=xhttp`, `xhttp-mode`, …), but OneClick currently skips emitting a Loon XHTTP node; use mihomo or Surge for now.
+> - **Loon:** Loon 3.5.4+ — `transport=xhttp`, `path=…`, `alpn=h2`, `over-tls=true`, REALITY `public-key`/`short-id`, `xhttp-mode=auto` (stream-one without a separate download). REALITY always uses HTTP/2.
 > - **sing-box:** has no xhttp transport at all — `--format singbox` reports that instead of emitting a node that cannot start.
 >
 > Back to TCP + Vision: reinstall and answer N, or `--install vless_reality --transport tcp`.

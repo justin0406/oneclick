@@ -186,10 +186,6 @@ _share_unsupported() {
         vless_reality:singbox)
             [[ "$(db_get vless_reality transport tcp)" == "xhttp" ]] && return 0
             ;;
-        vless_reality:loon)
-            # Loon 的 VLESS transport 只有 tcp/ws/http，没有 xhttp
-            [[ "$(db_get vless_reality transport tcp)" == "xhttp" ]] && return 0
-            ;;
         hysteria2:surge)
             # Surge 的 salamander-password 需要 Mac 6.4.3+，iOS 未列出
             [[ "$(db_get hysteria2 obfs off)" == "salamander" ]] && return 0
