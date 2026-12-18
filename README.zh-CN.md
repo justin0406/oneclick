@@ -39,10 +39,10 @@ sudo oc --link snell --format surge
 |---|---|---|---|---|
 | VLESS-Reality | xray-core | 默认 443（可选随机） | 不需要 | REALITY + x25519，抗主动探测最强，建议作为主协议。可选 **TCP + Vision** 或 **XHTTP** 传输（Xray ≥24.10.31）。Xray ≥26.9.9 要求客户端带 ML-KEM，见下方说明 |
 | Hysteria2 | hysteria | 随机高位 UDP | 自签 / ACME / 已有 | QUIC，高丢包网络表现好，支持 salamander 混淆与端口跳跃 |
-| Snell v5 / v6 | snell-server 5.0.1 / 6.0.0 | 随机高位 | 不需要 | 单端口、PSK 认证，Surge 生态原生支持；v5 是 QUIC（TCP+UDP），且是 armv7l 上的唯一选择 |
+| Snell v4 / v5 / v6 | snell-server 4.1.1 / 5.0.1 / 6.0.0 | 随机高位 | 不需要 | 单端口、PSK 认证，Surge 生态原生支持；v4 是老版本（纯 TCP，obfs），v5 是 QUIC（TCP+UDP），v6 是 TCP + mode；armv7l 只有 v4/v5，且 v4/v5 只监听 IPv4 |
 | SS-Rust | ssserver | 随机高位 TCP + UDP | 仅 ShadowTLS 需要 | 默认 SS2022；ShadowTLS v3（strict）伪装可选、默认关闭，客户端需支持 v3（如 mihomo / Clash Meta） |
 | AnyTLS | sing-box | 随机高位 TCP | **必须**自签 / ACME / 已有 | 低特征 TLS 代理，Surge、Loon、sing-box 客户端均可使用 |
-| Mieru | mita | 随机高位 TCP | 不需要 | 全加密 + 可插拔流量混淆，无 TLS 也可抗主动探测；客户端仅官方 App / mihomo（v1.19.0+）/ Loon |
+| Mieru | mita | 随机高位 TCP | 不需要 | 全加密 + 可插拔流量混淆，无 TLS 也可抗主动探测；客户端：官方 App（≥ v3.31.0）/ mihomo（≥ v1.19.24）/ Loon 3.5.4+ |
 
 > **VLESS 的 XHTTP 传输。** 安装时询问一次（默认 TCP + Vision；非交互模式沿用既有选择）：
 > 选是则用 XHTTP，路径随机生成并写进状态库（形如 `/a1b2c3d4`），XHTTP 下不带 `flow`
@@ -50,7 +50,7 @@ sudo oc --link snell --format surge
 >
 > - **mihomo：** v1.19.22+ 才认 `network: xhttp`；片段里带 `xhttp-opts.path` 与 `mode: auto`。
 > - **Surge：** 行内用 `xhttp=true, xhttp-path=...`；Surge 的 VLESS 策略类型需要 iOS 6.0.0+ / Mac 6.12.0+。
-> - **Loon：** `transport=xhttp,path=...,alpn=h2`；REALITY 下 alpn 只能是 h2。
+> - **Loon：** 3.5.4 起支持 XHTTP（`transport=xhttp`、`xhttp-mode` 等），但 OneClick 目前跳过 Loon 的 XHTTP 节点；请暂用 mihomo 或 Surge。
 > - **sing-box：** 没有 xhttp 传输，`--format singbox` 会直接报错说明，而不是生成一份起不来的配置。
 >
 > 想换回 TCP + Vision：重装该协议并在提问时选 N（或 `--install vless_reality --transport tcp`）。
@@ -62,6 +62,7 @@ sudo oc --link snell --format surge
 > 跳过该加固，改用 `UMask=0077` + `RuntimeDirectoryMode=0700` 把 socket 收紧到只允许 root。
 > 分享用官方 `mierus://` 链接；它不带 `socks5Port`，全新设备直接导入会要求补本地端口，
 > 因此安装时另写一份可直接导入的客户端模板 `/etc/oneclick/mieru/client.json`。
+> 服务端 v3.41.0 起强制要求客户端发 user hint：mieru 客户端 ≤ v3.30.1、mihomo ≤ v1.19.23 连不上了。
 
 端口默认在 `20000-60000` 内随机选取（TCP 与 UDP 都确认空闲），重装保持原值；
 VLESS-Reality 例外：安装时询问是否用 443（Y，伪装最优），选 N 才用随机高位端口；
@@ -94,8 +95,9 @@ SS-Rust 固定使用 SS2022（`2022-blake3-aes-128-gcm`），安装时不再询�
 > 不支持的：`www.gnu.org`、`www.kernel.org`、`www.yahoo.co.jp` 没有 PQ 组，`www.swift.org` 无 ALPN。
 > 自己挑的话，Xray 的「最佳实践」是借用**同一 ASN** 的证书；装完可用 `xray tls ping <域名>`
 > 复核（会打印 TLS 版本、ALPN 和证书总长）。
-> - **sing-box：** 目前连不上（SagerNet/sing-box#4520，仍 open）。sing-box 片段仍按标准格式
->   输出，上游修复后即可用；现阶段请改用 Surge / Loon / mihomo。
+> - **sing-box：** 1.14.5 已修复（SagerNet/sing-box#4520）：1.14.5+ 会发送 X25519MLKEM768 密钥共享，
+>   能连 Xray ≥26.9.9 的 REALITY；1.14.4 及更早不行。片段仍按标准格式输出。注意 1.14.5+ 的
+>   ClientHello 涨到约 1.7 KB，部分 DPI 路径会丢包——把 `utls.fingerprint` 改成 `firefox` 是常见绕法。
 > - **Loon：** 尚未验证，请以你自己的版本实测为准。
 
 > AnyTLS 用 sing-box 而非 anytls-go：后者服务端的 TLS 是进程内生成的 1 小时临时证书（无 SAN），
@@ -155,11 +157,13 @@ Snell 是例外：`dl.nssurge.com` 不提供版本索引，`--upgrade snell` 需
 退回官方 `api.hy2.io` 更新接口；其 systemd unit 采用官方安装器同款沙箱
 （`NoNewPrivileges` + 受限能力集）——端口跳跃需要 `CAP_NET_ADMIN`。
 
-**Snell v5 与 v6。** 用 `--snell-version 5|6` 选择（或回答安装时的提问）。v6 是纯 TCP + `mode`；
-v5 是 **QUIC** 代理，需要 TCP 和 UDP 入站都放行，且是唯一提供 armv7l 构建的版本。
-两者配置键不同（`mode` vs `obfs`），切换时会重写配置，客户端输出跟随已装版本。
-注意 sing-box 的 snell outbound 支持 v4/v6 但**不支持 v5**——`--format singbox` 会直接报错说明，
-而不是生成一份起不来的配置；v5 请用 Surge / Clash。
+**Snell v4、v5 与 v6。** 用 `--snell-version 4|5|6` 选择（或回答安装时的提问）。v6 是纯 TCP + `mode`；
+v5 是 **QUIC** 代理，需要 TCP 和 UDP 入站都放行；v4 是老的纯 TCP 版本，用 `obfs`（http/tls）。
+三个版本都有 amd64/arm64/i386 构建，armv7l 只有 v4/v5。配置键不同（v6 用 `mode`，v4/v5 用 `obfs`），
+切换时会重写配置，客户端输出跟随已装版本。Loon 支持 Snell v4/v5（不支持 v6）；sing-box 的 snell
+outbound 支持 v4/v6 但**不支持 v5**——`--format singbox` 会直接报错说明，而不是生成一份起不来的
+配置；v5 请用 Surge 或 Loon。v4/v5 只监听 IPv4（它们的二进制不接受 `0.0.0.0:p,[::]:p` 写法），
+所以不给它们渲染 IPv6 节点。
 
 
 **Snell 的 DNS 解析偏好。** `dns-ip-preference` 控制 Snell 服务端解析目标域名时用哪个地址族，
@@ -206,9 +210,9 @@ IPv4 仍可连）；没有 IPv6 栈时自动退回 `0.0.0.0`。Hysteria2 默认�
 菜单「配置信息」只列出已安装的协议，选中后直接显示它的客户端写法。
 需要落文件时用 `oc --sub`，只生成节点片段，方便粘进你已有的配置，而不是替换整份配置：
 
-- `sub/oneclick-clash.yaml` — Clash / mihomo 节点项（粘到 `proxies:` 下；mihomo 仅支持 Snell v1–v5，v6 请用 Surge）
+- `sub/oneclick-clash.yaml` — Clash / mihomo 节点项（粘到 `proxies:` 下；mihomo 支持 Snell v1–v6）
 - `sub/oneclick-surge.conf` — Surge 节点行（粘到 `[Proxy]` 段；不含 Mieru：Surge 没有该协议。Surge 的 VLESS 策略类型需要 iOS 6.0.0+ / Mac 6.12.0+）
-- `sub/oneclick-loon.conf` — Loon 节点行（粘到 `[Proxy]` 段；不含 Snell：Loon 不支持 Snell。含 Mieru）
+- `sub/oneclick-loon.conf` — Loon 节点行（粘到 `[Proxy]` 段；含 Mieru 与 Snell v4/v5——Loon 3.5.4 起支持两者；不含 Snell v6）
 - `sub/oneclick-uri.txt` — 通用 URI 列表，可生成二维码
 - sing-box 默认不生成，需要时用 `oneclick --sub --format singbox`
 
@@ -220,13 +224,13 @@ oneclick --install <key> [--port N] [--domain D] [--sni S] [--cert-mode M] [--ye
 oneclick --install ss_rust [--method chacha20-ietf-poly1305]   老客户端兼容加密方式
 oneclick --install vless_reality --transport tcp|xhttp
                                                 选择 VLESS 传输方式（默认 tcp = TCP + Vision）
-oneclick --install snell --snell-version 5|6    选择 Snell 大版本
+oneclick --install snell --snell-version 4|5|6  选择 Snell 大版本
 oneclick --uninstall <key> [--yes]
 oneclick --regen <key>                          从状态库重写配置
 oneclick --upgrade <key|all> [--kernel-version X.Y.Z]
                                                 升级内核（备份 / 自检 / 失败回滚）
 oneclick --upgrade snell --kernel-version X.Y.Z snell 无版本接口，需显式指定
-oneclick --upgrade snell --snell-version 5|6    切换 Snell 大版本
+oneclick --upgrade snell --snell-version 4|5|6  切换 Snell 大版本
 oneclick --install snell --snell-dns PREF       Snell 的 DNS 解析偏好（default/prefer-ipv4/
                                                 prefer-ipv6/ipv4-only/ipv6-only）
 oneclick --link <key> [--format uri|clash|surge|loon|singbox|qr]

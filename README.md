@@ -41,10 +41,10 @@ sudo oc --link snell --format surge
 |---|---|---|---|---|
 | VLESS-Reality | xray-core | 443 by default (or random) | not needed | REALITY + x25519, strongest against active probing; good default. Carries either **TCP + Vision** or **XHTTP** (Xray ≥24.10.31). Xray ≥26.9.9 requires ML-KEM in the ClientHello — see the note below |
 | Hysteria2 | hysteria | random high UDP | self-signed / ACME / existing | QUIC, good on lossy links; salamander obfuscation and port hopping optional |
-| Snell v5 / v6 | snell-server 5.0.1 / 6.0.0 | random high | not needed | single port, PSK auth, native Surge support; v5 is QUIC (TCP+UDP) and the only option on armv7l |
+| Snell v4 / v5 / v6 | snell-server 4.1.1 / 5.0.1 / 6.0.0 | random high | not needed | single port, PSK auth, native Surge support; v4 is TCP-only legacy (obfs), v5 is QUIC (TCP+UDP), v6 is TCP with mode; v4/v5 are the armv7l options and listen on IPv4 only |
 | SS-Rust | ssserver | random high TCP + UDP | only for ShadowTLS | SS2022 by default; ShadowTLS v3 (strict) available as an opt-in disguise, off by default. Client must support v3 (e.g. mihomo / Clash Meta) |
 | AnyTLS | sing-box | random high TCP | **required**: self-signed / ACME / existing | low-fingerprint TLS proxy; works with Surge, Loon and sing-box clients |
-| Mieru | mita | random high TCP | not needed | fully encrypted, pluggable traffic obfuscation; resists active probing without TLS. Clients: official app / mihomo (v1.19.0+) / Loon |
+| Mieru | mita | random high TCP | not needed | fully encrypted, pluggable traffic obfuscation; resists active probing without TLS. Clients: official app (≥ v3.31.0) / mihomo (≥ v1.19.24) / Loon 3.5.4+ |
 
 > **VLESS XHTTP transport.** Asked once at install time (default TCP + Vision; non-interactive runs
 > keep the existing choice). Choosing it generates a random path (e.g. `/a1b2c3d4`), stores it in the
@@ -53,7 +53,7 @@ sudo oc --link snell --format surge
 >
 > - **mihomo:** needs v1.19.22+ to accept `network: xhttp`; the snippet carries `xhttp-opts.path` and `mode: auto`.
 > - **Surge:** `xhttp=true, xhttp-path=...` in the line; Surge's VLESS policy type needs iOS 6.0.0+ / Mac 6.12.0+.
-> - **Loon:** `transport=xhttp,path=...,alpn=h2`; under REALITY alpn can only be h2.
+> - **Loon:** XHTTP arrived in Loon 3.5.4 (`transport=xhttp`, `xhttp-mode`, …), but OneClick currently skips emitting a Loon XHTTP node; use mihomo or Surge for now.
 > - **sing-box:** has no xhttp transport at all — `--format singbox` reports that instead of emitting a node that cannot start.
 >
 > Back to TCP + Vision: reinstall and answer N, or `--install vless_reality --transport tcp`.
@@ -68,6 +68,8 @@ sudo oc --link snell --format surge
 > Sharing uses the official `mierus://` link; that link carries no `socks5Port`, so a fresh device
 > would be asked to fill in a local port — hence the installer also writes an importable client
 > template at `/etc/oneclick/mieru/client.json`.
+> Since mita v3.41.0 the server requires the client's user hint: official mieru clients ≤ v3.30.1 and
+> mihomo ≤ v1.19.23 can no longer connect.
 
 Ports are picked at random in `20000-60000` on install (verified free for both TCP and UDP), and keep
 their value on reinstall. VLESS-Reality is the exception: it asks whether to use 443 (Y, best for
@@ -85,8 +87,10 @@ server-side signal for client capability. For clients without SS2022, pass
 >   v1.19.31+; older versions ignore the field (and will fail against a ≥26.9.9 server).
 > - **Surge:** handles this automatically — per the official manual, servers running Xray 26.9.9 or
 >   later always receive the unmodified ClientHello. Nothing to configure.
-> - **sing-box:** still cannot connect (SagerNet/sing-box#4520, open). The sing-box snippet is still
->   emitted in the standard shape and will work once upstream fixes it; use Surge/Loon/mihomo for now.
+> - **sing-box:** fixed in 1.14.5 (SagerNet/sing-box#4520): 1.14.5+ sends the X25519MLKEM768 key
+>   share and connects to Xray ≥26.9.9; 1.14.4 and older cannot. The snippet is emitted in the
+>   standard shape either way. Note: since 1.14.5 the ClientHello grew to ~1.7 KB, and some DPI
+>   paths drop it — switching `utls.fingerprint` to `firefox` is the usual workaround.
 > - **Loon:** not verified either way — check on your own build.
 
 > **REALITY's masquerade target (`dest`).** The default is `www.debian.org`, for three reasons:
@@ -182,12 +186,15 @@ official `api.hy2.io` update API when the GitHub API is rate-limited. The Hyster
 carries the same sandbox as the official installer (`NoNewPrivileges`, bounded capabilities) — it
 needs `CAP_NET_ADMIN` for port hopping.
 
-**Snell v5 vs v6.** Pick with `--snell-version 5|6` (or answer the prompt). v6 is plain TCP with
-`mode`; v5 is a **QUIC** proxy that needs both TCP and UDP inbound open, and is the only version with
-an armv7l build. The two use different config keys (`mode` vs `obfs`), so the config is rewritten on
-switch, and client output follows the installed version. Note that sing-box's snell outbound supports
-v4/v6 but **not v5** — `--format singbox` fails with an explanation rather than emitting a config that
-will not start; use Surge/Clash for v5.
+**Snell v4, v5 and v6.** Pick with `--snell-version 4|5|6` (or answer the prompt). v6 is plain TCP
+with `mode`; v5 is a **QUIC** proxy that needs both TCP and UDP inbound open; v4 is the legacy
+TCP-only release with `obfs` (http/tls). All three have amd64/arm64/i386 builds; armv7l works on
+v4/v5 only. The config keys differ (`mode` for v6 vs `obfs` for v4/v5), so the config is rewritten on
+switch, and client output follows the installed version. Loon supports Snell v4/v5 (not v6);
+sing-box's snell outbound supports v4/v6 but **not v5** — `--format singbox` fails with an
+explanation rather than emitting a config that will not start; use Surge or Loon for v5. v4/v5
+listen on IPv4 only — their binary rejects the `0.0.0.0:p,[::]:p` form, so no IPv6 node is rendered
+for them.
 
 **Snell's DNS resolution preference.** `dns-ip-preference` decides which address family Snell's server
 uses when resolving target hostnames: `default` / `prefer-ipv4` / `prefer-ipv6` / `ipv4-only` /
@@ -241,9 +248,9 @@ The **Config info** menu lists only the protocols you have installed; pick one t
 and Loon node lines straight away. To write files instead, `oc --sub` renders node-only snippets for the installed protocols, so you can paste them into
 an existing config instead of replacing it.
 
-- `sub/oneclick-clash.yaml` — Clash / mihomo proxy entries (paste under `proxies:`; mihomo supports Snell v1–v5 only, use Surge for v6)
+- `sub/oneclick-clash.yaml` — Clash / mihomo proxy entries (paste under `proxies:`; mihomo supports Snell v1–v6)
 - `sub/oneclick-surge.conf` — Surge node lines (paste under `[Proxy]`; Mieru is omitted — Surge has no such protocol. Surge's VLESS policy type needs iOS 6.0.0+ / Mac 6.12.0+)
-- `sub/oneclick-loon.conf` — Loon node lines (paste under `[Proxy]`; Snell is omitted: Loon has no Snell support; Mieru is included)
+- `sub/oneclick-loon.conf` — Loon node lines (paste under `[Proxy]`; Mieru and Snell v4/v5 are included — Loon supports both since 3.5.4; Snell v6 is omitted)
 - `sub/oneclick-uri.txt` — plain URI list, also usable for QR codes
 - sing-box is not generated by default; use `oneclick --sub --format singbox` if you need it
 
@@ -253,7 +260,7 @@ an existing config instead of replacing it.
 oneclick                                        interactive menu
 oneclick --install <key> [--port N] [--domain D] [--sni S] [--cert-mode M] [--yes]
 oneclick --install ss_rust [--method chacha20-ietf-poly1305]   legacy-client cipher
-oneclick --install snell --snell-version 5|6    pick the Snell major version
+oneclick --install snell --snell-version 4|5|6  pick the Snell major version
 oneclick --uninstall <key> [--yes]
 oneclick --regen <key>                          rewrite config from the state store
 oneclick --upgrade <key|all> [--kernel-version X.Y.Z]
@@ -261,7 +268,7 @@ oneclick --upgrade <key|all> [--kernel-version X.Y.Z]
 oneclick --upgrade snell --kernel-version X.Y.Z snell has no version index; ask for one
 oneclick --install vless_reality --transport tcp|xhttp
                                                 pick the VLESS transport (default tcp = TCP + Vision)
-oneclick --upgrade snell --snell-version 5|6    switch the Snell major version
+oneclick --upgrade snell --snell-version 4|5|6  switch the Snell major version
 oneclick --install snell --snell-dns PREF       Snell DNS preference (default/prefer-ipv4/
                                                 prefer-ipv6/ipv4-only/ipv6-only)
 oneclick --link <key> [--format uri|clash|surge|loon|singbox|qr]

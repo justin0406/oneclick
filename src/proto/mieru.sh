@@ -10,14 +10,14 @@
 # ============================================================
 
 # mita 版本钉死（升级只改这一处；升级走 proto_mieru_upgrade）
-OC_MIERU_VER="${OC_MIERU_VER:-3.40.0}"
+OC_MIERU_VER="${OC_MIERU_VER:-3.41.0}"
 
 # 钉死版本的资产 SHA256（release 只提供 .sha256.txt 旁注文件，故代码内固定一份
 # 离线兜底；能取到 release API 的 digest 时以 API 为准）。
 # 注意：mita 只发布 amd64 / arm64 两种 linux 资产（无 armv7、无 i386）。
 declare -gA OC_MIERU_SHA256=(
-    [mita_3.40.0_linux_amd64.tar.gz]=635dc431d5847cbd9567ed525ea55cc924949785617c6a5396bdd694917342a7
-    [mita_3.40.0_linux_arm64.tar.gz]=98d349cc21ea4d4a79a31c25eabdd39af4a7f6f3cf9f7d7a0a3eebda9ab70d76
+    [mita_3.41.0_linux_amd64.tar.gz]=a6bc657c41135d576bb1d07cdfdcdf806c4185ee0256a0cff12c30adc384b2d5
+    [mita_3.41.0_linux_arm64.tar.gz]=3bf1de725a6375a39fe63295cbda96a82d34312deb057658012fab1fa2639300
 )
 
 # ---------- 内部辅助 ----------
