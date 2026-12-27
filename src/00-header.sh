@@ -45,6 +45,18 @@ OC_PORT_MAX="${OC_PORT_MAX:-60000}"
 # 自动更新：每次运行读取该地址的 OC_VERSION，比本地新则自动替换自身
 OC_UPDATE_URL="${OC_UPDATE_URL:-https://raw.githubusercontent.com/justin0406/oneclick/main/dist/oneclick.sh}"
 OC_NO_UPDATE="${OC_NO_UPDATE:-0}"
+# 自更新签名信任锚（OC-04）：dist/oneclick.sh.sig 是对 dist/oneclick.sh 原始字节的
+# Ed25519 签名（openssl pkeyutl -sign -rawin）。这里只内嵌公钥；私钥仅存于 GitHub
+# Actions 仓库 secret ONECLICK_SIGNING_KEY，绝不进仓库。密钥轮换见 README。
+OC_SIGNING_KEY_ID="oneclick-ed25519-20261227"
+# shellcheck disable=SC2329  # 由 99-menu.sh 自更新与 README 发布流程引用
+oc_signing_pubkey_pem() {
+    cat <<'OC_SIGNING_PUBKEY_EOF'
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAufLZg8FH4OInKEaLKCXlbf/s8BNeM19dFa68EZouyEk=
+-----END PUBLIC KEY-----
+OC_SIGNING_PUBKEY_EOF
+}
 
 OC_ARG_PORT=""
 OC_ARG_DOMAIN=""

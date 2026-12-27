@@ -44,7 +44,10 @@ os_family() {
 os_pkg_has() {
     case "$(os_family)" in
         debian) dpkg -s "$1" >/dev/null 2>&1 ;;
-        rhel)   rpm -q "$1" >/dev/null 2>&1 ;;
+        # RHEL 系最小镜像里 curl 由 curl-minimal 提供、coreutils 由 coreutils-single 提供：
+        # 只 `rpm -q curl` 会误判未安装，随后 `dnf install curl` 与 curl-minimal 冲突
+        # 导致依赖安装失败（Rocky Linux 9 容器冒烟实测）。用 --whatprovides 识别已满足的提供者。
+        rhel)   rpm -q "$1" >/dev/null 2>&1 || rpm -q --whatprovides "$1" >/dev/null 2>&1 ;;
         *)      return 1 ;;
     esac
 }
