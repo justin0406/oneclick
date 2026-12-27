@@ -141,12 +141,15 @@ shadowsocks-rust `.sha256`）→ GitHub release API 的逐资产 `digest`（不�
 有新版本就原子替换自身并立即重启为新版本。`--status`、`--sub`、`--link` 等非交互 CLI 调用不做检查，
 交互检查按 TTL（默认 24 小时，`OC_UPDATE_TTL`）限频，时间戳记在 `$OC_ROOT/.update_check`。
 任何失败（断网、镜像不可用、内容异常）都静默跳过，绝不阻塞菜单。
-下载的脚本会以 root 执行，所以自更新**默认只走官方直连**——不套用 `OC_GH_PROXY`——并且先比对随仓库发布的
-`dist/oneclick.sh.sha256`（由 `build.sh` 生成），取不到校验文件才退回结构哨兵。
-确实要让更新走镜像时设 `OC_UPDATE_MIRROR=1`，用 `--no-update` / `OC_NO_UPDATE=1` 关闭检查，
-或用 `OC_UPDATE_URL` 指向自己的副本。没有菜单项，也不写 cron。发布流水线如需独立信任锚，
-还应把 sha256 作为 GitHub Release 附件单独发布并签名（与仓库树分离）；签名校验（Ed25519/cosign）
-方案已定但尚未启用，因为需要密钥托管与可验证的发布流水线（见 `src/99-menu.sh` 中 `oc_self_update` 上方注释）。
+下载的脚本会以 root 执行，所以自更新是 **fail-closed** 的：默认只走官方直连（不套用 `OC_GH_PROXY`），
+必须同时通过 `<url>.sha256` 哈希比对和 `<url>.sig` 的 Ed25519 签名验签（内嵌公钥，`OC_SIGNING_KEY_ID=oneclick-ed25519-20261227`），
+再过结构哨兵后才原子替换；缺 SHA256/SIG、哈希不符、签名无效或系统没有 `openssl` 都会告警并放弃本次更新，
+绝不执行下载内容。确实要让更新走镜像时设 `OC_UPDATE_MIRROR=1`（`.sha256`/`.sig` 始终从官方 URL 取，不跟镜像走），
+用 `--no-update` / `OC_NO_UPDATE=1` 关闭检查，或用 `OC_UPDATE_URL` 指向自己的副本。没有菜单项，也不写 cron。
+签名发布：私钥只存 GitHub 仓库 secret `ONECLICK_SIGNING_KEY`，公钥内嵌在 `src/00-header.sh`；
+每次改动 `src/` 重建 `dist/oneclick.sh` 后必须用同一把私钥重签 `dist/oneclick.sh.sig`（Ed25519 签名确定性，
+CI 会校验已提交 `.sig` 与内嵌公钥逐字节一致），推送 `v*` tag 触发 `.github/workflows/release.yml`
+校验后发布 Release 附件 `oneclick.sh` / `oneclick.sh.sha256` / `oneclick.sh.sig`。
 
 **卸载即卸载。** 停止服务、取消开机自启、删除 unit 并 `daemon-reload`。
 卸载单个协议时内核二进制**默认保留**——它们可能被面板或其他脚本共用，悄悄删掉会让别人的服务起不来
@@ -268,7 +271,17 @@ oneclick --version | --help
 未定义函数扫描（只扫命令位，避免 jq 字段误报；扫描的函数名前缀是 `build.sh` 里显式登记的白名单，
 新增前缀未登记会让构建直接失败）、重复函数定义。产物先写入临时文件，四项检查
 全部通过后才原子替换 `dist/oneclick.sh`——构建失败不会留下半截或损坏的发布产物。
-改代码只改 `src/`，不要改 `dist/`。源级 shellcheck 使用 `.shellcheckrc` 只抑制两类结构性误报
+改代码只改 `src/`，不要改 `dist/`。
+
+发布签名（OC-04）：`./build.sh --strict` 后，用发布私钥生成签名并提交三者：
+`openssl pkeyutl -sign -rawin -inkey oneclick-signing-key.pem -in dist/oneclick.sh -out dist/oneclick.sh.sig`
+（`dist/oneclick.sh`、`dist/oneclick.sh.sha256`、`dist/oneclick.sh.sig`）。私钥绝不进仓库，
+只存于 GitHub secret `ONECLICK_SIGNING_KEY`；CI 的 build 作业用内嵌公钥验签，`v*` tag 的
+`.github/workflows/release.yml` 用 secret 重签并核对与已提交 `.sig` 一致后发布 Release 附件。
+轮换密钥：生成新的 Ed25519 密钥，更新 `ONECLICK_SIGNING_KEY` secret、`src/00-header.sh` 内嵌公钥与
+`OC_SIGNING_KEY_ID`，重建并重签 dist 后提交。
+
+源级 shellcheck 使用 `.shellcheckrc` 只抑制两类结构性误报
 （SC2148 片段无 shebang、SC2016 jq 单引号过滤器），跨文件全局变量在各文件内按行/按函数标注，
 源级检查保持零告警。
 
@@ -278,7 +291,8 @@ CI（`.github/workflows/build.yml`）在每次推送时执行同样的构建与�
 冒烟测试，检查 `dist/oneclick.sh` 与 `src/` 产物一致，对 `tools/` 下的辅助脚本做语法与 shellcheck
 检查，并校验 `README.md` 与 `README.zh-CN.md` 是否同步改动——**双向**检查，任一份单独改都会失败。
 工具链已钉死（shellcheck `v0.12.0` 与 bats-core `1.14.0` 下载后校验 SHA-256，`actions/checkout`
-钉 commit SHA），另有矩阵任务在 Debian 12、Debian 13、Ubuntu 22.04 容器（无 systemd）里跑冒烟：
+钉 commit SHA），另有矩阵任务在 Debian 12、Debian 13、Ubuntu 22.04、Rocky Linux 9（RHEL 系 dnf 路径）
+容器（无 systemd）里跑冒烟：
 `--version` / `--help`、`--status --format json`（假 `systemctl` 走真实 `main()`）以及全量纯函数
 bats 套件（入口 `tools/container-smoke.sh`）。
 

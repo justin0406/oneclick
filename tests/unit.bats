@@ -1313,8 +1313,16 @@ EOS
     local body; body="$(declare -f oc_self_update)"
     # 用 grep -F 断言：函数体里的 '(' / '\$' 会让 [[ == *...* ]] 的模式匹配失真
     grep -qF '.sha256' <<< "$body"     || { echo "缺 sha256 校验分支"; return 1; }
+    grep -qF '.sig' <<< "$body"        || { echo "缺签名校验分支"; return 1; }
+    grep -qF 'oc_self_update_sig_verify' <<< "$body" || { echo "未调用 Ed25519 验签"; return 1; }
     grep -qF 'OC_PROTOS=(' <<< "$body" || { echo "缺结构哨兵"; return 1; }
     grep -qF 'main "\$@"' <<< "$body"  || { echo "缺 main 哨兵"; return 1; }
+    # 不能有跳过验签的开关或回退到仅结构哨兵的路径
+    ! grep -qE 'OC_SKIP_SIG|OC_ALLOW_UNSIGNED|SKIP_VERIFY' <<< "$body" || { echo "存在跳过验签的后门"; return 1; }
+    # 验签函数本身 fail-closed：缺文件/缺 openssl/验签失败都返回非零
+    local verify; verify="$(declare -f oc_self_update_sig_verify)"
+    grep -qF 'command -v openssl' <<< "$verify" || { echo "验签未检查 openssl 可用性"; return 1; }
+    grep -qF 'pkeyutl -verify' <<< "$verify" || { echo "验签未调用 openssl pkeyutl -verify"; return 1; }
 }
 
 # ---------- acme.sh 安装不再 curl | sh ----------
@@ -1495,9 +1503,9 @@ write_db_vless() {
     jq -e '.users[0].name == "oneclick" and .users[0].password == "deadbeef"' "$f" >/dev/null || {
         echo "users 字段不对"; return 1; }
     jq -e '.mtu == 1400' "$f" >/dev/null || { echo "缺 mtu 默认值"; return 1; }
-    # 权限必须是 600，密码明文在文件里
-    local mode; mode="$(perl -e 'printf "%04o", (stat(shift))[2] & 07777' "$f")"
-    [ "$mode" = "0600" ] || { echo "配置文件权限是 $mode，应为 0600"; return 1; }
+    # 权限必须是 600，密码明文在文件里（GNU/BSD stat 双兼容，不依赖 perl，Rocky 最小镜像无 perl）
+    local mode; mode="$(stat -c '%a' "$f" 2>/dev/null || stat -f '%Lp' "$f")"
+    [ "$mode" = "600" ] || { echo "配置文件权限是 $mode，应为 600"; return 1; }
 }
 
 @test "mieru_sha_table_covers_pinned_version" {
@@ -3302,12 +3310,189 @@ EOS
     # action 必须钉 commit SHA（40 位十六进制），不能用可移动 tag
     grep -qE 'uses: actions/checkout@[0-9a-f]{40}' "$wf" || { echo "actions/checkout 未钉 SHA"; return 1; }
     ! grep -qE 'uses: actions/[a-z-]+@v[0-9]' "$wf" || { echo "仍有 action 按 tag 引用"; return 1; }
-    # 容器冒烟矩阵：Debian 12/13 + Ubuntu 22.04，跑 --version/--help/--status json + bats
-    grep -q 'debian:12' "$wf" && grep -q 'debian:13' "$wf" && grep -q 'ubuntu:22.04' "$wf" || { echo "缺容器冒烟镜像矩阵"; return 1; }
+    # 容器冒烟矩阵：Debian 12/13 + Ubuntu 22.04 + Rocky Linux 9（RHEL 系），跑 --version/--help/--status json + bats
+    grep -q 'debian:12' "$wf" && grep -q 'debian:13' "$wf" && grep -q 'ubuntu:22.04' "$wf" && grep -q 'rockylinux:9' "$wf" || { echo "缺容器冒烟镜像矩阵"; return 1; }
+    # 构建任务必须校验已提交 dist 的 Ed25519 签名
+    grep -q 'Verify dist signature' "$wf" || { echo "build.yml 缺 dist 签名校验步骤"; return 1; }
+    grep -q 'pkeyutl -verify' "$wf" || { echo "build.yml 未调用 openssl 验签"; return 1; }
     grep -q 'container-smoke.sh' "$wf" || { echo "workflow 未调用 container-smoke.sh"; return 1; }
     [ -f "$root/tools/container-smoke.sh" ] || { echo "缺 tools/container-smoke.sh"; return 1; }
     grep -q 'status --format json' "$root/tools/container-smoke.sh" || { echo "容器冒烟缺 --status --format json"; return 1; }
     # oc_self_install 的提示走 stderr，避免污染 --status --format json 的 stdout
     local body; body="$(declare -f oc_self_install)"
     grep -q '已安装命令.*>&2' <<< "$body" || { echo "oc_self_install 提示未走 stderr"; return 1; }
+}
+
+# ---------- OC-04 自更新 Ed25519 签名（fail-closed） ----------
+
+_oc_update_openssl3() {
+    command -v openssl >/dev/null 2>&1 || return 1
+    openssl genpkey -algorithm ED25519 -out "$BATS_TEST_TMPDIR/.oc-probe.key" >/dev/null 2>&1
+}
+
+_oc_update_sha256() {
+    (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | awk '{print $1}'
+}
+
+_oc_update_sign_fixture() {
+    local base="$1" key="$2" hex
+    hex="$(_oc_update_sha256 "$base/feed/oneclick.sh")"
+    printf '%s  oneclick.sh\n' "$hex" > "$base/feed/oneclick.sh.sha256"
+    openssl pkeyutl -sign -rawin -inkey "$key" -in "$base/feed/oneclick.sh" -out "$base/feed/oneclick.sh.sig"
+}
+
+_oc_update_fixture() {
+    local base="$BATS_TEST_TMPDIR/$1"
+    mkdir -p "$base/feed" "$base/bin" "$base/root"
+    openssl genpkey -algorithm ED25519 -out "$base/key.pem" >/dev/null 2>&1
+    openssl pkey -in "$base/key.pem" -pubout -out "$base/pub.pem" >/dev/null 2>&1
+    cat > "$base/feed/oneclick.sh" <<'EOS'
+#!/usr/bin/env bash
+OC_VERSION="99.0.0"
+OC_PROTOS=()
+oc_self_update() { :; }
+printf 'UPDATED\n'
+main() { :; }
+main "$@"
+EOS
+    _oc_update_sign_fixture "$base" "$base/key.pem"
+    cat > "$base/bin/curl" <<'EOC'
+#!/usr/bin/env bash
+out=""; url=""
+while (( $# )); do
+    case "$1" in
+        -o) out="$2"; shift 2 ;;
+        --proto|--proto-redir|--connect-timeout|--max-time) shift 2 ;;
+        -*) shift ;;
+        *) url="$1"; shift ;;
+    esac
+done
+case "$url" in
+    "$FAKE_BASE") src="$FAKE_FEED/oneclick.sh" ;;
+    "$FAKE_BASE.sha256") src="$FAKE_FEED/oneclick.sh.sha256" ;;
+    "$FAKE_BASE.sig") src="$FAKE_FEED/oneclick.sh.sig" ;;
+    *) exit 22 ;;
+esac
+[[ -f "$src" ]] || exit 22
+cp "$src" "$out"
+EOC
+    chmod +x "$base/bin/curl"
+    # 从 dist 剥掉 main 与版本守卫，作为可被自更新原子替换的临时脚本（BASH_SOURCE[0]）
+    awk 'BEGIN{del=0} {lines[NR]=$0} END{
+        for (i=NR; i>=1; i--) if (lines[i] ~ /^main "\$@"$/) { del=i; break }
+        for (i=1; i<=NR; i++) if (i != del) print lines[i]
+    }' "${BATS_TEST_DIRNAME}/../dist/oneclick.sh" > "$base/lib.sh"
+}
+
+_oc_run_self_update() {
+    local base="$1"
+    run env PATH="$base/bin:$PATH" FAKE_FEED="$base/feed" FAKE_BASE="https://example.test/dist/oneclick.sh" \
+        OC_TESTING=1 OC_TEST_ONLY_UPDATE_PUBKEY_FILE="$base/pub.pem" OC_UPDATE_FORCE=1 \
+        OC_UPDATE_URL="https://example.test/dist/oneclick.sh" OC_ROOT="$base/root" \
+        OC_NO_UPDATE=0 OC_JUST_UPDATED=0 OC_ENTRY="$base/root/bin/oneclick" \
+        bash -c 'source "$1"; oc_self_update' _ "$base/lib.sh"
+}
+
+@test "self_update_applies_signed_update_with_test_pubkey" {
+    _oc_update_openssl3 || skip "openssl 不支持 Ed25519"
+    _oc_update_fixture ok
+    local base="$BATS_TEST_TMPDIR/ok"
+    _oc_run_self_update "$base"
+    [ "$status" -eq 0 ] || { echo "自更新失败：$output"; return 1; }
+    [[ "$output" == *"UPDATED"* ]] || { echo "未执行新版本：$output"; return 1; }
+    grep -q '^OC_VERSION="99.0.0"$' "$base/lib.sh" || { echo "脚本未替换为已签名版本"; return 1; }
+}
+
+@test "self_update_rejects_hash_mismatch_without_executing" {
+    _oc_update_openssl3 || skip "openssl 不支持 Ed25519"
+    _oc_update_fixture badhash
+    local base="$BATS_TEST_TMPDIR/badhash"
+    printf '\n# tampered\n' >> "$base/feed/oneclick.sh"
+    local before; before="$(sha256sum "$base/lib.sh" 2>/dev/null || shasum -a 256 "$base/lib.sh")"
+    _oc_run_self_update "$base"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"SHA256 校验失败"* ]] || { echo "未报哈希校验失败：$output"; return 1; }
+    [ "$before" = "$(sha256sum "$base/lib.sh" 2>/dev/null || shasum -a 256 "$base/lib.sh")" ] || { echo "哈希不符仍替换了脚本"; return 1; }
+    [[ "$output" != *"UPDATED"* ]] || { echo "哈希不符却执行了新脚本"; return 1; }
+}
+
+@test "self_update_rejects_bad_signature_even_when_sha_matches" {
+    _oc_update_openssl3 || skip "openssl 不支持 Ed25519"
+    _oc_update_fixture badsig
+    local base="$BATS_TEST_TMPDIR/badsig"
+    printf '\n# tampered after signing\n' >> "$base/feed/oneclick.sh"
+    local hex; hex="$(_oc_update_sha256 "$base/feed/oneclick.sh")"
+    printf '%s  oneclick.sh\n' "$hex" > "$base/feed/oneclick.sh.sha256"
+    _oc_run_self_update "$base"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"签名校验失败"* ]] || { echo "未报签名校验失败：$output"; return 1; }
+    grep -q '^OC_VERSION="1\.' "$base/lib.sh" || { echo "签名无效仍替换了脚本"; return 1; }
+    [[ "$output" != *"UPDATED"* ]] || { echo "签名无效却执行了新脚本"; return 1; }
+}
+
+@test "self_update_rejects_missing_sig_or_sha256" {
+    _oc_update_openssl3 || skip "openssl 不支持 Ed25519"
+    _oc_update_fixture missing
+    local base="$BATS_TEST_TMPDIR/missing"
+    rm -f "$base/feed/oneclick.sh.sig"
+    _oc_run_self_update "$base"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"缺少签名文件"* ]] || { echo "缺签名未拒绝：$output"; return 1; }
+    # 重新生成签名，再删 sha256
+    _oc_update_sign_fixture "$base" "$base/key.pem"
+    rm -f "$base/feed/oneclick.sh.sha256"
+    _oc_run_self_update "$base"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"缺少校验文件"* ]] || { echo "缺 sha256 未拒绝：$output"; return 1; }
+    [[ "$output" != *"UPDATED"* ]] || { echo "缺校验文件却执行了新脚本"; return 1; }
+}
+
+@test "self_update_refuses_when_openssl_missing" {
+    _oc_update_openssl3 || skip "openssl 不支持 Ed25519"
+    _oc_update_fixture noossl
+    local base="$BATS_TEST_TMPDIR/noossl" bash_bin c
+    bash_bin="$(command -v bash)"
+    mkdir -p "$base/restr"
+    # 受限 PATH：只放自更新前几步需要的命令，故意不放 openssl
+    for c in env mktemp sed head bash rm cp; do
+        ln -s "$(command -v "$c")" "$base/restr/$c"
+    done
+    cp "$base/bin/curl" "$base/restr/curl"
+    [ ! -e "$base/restr/openssl" ] || { echo "测试环境错误：受限 PATH 含 openssl"; return 1; }
+    run env PATH="$base/restr" FAKE_FEED="$base/feed" FAKE_BASE="https://example.test/dist/oneclick.sh" \
+        OC_TESTING=1 OC_TEST_ONLY_UPDATE_PUBKEY_FILE="$base/pub.pem" OC_UPDATE_FORCE=1 \
+        OC_UPDATE_URL="https://example.test/dist/oneclick.sh" OC_ROOT="$base/root" \
+        OC_NO_UPDATE=0 OC_JUST_UPDATED=0 OC_ENTRY="$base/root/bin/oneclick" \
+        "$bash_bin" -c 'source "$1"; oc_self_update' _ "$base/lib.sh"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"openssl"* ]] || { echo "缺 openssl 未给出告警：$output"; return 1; }
+    [[ "$output" != *"UPDATED"* ]] || { echo "缺 openssl 却执行了新脚本"; return 1; }
+}
+
+@test "dist_sig_sidecar_verifies_with_embedded_pubkey" {
+    local dist="${BATS_TEST_DIRNAME}/../dist"
+    [ "$(wc -c < "$dist/oneclick.sh.sig" | tr -d ' ')" = "64" ] || { echo "缺少 64 字节 dist/oneclick.sh.sig"; return 1; }
+    _oc_update_openssl3 || skip "openssl 不支持 Ed25519"
+    local pub="$BATS_TEST_TMPDIR/embedded-pub.pem"
+    awk '/^-----BEGIN PUBLIC KEY-----$/{on=1} on{print} /^-----END PUBLIC KEY-----$/{exit}' \
+        "${BATS_TEST_DIRNAME}/../src/00-header.sh" > "$pub"
+    [ -s "$pub" ] || { echo "src/00-header.sh 缺内嵌公钥"; return 1; }
+    run openssl pkeyutl -verify -pubin -inkey "$pub" -rawin -in "$dist/oneclick.sh" -sigfile "$dist/oneclick.sh.sig"
+    [ "$status" -eq 0 ] || { echo "dist 签名与内嵌公钥不匹配：$output"; return 1; }
+    # 篡改一个字节后验签必须失败
+    cp "$dist/oneclick.sh" "$BATS_TEST_TMPDIR/tampered.sh"
+    printf '\n# x\n' >> "$BATS_TEST_TMPDIR/tampered.sh"
+    run openssl pkeyutl -verify -pubin -inkey "$pub" -rawin -in "$BATS_TEST_TMPDIR/tampered.sh" -sigfile "$dist/oneclick.sh.sig"
+    [ "$status" -ne 0 ] || { echo "篡改后的脚本仍验签通过"; return 1; }
+}
+
+@test "release_workflow_pins_actions_and_requires_signing_secret" {
+    local wf="${BATS_TEST_DIRNAME}/../.github/workflows/release.yml"
+    [ -f "$wf" ] || { echo "缺 release.yml"; return 1; }
+    grep -qE 'uses: actions/checkout@[0-9a-f]{40}' "$wf" || { echo "release.yml 未钉 actions/checkout SHA"; return 1; }
+    ! grep -qE 'uses: actions/[a-z-]+@v[0-9]' "$wf" || { echo "release.yml 仍有 tag 引用"; return 1; }
+    grep -q 'secrets.ONECLICK_SIGNING_KEY' "$wf" || { echo "release.yml 未读取签名 secret"; return 1; }
+    grep -q 'oneclick.sh.sig' "$wf" || { echo "release.yml 未发布签名附件"; return 1; }
+    grep -q 'v\*' "$wf" || { echo "release.yml 缺 v* tag 触发"; return 1; }
+    grep -q 'permissions:' "$wf" && grep -q 'contents: write' "$wf" || { echo "release.yml 缺最小 contents: write"; return 1; }
 }

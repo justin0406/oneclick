@@ -647,14 +647,19 @@ oc_update_stamp() {
 # （raw 不可达时每次白等最多 8s）。交互路径按 TTL（默认 24h，OC_UPDATE_TTL）限频。
 # OC_UPDATE_FORCE=1 可强制立即检查（测试/排障用）。
 #
-# OC-04 未完成项（独立信任锚 / 签名校验，故意不落半成品）：
-#   现状：<url>.sha256 与脚本同源（raw 可同时被换），结构哨兵只是防截断，均非独立信任锚。
-#   计划：发布流水线把 dist/oneclick.sh 与 .sha256 作为 GitHub Release 附件上传并签名
-#         （cosign sign-blob 或 minisign -S，Ed25519）；脚本内嵌公钥常量，这里下载附件与
-#         .sig 后先用 openssl pkeyutl -verify -rawin（或已安装的 cosign/minisign）验签，
-#         通过后才 chmod/exec；验签失败直接拒绝更新。
-#   未启用原因：私钥不能进仓库，且本机无法完成「真实 Release 签名 → 下载 → 验签」闭环验证；
-#         贸然加入未经验证的验签分支会让所有用户的自更新被锁死。待发布流水线与密钥托管落地后做。
+# OC-04 完整性门（fail-closed）：下载的脚本会以 root exec，必须同时满足
+#   1) 内嵌 OC_VERSION 比本地新；2) `$url.sha256` 校验匹配；3) `$url.sig` 对脚本原始
+#   字节的 Ed25519 签名用内嵌公钥（oc_signing_pubkey_pem）验签通过；4) 结构哨兵完整。
+# 缺失 SHA256/SIG、哈希不符、签名无效或系统没有 openssl 时告警并放弃本次更新，
+# 绝不执行下载内容；没有“仅结构哨兵”的降级路径，也没有跳过验签的开关。
+# 测试通过 OC_TESTING=1 + OC_TEST_ONLY_UPDATE_PUBKEY_FILE 用临时公钥，生产不读该变量。
+oc_self_update_sig_verify() {
+    local file="$1" sig="$2" pub="$3"
+    [[ -s "$file" && -s "$sig" && -s "$pub" ]] || return 1
+    command -v openssl >/dev/null 2>&1 || return 1
+    openssl pkeyutl -verify -pubin -inkey "$pub" -rawin -in "$file" -sigfile "$sig" >/dev/null 2>&1
+}
+
 oc_self_update() {
     [[ "${OC_JUST_UPDATED:-0}" == "1" ]] && return 0
     [[ "${OC_NO_UPDATE:-0}" == "1" ]] && return 0
@@ -665,15 +670,21 @@ oc_self_update() {
         oc_update_check_due "$now" || return 0
         oc_update_stamp "$now"
     fi
-    local url="${OC_UPDATE_URL:-}" tmp ver src target dir newf
+    local url="${OC_UPDATE_URL:-}" tmpd tmp ver src target dir newf
+    local sha_file sig_file pub_file want_sha got_sha
     local -a urls=()
     [[ -n "$url" ]] || return 0
     command -v curl >/dev/null 2>&1 || return 0
-    tmp="$(mktemp 2>/dev/null)" || return 0
+    tmpd="$(mktemp -d 2>/dev/null)" || return 0
+    tmp="$tmpd/oneclick.sh"
+    sha_file="$tmpd/oneclick.sh.sha256"
+    sig_file="$tmpd/oneclick.sh.sig"
+    pub_file="$tmpd/signing-pub.pem"
     urls=("$url")
     # 自更新下载的是要 exec 成 root 的 shell 脚本，默认只认官方直连。
     # 用户为装内核设的 gh_proxy 不应把 root 代码执行权交给第三方镜像——
-    # 需要走镜像时显式设 OC_UPDATE_MIRROR=1。
+    # 需要走镜像时显式设 OC_UPDATE_MIRROR=1。校验文件（.sha256/.sig）始终从
+    # 官方 $url 取，绝不跟着镜像走。
     if [[ "${OC_UPDATE_MIRROR:-0}" == "1" ]]; then
         local m; m="$(dl_mirror_url "$url")"
         [[ -n "$m" && "$m" != "$url" ]] && urls+=("$m")
@@ -687,38 +698,57 @@ oc_self_update() {
             ok=1; break
         fi
     done
-    ((ok)) || { rm -f "$tmp"; return 0; }
+    ((ok)) || { rm -rf "$tmpd"; return 0; }
     ver="$(sed -n 's/^OC_VERSION="\([0-9][0-9.]*\)"$/\1/p' "$tmp" | head -1)"
     if [[ -z "$ver" ]] || ! oc_version_gt "$ver" "$OC_VERSION"; then
-        rm -f "$tmp"; return 0
+        rm -rf "$tmpd"; return 0
     fi
-    bash -n "$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
-    # 完整性校验：这个文件会被 chmod 755 后以 root exec，光靠 bash -n 只挡住语法
-    # 错误，挡不住"内容被替换成另一个语法合法的脚本"。
-    #   1) 仓库若发布了 <url>.sha256 就严格比对（发布流程加上后自动生效）
-    #   2) 没有校验文件时做结构哨兵：必须是完整拼装产物且带自更新函数本体
-    local want_sha="" got_sha="" sha_body=""
-    sha_body="$(curl -fsSL "${cproto[@]}" --connect-timeout 3 --max-time 8 "$url.sha256" 2>/dev/null || true)"
-    want_sha="$(printf '%s\n' "$sha_body" | awk 'NF {print $1; exit}')"
-    if [[ -n "$want_sha" ]]; then
-        if [[ ! "$want_sha" =~ ^[0-9a-fA-F]{64}$ ]]; then
-            oc_warn "自更新校验文件格式异常，已放弃本次更新"
-            rm -f "$tmp"; return 0
+    bash -n "$tmp" 2>/dev/null || { rm -rf "$tmpd"; return 0; }
+    # 完整性校验（fail-closed）：哈希与 Ed25519 签名缺一不可，验签依赖 openssl。
+    if ! command -v openssl >/dev/null 2>&1; then
+        oc_warn "自更新需要 openssl 校验签名，但系统未找到 openssl，已放弃本次更新"
+        rm -rf "$tmpd"; return 0
+    fi
+    if ! curl -fsSL "${cproto[@]}" --connect-timeout 3 --max-time 8 -o "$sha_file" "$url.sha256" 2>/dev/null \
+        || [[ ! -s "$sha_file" ]]; then
+        oc_warn "自更新缺少校验文件（$url.sha256），已放弃本次更新"
+        rm -rf "$tmpd"; return 0
+    fi
+    want_sha="$(awk 'NF {print $1; exit}' "$sha_file" 2>/dev/null)"
+    if [[ ! "$want_sha" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        oc_warn "自更新 SHA256 校验文件格式异常，已放弃本次更新"
+        rm -rf "$tmpd"; return 0
+    fi
+    got_sha="$( (sha256sum "$tmp" 2>/dev/null || shasum -a 256 "$tmp" 2>/dev/null) | awk '{print $1}')"
+    if [[ "${got_sha,,}" != "${want_sha,,}" ]]; then
+        oc_warn "自更新 SHA256 校验失败（哈希不符），已放弃本次更新"
+        rm -rf "$tmpd"; return 0
+    fi
+    if ! curl -fsSL "${cproto[@]}" --connect-timeout 3 --max-time 8 -o "$sig_file" "$url.sig" 2>/dev/null \
+        || [[ ! -s "$sig_file" ]]; then
+        oc_warn "自更新缺少签名文件（$url.sig），已放弃本次更新"
+        rm -rf "$tmpd"; return 0
+    fi
+    if [[ "${OC_TESTING:-0}" == "1" && -n "${OC_TEST_ONLY_UPDATE_PUBKEY_FILE:-}" ]]; then
+        # 仅测试：用临时公钥文件验证测试签名；生产环境永不读该变量，固定用内嵌公钥。
+        if [[ ! -s "$OC_TEST_ONLY_UPDATE_PUBKEY_FILE" ]]; then
+            oc_warn "自更新测试公钥文件不可读，已放弃本次更新"
+            rm -rf "$tmpd"; return 0
         fi
-        got_sha="$( (sha256sum "$tmp" 2>/dev/null || shasum -a 256 "$tmp" 2>/dev/null) | awk '{print $1}')"
-        if [[ "${got_sha,,}" != "${want_sha,,}" ]]; then
-            oc_warn "自更新校验失败（哈希不符），已放弃本次更新"
-            rm -f "$tmp"; return 0
-        fi
+        cat "$OC_TEST_ONLY_UPDATE_PUBKEY_FILE" > "$pub_file"
     else
-        # 哨兵：产物必须以 OC_VERSION 声明开头段落、含协议注册表、含 99-menu 的
-        # main 调用；缺任何一项说明下载被截断或被换成了别的东西。
-        if ! grep -q '^OC_PROTOS=(' "$tmp" 2>/dev/null \
-            || ! grep -q '^main "\$@"$' "$tmp" 2>/dev/null \
-            || ! grep -q '^oc_self_update()' "$tmp" 2>/dev/null; then
-            oc_warn "自更新内容结构异常（缺少脚本标志段），已放弃本次更新"
-            rm -f "$tmp"; return 0
-        fi
+        oc_signing_pubkey_pem > "$pub_file"
+    fi
+    if ! oc_self_update_sig_verify "$tmp" "$sig_file" "$pub_file"; then
+        oc_warn "自更新签名校验失败（key ${OC_SIGNING_KEY_ID:-unknown}），已放弃本次更新"
+        rm -rf "$tmpd"; return 0
+    fi
+    # 哈希与签名都通过后再做结构哨兵（防完整产物缺段），不再作为降级替代。
+    if ! grep -q '^OC_PROTOS=(' "$tmp" 2>/dev/null \
+        || ! grep -q '^main "\$@"$' "$tmp" 2>/dev/null \
+        || ! grep -q '^oc_self_update()' "$tmp" 2>/dev/null; then
+        oc_warn "自更新内容结构异常（缺少脚本标志段），已放弃本次更新"
+        rm -rf "$tmpd"; return 0
     fi
     # 目标：优先当前脚本文件；bash <(curl) 这类管道运行退回命令入口
     target=""
@@ -736,7 +766,8 @@ oc_self_update() {
     if cp "$tmp" "$newf" 2>/dev/null && chmod 755 "$newf" && mv -f "$newf" "$target" 2>/dev/null; then
         [[ "$target" == "$OC_ENTRY" ]] && ln -sf oneclick "$dir/oc" 2>/dev/null
         oc_ok "发现新版本 v$ver，已自动更新"
-        rm -f "$newf" "$tmp"
+        rm -f "$newf"
+        rm -rf "$tmpd"
         # 直接用新版本重启当前进程；OC_JUST_UPDATED 防止重复检查形成环路
         if [[ -x "$target" ]]; then
             OC_JUST_UPDATED=1
@@ -745,7 +776,8 @@ oc_self_update() {
         fi
         return 0
     fi
-    rm -f "$newf" "$tmp"
+    rm -f "$newf"
+    rm -rf "$tmpd"
 }
 
 # 内核版本一览 + 升级入口

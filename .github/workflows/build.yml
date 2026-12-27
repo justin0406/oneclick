@@ -93,6 +93,19 @@ jobs:
           ( cd dist && sha256sum -c oneclick.sh.sha256 )
           echo "✓ dist 与 src 同步"
 
+      # OC-04：自更新是 root 执行下载脚本，committed 的 Ed25519 签名必须与内嵌公钥匹配。
+      # 改了 src 重建 dist 却没重新签名（或提交了损坏的 .sig）在这里直接红。
+      - name: Verify dist signature
+        run: |
+          set -euo pipefail
+          pub="$RUNNER_TEMP/oneclick-embedded-pub.pem"
+          awk '/^-----BEGIN PUBLIC KEY-----$/{on=1} on{print} /^-----END PUBLIC KEY-----$/{exit}' src/00-header.sh > "$pub"
+          [[ -s "$pub" ]] || { echo "::error::src/00-header.sh 缺少内嵌签名公钥"; exit 1; }
+          [[ -s dist/oneclick.sh.sig ]] || { echo "::error::缺少 dist/oneclick.sh.sig（请用发布私钥签名并提交）"; exit 1; }
+          [[ "$(wc -c < dist/oneclick.sh.sig | tr -d ' ')" = "64" ]] || { echo "::error::dist/oneclick.sh.sig 不是 64 字节 Ed25519 签名"; exit 1; }
+          openssl pkeyutl -verify -pubin -inkey "$pub" -rawin -in dist/oneclick.sh -sigfile dist/oneclick.sh.sig
+          echo "✓ dist 签名验证通过"
+
       - name: Unit tests
         run: bats tests/unit.bats
 
@@ -131,16 +144,17 @@ jobs:
           test "$(bash dist/oneclick.sh --version)" = "oneclick $(sed -n 's/^OC_VERSION="\([0-9.]*\)"$/\1/p' src/00-header.sh)"
           echo "✓ 冒烟测试通过"
 
-  # 容器冒烟（OC-19）：在没有 systemd 的 Debian 12 / 13、Ubuntu 22.04 里验证
-  # --version/--help、--status --format json（假 systemctl 走真实 main）与纯函数测试
-  # （bats 全量 unit.bats，全部是 mock/纯函数，不需要 root 特权或网络）。
+  # 容器冒烟（OC-19）：在没有 systemd 的 Debian 12 / 13、Ubuntu 22.04 与
+  # Rocky Linux 9（RHEL 系 dnf 路径）里验证 --version/--help、
+  # --status --format json（假 systemctl 走真实 main）与全量纯函数测试
+  # （bats unit.bats，全部是 mock/纯函数，不需要 root 特权或网络）。
   smoke:
     runs-on: ubuntu-latest
     needs: build
     strategy:
       fail-fast: false
       matrix:
-        image: ["debian:12", "debian:13", "ubuntu:22.04"]
+        image: ["debian:12", "debian:13", "ubuntu:22.04", "rockylinux:9"]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
@@ -162,10 +176,17 @@ jobs:
             "${{ matrix.image }}" \
             bash -c '
               set -euo pipefail
-              export DEBIAN_FRONTEND=noninteractive
-              apt-get update -qq
-              apt-get install -y -qq --no-install-recommends \
-                bash ca-certificates coreutils curl gzip jq openssl tar unzip iproute2 >/dev/null
+              if command -v apt-get >/dev/null 2>&1; then
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get update -qq
+                apt-get install -y -qq --no-install-recommends \
+                  bash ca-certificates coreutils curl gzip jq openssl tar unzip iproute2 >/dev/null
+              else
+                # Rocky/RHEL 最小镜像自带 curl-minimal / coreutils-single（提供 curl/coreutils，
+                # 与完整包冲突），不要再安装 curl/coreutils；os_pkg_has 已能识别提供者。
+                dnf install -y -q --setopt=install_weak_deps=False \
+                  bash ca-certificates diffutils findutils gzip iproute jq openssl tar unzip >/dev/null
+              fi
               bash /src/tools/container-smoke.sh
               /opt/bats-core/bin/bats tests/unit.bats
             '

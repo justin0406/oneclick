@@ -1,0 +1,147 @@
+name: release
+
+# OC-04：v* tag（或手动 workflow_dispatch 指定已有 tag）触发发布：
+#   ./build.sh --strict → 验证 tag 与 OC_VERSION 一致/产物已提交 → bats →
+#   校验已提交 .sig → 用仓库 secret ONECLICK_SIGNING_KEY 重新签名并验签 →
+#   发布 GitHub Release（附件 oneclick.sh / .sha256 / .sig）。
+# 私钥永不出现在仓库或日志里；只有本 workflow 的 release job 能读 secret 且 contents: write。
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to sign and publish (e.g. v1.0.8)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  SHELLCHECK_VERSION: "v0.12.0"
+  SHELLCHECK_SHA256: "28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754"
+  BATS_VERSION: "1.14.0"
+  BATS_SHA256: "bb537b70b15b732f6d8827dd6578e3d8ce166636ce1f18ea9a074184fcce9177"
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          fetch-depth: 0
+
+      - name: Validate release tag
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::invalid release tag: $RELEASE_TAG"; exit 1; }
+          want="v$(sed -n 's/^OC_VERSION="\([0-9.]*\)"$/\1/p' src/00-header.sh | head -1)"
+          [[ "$RELEASE_TAG" == "$want" ]] || { echo "::error::tag $RELEASE_TAG does not match OC_VERSION ($want) in src/00-header.sh"; exit 1; }
+          git rev-parse -q --verify "refs/tags/$RELEASE_TAG" >/dev/null || { echo "::error::tag $RELEASE_TAG does not exist"; exit 1; }
+          head_sha="$(git rev-parse HEAD)"
+          tag_sha="$(git rev-list -n1 "refs/tags/$RELEASE_TAG")"
+          [[ "$head_sha" == "$tag_sha" ]] || { echo "::error::checked out $head_sha != tag $RELEASE_TAG ($tag_sha)"; exit 1; }
+          echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
+          echo "✓ tag $RELEASE_TAG matches OC_VERSION $want"
+
+      - name: Install pinned shellcheck + bats-core
+        run: |
+          set -euo pipefail
+          tool="$RUNNER_TEMP/toolchain"
+          mkdir -p "$tool/bin"
+          curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" -o "$tool/shellcheck.tar.xz"
+          echo "${SHELLCHECK_SHA256}  $tool/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf "$tool/shellcheck.tar.xz" -C "$tool"
+          install -m 755 "$tool/shellcheck-${SHELLCHECK_VERSION}/shellcheck" "$tool/bin/shellcheck"
+          curl -fsSL "https://github.com/bats-core/bats-core/archive/refs/tags/v${BATS_VERSION}.tar.gz" -o "$tool/bats.tar.gz"
+          echo "${BATS_SHA256}  $tool/bats.tar.gz" | sha256sum -c -
+          tar -xzf "$tool/bats.tar.gz" -C "$tool"
+          echo "$tool/bin" >> "$GITHUB_PATH"
+          echo "$tool/bats-core-${BATS_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Assert toolchain versions
+        run: |
+          set -euo pipefail
+          grep -q "version: ${SHELLCHECK_VERSION#v}" <<< "$(shellcheck --version)"
+          [ "$(bats --version)" = "Bats ${BATS_VERSION}" ]
+          echo "✓ shellcheck ${SHELLCHECK_VERSION} / bats-core ${BATS_VERSION}"
+
+      - name: Build and verify committed dist
+        run: |
+          set -euo pipefail
+          ./build.sh --strict
+          git diff --exit-code -- dist/oneclick.sh dist/oneclick.sh.sha256
+          ( cd dist && sha256sum -c oneclick.sh.sha256 )
+          echo "✓ dist matches src and committed checksum"
+
+      - name: Unit tests
+        run: bats tests/unit.bats
+
+      - name: Extract embedded public key and verify committed signature
+        run: |
+          set -euo pipefail
+          rel="$RUNNER_TEMP/release"
+          mkdir -p "$rel"
+          awk '/^-----BEGIN PUBLIC KEY-----$/{on=1} on{print} /^-----END PUBLIC KEY-----$/{exit}' src/00-header.sh > "$rel/embedded-pub.pem"
+          [[ -s "$rel/embedded-pub.pem" ]] || { echo "::error::embedded public key missing in src/00-header.sh"; exit 1; }
+          [[ -s dist/oneclick.sh.sig ]] || { echo "::error::committed dist/oneclick.sh.sig missing"; exit 1; }
+          [[ "$(wc -c < dist/oneclick.sh.sig | tr -d ' ')" = "64" ]] || { echo "::error::dist/oneclick.sh.sig is not a 64-byte Ed25519 signature"; exit 1; }
+          openssl pkeyutl -verify -pubin -inkey "$rel/embedded-pub.pem" -rawin -in dist/oneclick.sh -sigfile dist/oneclick.sh.sig
+          echo "✓ committed dist/oneclick.sh.sig verifies with embedded public key"
+
+      - name: Sign with ONECLICK_SIGNING_KEY and verify
+        env:
+          ONECLICK_SIGNING_KEY: ${{ secrets.ONECLICK_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          rel="$RUNNER_TEMP/release"
+          key="$rel/signing-key.pem"
+          [[ -n "$ONECLICK_SIGNING_KEY" ]] || { echo "::error::repository secret ONECLICK_SIGNING_KEY is not set"; exit 1; }
+          ( umask 077; printf '%s\n' "$ONECLICK_SIGNING_KEY" > "$key" )
+          openssl pkey -in "$key" -pubout -out "$rel/secret-pub.pem"
+          openssl pkey -pubin -in "$rel/secret-pub.pem" -outform DER > "$rel/secret-pub.der"
+          openssl pkey -pubin -in "$rel/embedded-pub.pem" -outform DER > "$rel/embedded-pub.der"
+          if ! cmp -s "$rel/secret-pub.der" "$rel/embedded-pub.der"; then
+            rm -f "$key"
+            echo "::error::ONECLICK_SIGNING_KEY public key does not match the embedded key in src/00-header.sh"
+            exit 1
+          fi
+          openssl pkeyutl -sign -rawin -inkey "$key" -in dist/oneclick.sh -out "$rel/oneclick.sh.sig"
+          rm -f "$key"
+          # Ed25519 签名是确定性的：CI 用 secret 重签必须与已提交 .sig 逐字节一致。
+          if ! cmp -s "$rel/oneclick.sh.sig" dist/oneclick.sh.sig; then
+            echo "::error::committed dist/oneclick.sh.sig differs from signature produced by ONECLICK_SIGNING_KEY"
+            exit 1
+          fi
+          [[ "$(wc -c < "$rel/oneclick.sh.sig" | tr -d ' ')" = "64" ]] || { echo "::error::generated signature is not 64 bytes"; exit 1; }
+          openssl pkeyutl -verify -pubin -inkey "$rel/embedded-pub.pem" -rawin -in dist/oneclick.sh -sigfile "$rel/oneclick.sh.sig"
+          cp "$rel/oneclick.sh.sig" dist/oneclick.sh.sig
+          echo "✓ signature generated and verified with embedded public key"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          key_id="$(sed -n 's/^OC_SIGNING_KEY_ID="\([^"]*\)"$/\1/p' src/00-header.sh | head -1)"
+          notes="Signed OneClick release ${tag} (Ed25519 key ${key_id}). Assets: oneclick.sh, oneclick.sh.sha256, oneclick.sh.sig."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/oneclick.sh dist/oneclick.sh.sha256 dist/oneclick.sh.sig --clobber
+          else
+            gh release create "$tag" dist/oneclick.sh dist/oneclick.sh.sha256 dist/oneclick.sh.sig \
+              --verify-tag --title "OneClick ${tag}" --notes "$notes"
+          fi
+          echo "✓ published release $tag"
