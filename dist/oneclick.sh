@@ -2503,14 +2503,23 @@ EOF
             printf '%s\n' "$line"
         done
         cat <<EOF
-# 通用加固：五个内核都不需要写家目录/系统目录、加载内核模块或提权。
-# hysteria 的 CAP_NET_ADMIN 走 netlink 管 nft 规则，不受 ProtectKernelTunables 影响。
+# 通用加固：六个内核都不需要写家目录/系统目录、加载内核模块、提权，也不需要
+# 设备节点/改时钟/改 cgroup/读内核日志/实时调度。hysteria 的 CAP_NET_ADMIN 走 netlink
+# 管 nft 规则，不受 ProtectKernelTunables/ProtectControlGroups 影响。
+# 深度加固（ProtectSystem=strict、RestrictAddressFamilies 等）尚未在真机逐协议验证，
+# 不在这里全局启用；逐协议验证清单见本文件末尾注释（OC §4.8）。
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 RestrictSUIDSGID=true
+PrivateDevices=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectHostname=true
+RestrictRealtime=true
 EOF
         for line in "$@"; do
             printf '%s\n' "$line"
@@ -2595,6 +2604,30 @@ svc_bin_referenced() {
     return 1
 }
 
+
+# ===========================================================================
+# systemd 深度加固逐协议验证清单（OC §4.8，未在真机验证前不启用）
+# ===========================================================================
+# 规则：以下强加固项必须在 Debian 12 / Debian 13 / Ubuntu 22.04 / RHEL 9 上逐协议
+# 实测「安装 → 重启 → 客户端连通 → 升级回滚 → 卸载清理」全过后才能进 svc_create：
+#   1) ProtectSystem=strict（+ 需要的 ReadWritePaths=）
+#   2) RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX（+ 协议特例）
+#   3) PrivateUsers=true / MemoryDenyWriteExecute=true / SystemCallFilter=@system-service
+#   4) 非 root 动态用户（DynamicUser=yes / 专用用户）+ AmbientCapabilities=CAP_NET_BIND_SERVICE
+# 逐协议已知边界（实测前不要改）：
+#   - vless_reality（xray）：不写盘；需读 /etc/oneclick 证书/配置与 /etc/resolv.conf。
+#     候选：ProtectSystem=strict、RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX。
+#   - hysteria2（hysteria）：端口跳跃用 CAP_NET_ADMIN 经 netlink 管 nft 规则，
+#     RestrictAddressFamilies 必须含 AF_NETLINK；候选：ProtectSystem=strict（若需写
+#     nft 状态则配 ReadWritePaths）；验证 nft 表创建/清理与 masquerade HTTPS。
+#   - snell（snell-server）：不写盘；v4/v5 仅 IPv4 监听、v6 双栈，验证监听地址不被 namespace 影响。
+#   - ss_rust（ssserver + shadow-tls）：均不写盘；ShadowTLS 需出站 TLS1.3，
+#     AF_UNIX 用于 Go 解析器 nscd 兜底；验证 ShadowTLS 入口与 ssserver 双服务。
+#   - anytls（sing-box）：不写盘，日志走 stderr；验证 check 与证书路径在 strict 下可读。
+#   - mieru（mita）：写 /var/lib/mita（StateDirectory）与 /var/run/mita（RuntimeDirectory），
+#     ExecStartPost 的启动脚本还会写 /etc/oneclick/mieru/start.log —— ProtectSystem=strict
+#     下 /etc 只读，会写日志失败；启用前需把日志移到 /var/log/oneclick 或加
+#     ReadWritePaths=/etc/oneclick/mieru，并在真机验证 ExecStartPost 与 UDS 权限。
 
 # ===== src/lib/share.sh =====
 # lib/share.sh —— 分享链接与订阅产物（Clash / Surge / Loon / sing-box / URI / 二维码）

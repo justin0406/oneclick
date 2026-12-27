@@ -1075,9 +1075,13 @@ EOS
 @test "svc_create_adds_common_hardening" {
     local body; body="$(declare -f svc_create)"
     local d
-    for d in NoNewPrivileges=true PrivateTmp=true ProtectHome=true ProtectKernelTunables=true ProtectKernelModules=true RestrictSUIDSGID=true; do
+    for d in NoNewPrivileges=true PrivateTmp=true ProtectHome=true ProtectKernelTunables=true ProtectKernelModules=true RestrictSUIDSGID=true              PrivateDevices=true ProtectClock=true ProtectControlGroups=true ProtectKernelLogs=true ProtectHostname=true RestrictRealtime=true; do
         [[ "$body" == *"$d"* ]] || { echo "svc_create 缺加固项：$d"; return 1; }
     done
+    # 深度加固项未在真机逐协议验证前不得盲目启用（验证清单见 svc.sh 末尾注释）
+    ! grep -qE '^[[:space:]]*ProtectSystem=strict' <<< "$body" || { echo "ProtectSystem=strict 不应盲目全局启用"; return 1; }
+    ! grep -qE '^[[:space:]]*RestrictAddressFamilies=' <<< "$body" || { echo "RestrictAddressFamilies 不应盲目全局启用"; return 1; }
+    grep -q '深度加固逐协议验证清单' "${BATS_TEST_DIRNAME}/../src/lib/svc.sh" || { echo "缺逐协议验证清单"; return 1; }
 }
 
 @test "rhel_package_names_are_mapped" {
