@@ -7841,6 +7841,15 @@ oc_update_stamp() {
 # OC-04：只在交互终端（菜单）里检查；--status/--sub 等 CLI 调用不再每次同步打一次外网
 # （raw 不可达时每次白等最多 8s）。交互路径按 TTL（默认 24h，OC_UPDATE_TTL）限频。
 # OC_UPDATE_FORCE=1 可强制立即检查（测试/排障用）。
+#
+# OC-04 未完成项（独立信任锚 / 签名校验，故意不落半成品）：
+#   现状：<url>.sha256 与脚本同源（raw 可同时被换），结构哨兵只是防截断，均非独立信任锚。
+#   计划：发布流水线把 dist/oneclick.sh 与 .sha256 作为 GitHub Release 附件上传并签名
+#         （cosign sign-blob 或 minisign -S，Ed25519）；脚本内嵌公钥常量，这里下载附件与
+#         .sig 后先用 openssl pkeyutl -verify -rawin（或已安装的 cosign/minisign）验签，
+#         通过后才 chmod/exec；验签失败直接拒绝更新。
+#   未启用原因：私钥不能进仓库，且本机无法完成「真实 Release 签名 → 下载 → 验签」闭环验证；
+#         贸然加入未经验证的验签分支会让所有用户的自更新被锁死。待发布流水线与密钥托管落地后做。
 oc_self_update() {
     [[ "${OC_JUST_UPDATED:-0}" == "1" ]] && return 0
     [[ "${OC_NO_UPDATE:-0}" == "1" ]] && return 0

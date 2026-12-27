@@ -3278,7 +3278,8 @@ EOS
 }
 
 @test "ci_pins_toolchain_and_runs_container_smoke" {
-    local root="${BATS_TEST_DIRNAME}/.." wf="$root/.github/workflows/build.yml"
+    local root="${BATS_TEST_DIRNAME}/.."
+    local wf="$root/.github/workflows/build.yml"
     grep -q 'SHELLCHECK_VERSION: "v0.12.0"' "$wf" || { echo "workflow 未钉 shellcheck 版本"; return 1; }
     grep -q 'SHELLCHECK_SHA256: "' "$wf" || { echo "workflow 缺 shellcheck 校验和"; return 1; }
     grep -q 'BATS_VERSION: "1.14.0"' "$wf" || { echo "workflow 未钉 bats 版本"; return 1; }

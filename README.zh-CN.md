@@ -134,6 +134,8 @@ shadowsocks-rust `.sha256`）→ GitHub release API 的逐资产 `digest`（不�
 **都拿不到哈希时区分对待**：直连 GitHub / 官方站只做结构校验（合法的 zip/gzip/xz 或 ELF，
 能挡镜像错误页）；一旦本次下载经第三方镜像，则默认**拒绝安装**——镜像可以替换二进制，
 没有哈希就没有依据。确认镜像可信时用 `OC_ALLOW_UNVERIFIED=1` 显式放行。
+下载的 curl 默认限定 HTTPS（`--proto '=https' --proto-redir '=https'`，重定向也不能降级到明文 HTTP）；
+非 `https://` 的镜像前缀会告警并默认被拒绝，确认要放开明文源时设 `OC_ALLOW_HTTP=1`。
 
 **自动更新。** 只在交互终端（菜单）里检查：从本仓库读取 `dist/oneclick.sh`，比较内嵌的 `OC_VERSION`，
 有新版本就原子替换自身并立即重启为新版本。`--status`、`--sub`、`--link` 等非交互 CLI 调用不做检查，
@@ -143,7 +145,8 @@ shadowsocks-rust `.sha256`）→ GitHub release API 的逐资产 `digest`（不�
 `dist/oneclick.sh.sha256`（由 `build.sh` 生成），取不到校验文件才退回结构哨兵。
 确实要让更新走镜像时设 `OC_UPDATE_MIRROR=1`，用 `--no-update` / `OC_NO_UPDATE=1` 关闭检查，
 或用 `OC_UPDATE_URL` 指向自己的副本。没有菜单项，也不写 cron。发布流水线如需独立信任锚，
-还应把 sha256 作为 GitHub Release 附件单独发布并签名（与仓库树分离）。
+还应把 sha256 作为 GitHub Release 附件单独发布并签名（与仓库树分离）；签名校验（Ed25519/cosign）
+方案已定但尚未启用，因为需要密钥托管与可验证的发布流水线（见 `src/99-menu.sh` 中 `oc_self_update` 上方注释）。
 
 **卸载即卸载。** 停止服务、取消开机自启、删除 unit 并 `daemon-reload`。
 卸载单个协议时内核二进制**默认保留**——它们可能被面板或其他脚本共用，悄悄删掉会让别人的服务起不来
@@ -161,6 +164,10 @@ Snell 是例外：`dl.nssurge.com` 不提供版本索引，`--upgrade snell` 需
 显式指定 `--kernel-version X.Y.Z`，无法自动查最新。Hysteria2 在 GitHub API 限流时
 退回官方 `api.hy2.io` 更新接口；其 systemd unit 采用官方安装器同款沙箱
 （`NoNewPrivileges` + 受限能力集）——端口跳跃需要 `CAP_NET_ADMIN`。
+所有 unit 还统一带 `svc_create` 的公共加固（`PrivateTmp`、`ProtectHome`、`ProtectKernelTunables`、
+`ProtectKernelModules`、`RestrictSUIDSGID`、`PrivateDevices`、`ProtectClock`、`ProtectControlGroups`、
+`ProtectKernelLogs`、`ProtectHostname`、`RestrictRealtime`）；更强的 `ProtectSystem=strict`、
+`RestrictAddressFamilies`、动态用户等未在真机逐协议验证前不全局启用，验证清单见 `src/lib/svc.sh` 末尾。
 
 **Snell v4、v5 与 v6。** 用 `--snell-version 4|5|6` 选择（或回答安装时的提问）。v6 是纯 TCP + `mode`；
 v5 是 **QUIC** 代理，需要 TCP 和 UDP 入站都放行；v4 是老的纯 TCP 版本，用 `obfs`（http/tls）。
@@ -258,15 +265,22 @@ oneclick --version | --help
 ```
 
 按 18 个模块拼成 `dist/oneclick.sh`，并生成配套的 `dist/oneclick.sh.sha256`，随后执行四项校验：`bash -n`、`shellcheck -S warning`、
-未定义函数扫描（只扫命令位，避免 jq 字段误报）、重复函数定义。产物先写入临时文件，四项检查
+未定义函数扫描（只扫命令位，避免 jq 字段误报；扫描的函数名前缀是 `build.sh` 里显式登记的白名单，
+新增前缀未登记会让构建直接失败）、重复函数定义。产物先写入临时文件，四项检查
 全部通过后才原子替换 `dist/oneclick.sh`——构建失败不会留下半截或损坏的发布产物。
-改代码只改 `src/`，不要改 `dist/`。
+改代码只改 `src/`，不要改 `dist/`。源级 shellcheck 使用 `.shellcheckrc` 只抑制两类结构性误报
+（SC2148 片段无 shebang、SC2016 jq 单引号过滤器），跨文件全局变量在各文件内按行/按函数标注，
+源级检查保持零告警。
 
 加 `--strict` 可让"未安装 shellcheck"从跳过变成构建失败（CI 使用该模式）。
 
 CI（`.github/workflows/build.yml`）在每次推送时执行同样的构建与单元测试、`--version` / `--help`
 冒烟测试，检查 `dist/oneclick.sh` 与 `src/` 产物一致，对 `tools/` 下的辅助脚本做语法与 shellcheck
 检查，并校验 `README.md` 与 `README.zh-CN.md` 是否同步改动——**双向**检查，任一份单独改都会失败。
+工具链已钉死（shellcheck `v0.12.0` 与 bats-core `1.14.0` 下载后校验 SHA-256，`actions/checkout`
+钉 commit SHA），另有矩阵任务在 Debian 12、Debian 13、Ubuntu 22.04 容器（无 systemd）里跑冒烟：
+`--version` / `--help`、`--status --format json`（假 `systemctl` 走真实 `main()`）以及全量纯函数
+bats 套件（入口 `tools/container-smoke.sh`）。
 
 运行时需要 **bash 4.0+**（用到 `declare -gA`、`${var,,}`）；macOS 自带的 bash 3.2 会直接退出并给出明确提示。
 所有受支持的 Linux 发行版都自带 bash 4 以上。

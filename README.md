@@ -154,7 +154,9 @@ download from GitHub or the vendor site falls back to a structural check — the
 zip/gzip/xz archive or ELF binary, which blocks mirror error pages — while a download that went
 through a third-party mirror is **refused**, because a mirror can substitute the binary and without a
 hash there is nothing to compare against. Set `OC_ALLOW_UNVERIFIED=1` to proceed anyway if you trust
-your mirror.
+your mirror. Downloads are HTTPS-only (`--proto '=https' --proto-redir '=https'`, so a redirect cannot
+downgrade to plain HTTP); a mirror prefix that is not `https://` triggers a warning and is refused
+unless you explicitly opt out with `OC_ALLOW_HTTP=1`.
 
 **It updates itself.** In interactive runs (the menu) the script fetches `dist/oneclick.sh` from this
 repository, compares the embedded `OC_VERSION`, atomically replaces itself and re-executes the new
@@ -167,7 +169,9 @@ official URL** by default — `OC_GH_PROXY` is not applied to it — and downloa
 sentinels as fallback. Set `OC_UPDATE_MIRROR=1` if you really want the mirror for updates too,
 `--no-update` / `OC_NO_UPDATE=1` to skip the check, or `OC_UPDATE_URL` to point at your own copy.
 No menu item, no cron. For an independent trust anchor, release pipelines should additionally publish
-the sha256 as a GitHub Release asset (and sign it), separate from the repo tree.
+the sha256 as a GitHub Release asset (and sign it), separate from the repo tree; signature verification
+(Ed25519/cosign) is designed but not enabled yet because it needs key custody and a verified release
+pipeline (see the comment above `oc_self_update` in `src/99-menu.sh`).
 
 **Uninstall means uninstall.** Services are stopped, disabled, their units removed, and
 `daemon-reload` is run. Kernel binaries are **kept by default** on a single-protocol uninstall —
@@ -189,7 +193,12 @@ Snell is the exception: `dl.nssurge.com` publishes no version index, so `--upgra
 explicit `--kernel-version X.Y.Z` instead of discovering the latest. Hysteria2 falls back to the
 official `api.hy2.io` update API when the GitHub API is rate-limited. The Hysteria2 systemd unit
 carries the same sandbox as the official installer (`NoNewPrivileges`, bounded capabilities) — it
-needs `CAP_NET_ADMIN` for port hopping.
+needs `CAP_NET_ADMIN` for port hopping. Every unit also gets the common hardening in `svc_create`
+(`PrivateTmp`, `ProtectHome`, `ProtectKernelTunables`, `ProtectKernelModules`, `RestrictSUIDSGID`,
+`PrivateDevices`, `ProtectClock`, `ProtectControlGroups`, `ProtectKernelLogs`, `ProtectHostname`,
+`RestrictRealtime`); stronger knobs (`ProtectSystem=strict`, `RestrictAddressFamilies`, dynamic users)
+are deliberately not enabled globally until each protocol is verified on real hosts — the per-protocol
+checklist lives at the end of `src/lib/svc.sh`.
 
 **Snell v4, v5 and v6.** Pick with `--snell-version 4|5|6` (or answer the prompt). v6 is plain TCP
 with `mode`; v5 is a **QUIC** proxy that needs both TCP and UDP inbound open; v4 is the legacy
@@ -299,7 +308,11 @@ a dual-stack host print one node per address (see *Layout* below).
 The build concatenates 18 modules into `dist/oneclick.sh`, emits the matching
 `dist/oneclick.sh.sha256`, and runs four checks: `bash -n`,
 `shellcheck -S warning`, an undefined-function scan (command positions only, so jq field names are not
-misread), and duplicate-definition detection. The output is written to a temporary file and only moved
+misread; the scanned function-name prefixes are an explicit, registered list in `build.sh`, and a
+defined function with an unregistered prefix fails the build), and duplicate-definition detection.
+Source-level `shellcheck` shares a `.shellcheckrc` that only silences the two structural false
+positives (SC2148 for shebang-less fragments, SC2016 for jq filters); cross-file globals are annotated
+per file, so the source tree lints clean. The output is written to a temporary file and only moved
 over `dist/oneclick.sh` after every check passes, so a failed build never leaves a truncated or
 half-written release artefact behind. Edit `src/`, never `dist/`.
 
@@ -308,7 +321,11 @@ Pass `--strict` to make a missing `shellcheck` a build failure instead of a skip
 CI (`.github/workflows/build.yml`) runs the same build on every push, plus the unit tests, a smoke
 test of `--version` / `--help`, a check that `dist/oneclick.sh` matches what `src/` produces, linting
 of the helper scripts in `tools/`, and a bilingual check that `README.md` and `README.zh-CN.md` are
-changed together — in either direction.
+changed together — in either direction. The toolchain is pinned (shellcheck `v0.12.0` and bats-core
+`1.14.0` downloaded with SHA-256 checks, `actions/checkout` pinned to a commit SHA), and a separate
+matrix job runs a container smoke test on Debian 12, Debian 13 and Ubuntu 22.04 without systemd:
+`--version` / `--help`, `--status --format json` (through the real `main()` with a stub `systemctl`)
+and the full pure-function bats suite via `tools/container-smoke.sh`.
 
 Requires **bash 4.0+** at runtime (`declare -gA`, `${var,,}`); bash 3.2 — the macOS default — exits
 immediately with a clear message. Every supported Linux target ships bash 4 or newer.
