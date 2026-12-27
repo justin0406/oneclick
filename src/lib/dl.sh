@@ -73,14 +73,19 @@ dl_latest_tag() {
     local repo="$1" api tag prefix
     api="https://api.github.com/repos/$repo/releases/latest"
     prefix="${OC_GH_PROXY:-$(db_get settings gh_proxy "")}"
-    tag="$(curl -fsSL --connect-timeout 10 --max-time 30 "$api" 2>/dev/null \
-        | jq -r '.tag_name // empty' 2>/dev/null)"
-    if [[ -z "$tag" && -n "$prefix" ]]; then
+    # 与 dl_fetch 同一顺序：配了镜像就镜像优先，镜像失败（空 tag）再直连兜底。
+    # 先试直连时，被墙用户每次都要白等 --connect-timeout 10 才轮到镜像。
+    tag=""
+    if [[ -n "$prefix" ]]; then
         tag="$(curl -fsSL --connect-timeout 10 --max-time 30 "${prefix%/}/$api" 2>/dev/null \
             | jq -r '.tag_name // empty' 2>/dev/null)"
         # 版本号来自镜像：二进制仍会被直连的官方哈希校验，但"哪个是最新的"由镜像说了算，
         # 它可以把版本钉回一个已知有漏洞的旧版。提示必须走 stderr（stdout 是返回值，会被 $() 吃掉）。
         [[ -n "$tag" ]] && oc_warn "版本号来自镜像（${prefix%/}）：$repo → $tag" >&2
+    fi
+    if [[ -z "$tag" ]]; then
+        tag="$(curl -fsSL --connect-timeout 10 --max-time 30 "$api" 2>/dev/null \
+            | jq -r '.tag_name // empty' 2>/dev/null)"
     fi
     printf '%s' "$tag"
 }

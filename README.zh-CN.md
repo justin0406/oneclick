@@ -105,7 +105,7 @@ SS-Rust 固定使用 SS2022（`2022-blake3-aes-128-gcm`），安装时不再询�
 
 ## 设计原则
 
-**协议插件化。** 每个协议实现同一组 10 个函数（`meta / install / uninstall / status / link / regen / upgrade / clash / surge / singbox`），
+**协议插件化。** 每个协议实现同一组 11 个函数（`meta / install / uninstall / status / link / regen / upgrade / clash / surge / loon / singbox`），
 菜单、订阅、状态层只遍历注册表，不认识具体协议。新增协议 = 新增一个文件 + 注册一个 key。
 
 **证书自主签发。** 每个需要 TLS 的协议都支持三条路径：`existing`（粘贴已有证书）、`acme`（acme.sh HTTP-01）、
@@ -177,7 +177,7 @@ outbound 支持 v4/v6 但**不支持 v5**——`--format singbox` 会直接报�
 ```
 /etc/oneclick/
 ├── db.json                # 唯一状态库（jq 原子写 + flock）
-├── certs/<域名>/          # cert.pem / key.pem（600），按域名共用
+├── certs/<域名>/          # cert.pem（644）/ key.pem（600），按域名共用
 ├── sub/                   # oneclick-clash.yaml / -surge.conf / -singbox.json / -uri.txt
 └── <协议 key>/            # 各协议配置（600）
 

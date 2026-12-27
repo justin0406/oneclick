@@ -651,7 +651,9 @@ db_get() {
 }
 
 db_set() {
-    _db_apply '.[$s][$k] = $v' --arg s "$1" --arg k "$2" --arg v "$3"
+    # 值走环境变量而不是 --arg：--arg 会把值放进 jq 的 argv，同机任何用户
+    # ps -ef / /proc/<pid>/cmdline 都能读到明文私钥/密码/UUID（与 OC_JQ_* 同做法）。
+    OC_DB_V="$3" _db_apply '.[$s][$k] = env.OC_DB_V' --arg s "$1" --arg k "$2"
 }
 
 db_del() {
@@ -705,7 +707,7 @@ db_unmark_installed() {
 db_setting() {
     local key="$1" val="${2:-}"
     if [[ $# -ge 2 ]]; then
-        _db_apply '.settings = ((.settings // {}) | .[$k] = $v)' --arg k "$key" --arg v "$val"
+        OC_DB_V="$val" _db_apply '.settings = ((.settings // {}) | .[$k] = env.OC_DB_V)' --arg k "$key"
     else
         db_get settings "$key" ""
     fi
@@ -786,14 +788,19 @@ dl_latest_tag() {
     local repo="$1" api tag prefix
     api="https://api.github.com/repos/$repo/releases/latest"
     prefix="${OC_GH_PROXY:-$(db_get settings gh_proxy "")}"
-    tag="$(curl -fsSL --connect-timeout 10 --max-time 30 "$api" 2>/dev/null \
-        | jq -r '.tag_name // empty' 2>/dev/null)"
-    if [[ -z "$tag" && -n "$prefix" ]]; then
+    # 与 dl_fetch 同一顺序：配了镜像就镜像优先，镜像失败（空 tag）再直连兜底。
+    # 先试直连时，被墙用户每次都要白等 --connect-timeout 10 才轮到镜像。
+    tag=""
+    if [[ -n "$prefix" ]]; then
         tag="$(curl -fsSL --connect-timeout 10 --max-time 30 "${prefix%/}/$api" 2>/dev/null \
             | jq -r '.tag_name // empty' 2>/dev/null)"
         # 版本号来自镜像：二进制仍会被直连的官方哈希校验，但"哪个是最新的"由镜像说了算，
         # 它可以把版本钉回一个已知有漏洞的旧版。提示必须走 stderr（stdout 是返回值，会被 $() 吃掉）。
         [[ -n "$tag" ]] && oc_warn "版本号来自镜像（${prefix%/}）：$repo → $tag" >&2
+    fi
+    if [[ -z "$tag" ]]; then
+        tag="$(curl -fsSL --connect-timeout 10 --max-time 30 "$api" 2>/dev/null \
+            | jq -r '.tag_name // empty' 2>/dev/null)"
     fi
     printf '%s' "$tag"
 }
@@ -1472,7 +1479,9 @@ _cert_write_json() {
     local outfile="$1" priv="$2" pub="$3" tmp
     tmp="${outfile}.tmp.$$"
     if command -v jq >/dev/null 2>&1; then
-        jq -n --arg a "$priv" --arg b "$pub" '{privateKey: $a, publicKey: $b}' > "$tmp" 2>/dev/null \
+        # 密钥走环境变量，不进 jq argv
+        OC_CERT_PRIV="$priv" OC_CERT_PUB="$pub" \
+            jq -n '{privateKey: env.OC_CERT_PRIV, publicKey: env.OC_CERT_PUB}' > "$tmp" 2>/dev/null \
             || { rm -f "$tmp"; return 1; }
     else
         printf '{"privateKey":"%s","publicKey":"%s"}\n' "$priv" "$pub" > "$tmp" || { rm -f "$tmp"; return 1; }
@@ -1486,7 +1495,9 @@ _cert_write_priv_json() {
     local outfile="$1" priv="$2" tmp
     tmp="${outfile}.tmp.$$"
     if command -v jq >/dev/null 2>&1; then
-        jq -n --arg a "$priv" '{privateKey: $a}' > "$tmp" 2>/dev/null \
+        # 密钥走环境变量，不进 jq argv
+        OC_CERT_PRIV="$priv" \
+            jq -n '{privateKey: env.OC_CERT_PRIV}' > "$tmp" 2>/dev/null \
             || { rm -f "$tmp"; return 1; }
     else
         printf '{"privateKey":"%s"}\n' "$priv" > "$tmp" || { rm -f "$tmp"; return 1; }
@@ -1758,7 +1769,7 @@ _cert_recover_pair() {
 
 # cert_acme <domain> <outdir>：acme.sh + HTTP-01（--standalone --httpport 80）
 cert_acme() {
-    local domain="$1" outdir="$2" acme crt key email issued=1 plog ascript
+    local domain="$1" outdir="$2" acme crt key email plog ascript
     if [[ -z "$domain" || -z "$outdir" ]]; then
         oc_err "cert_acme: 用法 cert_acme <domain> <outdir>"
         return 1
@@ -1838,12 +1849,18 @@ cert_acme() {
     # 保留 acme.sh 的真实输出：失败时它是唯一能说明原因的线索，
     # 之前直接丢进 /dev/null，用户只看到一句笼统提示。
     local acme_log; acme_log="$(mktemp)" || acme_log="/tmp/oneclick-acme.$$.log"
-    if "$acme" --issue -d "$domain" --standalone --httpport 80 -k ec-256 >"$acme_log" 2>&1; then
-        issued=0
-    else
-        # acme.sh 对"域名未变化"会跳过 issue（返回非 0），此时仓库里可能已有证书，
-        # 继续尝试 install-cert，避免把可复用的证书误判为失败。
-        oc_warn "acme.sh issue 未成功，尝试安装仓库中已有证书"
+    if ! "$acme" --issue -d "$domain" --standalone --httpport 80 -k ec-256 >"$acme_log" 2>&1; then
+        # issue 失败不得再走 install-cert：那会把 acme.sh 仓库里上一张旧证书
+        # （可能已过期或不覆盖当前域名）装到最终路径，服务拿过期证书启动后
+        # 握手必败，却打印"ACME 证书已就绪"。失败就如实报错并保留旧证书对。
+        oc_err "ACME 申请失败。acme.sh 输出（末尾 15 行）："
+        tail -n 15 "$acme_log" 2>/dev/null | sed 's/^/    /' >&2
+        printf '\n' >&2
+        oc_info "常见原因：80 端口被云安全组挡住 / 域名未解析到本机 / 域名不属于你"
+        oc_info "确认解析：dig +short $domain（应等于本机公网 IP）"
+        oc_info "或改用自签：--cert-mode self"
+        rm -f -- "$acme_log"
+        return 1
     fi
     # reloadcmd：续期后重启所有使用这张证书的服务。
     # 这是 acme.sh 官方推荐的续期落地方式——没有它，证书虽续期成功，
@@ -1866,17 +1883,8 @@ cert_acme() {
             --key-file "$key" \
             --fullchain-file "$crt" \
             --reloadcmd "$reloadcmd" >/dev/null 2>&1; then
-        if ((issued != 0)); then
-            oc_err "ACME 申请失败。acme.sh 输出（末尾 15 行）："
-            tail -n 15 "$acme_log" 2>/dev/null | sed 's/^/    /' >&2
-            printf '\n' >&2
-            oc_info "常见原因：80 端口被云安全组挡住 / 域名未解析到本机 / 域名不属于你"
-            oc_info "确认解析：dig +short $domain（应等于本机公网 IP）"
-            oc_info "或改用自签：--cert-mode self"
-        else
-            oc_err "cert_acme: 证书安装到 $outdir 失败"
-            tail -n 5 "$acme_log" 2>/dev/null | sed 's/^/    /' >&2
-        fi
+        oc_err "cert_acme: 证书安装到 $outdir 失败"
+        tail -n 5 "$acme_log" 2>/dev/null | sed 's/^/    /' >&2
         _cert_recover_pair "$key" "$crt" "$bak_key" "$bak_crt"
         rm -f -- "$acme_log"
         return 1
@@ -1885,6 +1893,19 @@ cert_acme() {
     chmod 644 "$crt" 2>/dev/null || true
     if ! _cert_pair_ok "$crt" "$key"; then
         oc_err "cert_acme: 安装后证书/私钥校验失败"
+        _cert_recover_pair "$key" "$crt" "$bak_key" "$bak_crt"
+        rm -f -- "$acme_log"
+        return 1
+    fi
+    # 成对还不够：必须未过期且覆盖本次域名，否则安装"成功"却连不上。
+    if ! openssl x509 -in "$crt" -noout -checkend 0 >/dev/null 2>&1; then
+        oc_err "cert_acme: 安装出的证书已过期（$crt）"
+        _cert_recover_pair "$key" "$crt" "$bak_key" "$bak_crt"
+        rm -f -- "$acme_log"
+        return 1
+    fi
+    if ! _cert_covers "$crt" "$domain"; then
+        oc_err "cert_acme: 安装出的证书不覆盖域名 $domain"
         _cert_recover_pair "$key" "$crt" "$bak_key" "$bak_crt"
         rm -f -- "$acme_log"
         return 1
@@ -2048,8 +2069,8 @@ _cert_choose_mode() {
         if ! read -r sel; then return 1; fi
         sel="${sel//[[:space:]]/}"
         [[ -z "$sel" ]] && sel="$default_idx"
-        if [[ "$sel" =~ ^[0-9]+$ ]] && ((sel >= 1 && sel <= ${#keys[@]})); then
-            printf '%s' "${keys[$((sel - 1))]}"
+        if [[ "$sel" =~ ^[0-9]{1,9}$ ]] && ((10#$sel >= 1 && 10#$sel <= ${#keys[@]})); then
+            printf '%s' "${keys[$((10#$sel - 1))]}"
             return 0
         fi
         oc_warn "输入无效，请重新选择"
@@ -3036,8 +3057,11 @@ ocp_vless_reality_port() {
         oc_err "没有找到可用端口（可指定 --port N）"
         return 1
     fi
-    # 唯一权威校验器：与其他协议共用 _net_port_num（含位数上限与前导零处理）
-    _net_port_num "$port" >/dev/null || { oc_err "端口不合法（需 1-65535）：$port"; return 1; }
+    # 唯一权威校验器：与其他协议共用 _net_port_num（含位数上限与前导零处理），
+    # 并用它返回的规范化值（--port 08080 入库为 8080）继续后续判断与落库。
+    local norm
+    norm="$(_net_port_num "$port")" || { oc_err "端口不合法（需 1-65535）：$port"; return 1; }
+    port="$norm"
     if [[ "$port" != "$old" ]] && net_port_in_use "$port" tcp; then
         if [[ -n "$OC_ARG_PORT" ]]; then
             alt="$(net_port_pick "$port" tcp)"
@@ -3320,7 +3344,7 @@ proto_vless_reality_install() {
     else
         asset="$(ocp_vless_reality_asset)" || oc_die "Xray 官方未提供该架构的预编译包：$OC_ARCH"
         ver="$(dl_latest_tag XTLS/Xray-core)"
-        [[ -z "$ver" ]] && oc_die "获取 Xray-core 版本失败（网络或 GitHub API 限流），可先在设置里配 gh_proxy"
+        [[ -z "$ver" ]] && oc_die "获取 Xray-core 版本失败（网络或 GitHub API 限流），可设环境变量 OC_GH_PROXY=<镜像前缀> 后重试"
         oc_info "下载 Xray-core $ver（$asset）..."
         tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-xray.XXXXXX")" || oc_die "创建临时目录失败"
         # Xray 每个资产都有同名 .dgst（内含 SHA2-256），下载即校验
@@ -4137,7 +4161,7 @@ proto_hysteria2_install() {
     tmpbin="$(mktemp)" || oc_die "无法创建临时文件"
     if ! ocp_hy2_fetch_bin "$tmpbin"; then
         rm -f -- "$tmpbin"
-        oc_die "Hysteria2 下载失败；请检查网络或在菜单「系统工具」里设置 GitHub 镜像后重试"
+        oc_die "Hysteria2 下载失败；请检查网络，或设环境变量 OC_GH_PROXY=<镜像前缀> 后重试"
     fi
     if ! ocp_hy2_check_elf "$tmpbin"; then
         rm -f -- "$tmpbin"
@@ -4814,10 +4838,12 @@ ocp_snell_ask_port() {
         fi
     fi
     port="${port//[[:space:]]/}"
-    ocp_snell_port_ok "$port" || {
+    local norm
+    norm="$(_net_port_num "$port")" || {
         oc_err "端口不合法：${port:-空}（应为 1-65535 的整数）"
         return 1
     }
+    port="$norm"
     if [[ "$port" != "$old" ]]; then
         for proto in "${protos[@]}"; do
             if net_port_in_use "$port" "$proto"; then
@@ -5159,7 +5185,7 @@ proto_snell_install() {
 
     # 9. 收尾
     oc_hr
-    oc_ok "Snell v6 安装完成"
+    oc_ok "Snell v${major} 安装完成"
     oc_kv "服务单元" "$unit"
     oc_kv "配置文件" "$cfg"
     oc_kv "监听端口" "${port}/tcp"
@@ -5676,7 +5702,7 @@ ocp_ssrust_stls_arch() {
         amd64)  printf 'x86_64-unknown-linux-musl' ;;
         arm64)  printf 'aarch64-unknown-linux-musl' ;;
         armv7l) printf 'armv7-unknown-linux-musleabihf' ;;
-        i386)   oc_err "ShadowTLS 未提供 i386 构建；可用 --no-shadowtls 的安装方式跳过（i386 请选择不启用）" ;;
+        i386)   oc_err "ShadowTLS 未提供 i386 构建；安装时 ShadowTLS 提问选 N（--yes 默认不启用）即可跳过" ;;
         *)      oc_err "ShadowTLS 不支持当前架构：${OC_ARCH:-未知}" ;;
     esac
 }
@@ -5709,10 +5735,12 @@ ocp_ssrust_ask_port() {
         port="$(oc_ask "SS-Rust 监听端口（TCP+UDP）" "$def")"
     fi
     port="${port//[[:space:]]/}"
-    ocp_ssrust_port_ok "$port" || {
+    local norm
+    norm="$(_net_port_num "$port")" || {
         oc_err "端口不合法：${port:-空}（应为 1-65535 的整数）"
         return 1
     }
+    port="$norm"
     if [[ "$port" != "$old" ]]; then
         for proto in tcp udp; do
             if net_port_in_use "$port" "$proto"; then
@@ -5737,10 +5765,12 @@ ocp_ssrust_ask_stls_port() {
     fi
     port="$(oc_ask "ShadowTLS 监听端口（TCP）" "$def")"
     port="${port//[[:space:]]/}"
-    ocp_ssrust_port_ok "$port" || {
+    local norm
+    norm="$(_net_port_num "$port")" || {
         oc_err "端口不合法：${port:-空}"
         return 1
     }
+    port="$norm"
     if [[ "$port" == "$ss_port" ]]; then
         oc_err "ShadowTLS 端口不能与 SS-Rust 端口相同（都写 $ss_port）"
         return 1
@@ -8879,8 +8909,10 @@ main_menu() {
     while true; do
         oc_banner
         local c
-        OC_MENU_ZERO_LABEL="退出"
-        c="$(oc_menu "主菜单" \
+        # 「退出」只作用于主菜单这一次调用：写成独立赋值会让变量在 case 分支
+        # 运行子菜单（menu_install/menu_manage/...）期间仍保持「退出」，
+        # 所有子菜单的 0 项都显示成「退出」（实际是返回）。
+        c="$(OC_MENU_ZERO_LABEL="退出" oc_menu "主菜单" \
             "安装协议" \
             "节点管理" \
             "证书管理" \
@@ -8894,7 +8926,6 @@ main_menu() {
             4) menu_config ;;
             5) menu_backup ;;
         esac
-        unset OC_MENU_ZERO_LABEL
     done
 }
 

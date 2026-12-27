@@ -117,8 +117,8 @@ server-side signal for client capability. For clients without SS2022, pass
 
 ## Design principles
 
-**Protocols are plugins.** Every protocol implements the same ten functions
-(`meta / install / uninstall / status / link / regen / upgrade / clash / surge / singbox`). The menu,
+**Protocols are plugins.** Every protocol implements the same eleven functions
+(`meta / install / uninstall / status / link / regen / upgrade / clash / surge / loon / singbox`). The menu,
 subscription and status layers only walk a registry; they never know which protocol they are dealing
 with. Adding a protocol means adding one file and registering one key.
 
@@ -210,7 +210,7 @@ those belong in a panel. This script's job is to install and operate one machine
 ```
 /etc/oneclick/
 ├── db.json                # single state store (jq atomic writes + flock)
-├── certs/<domain>/        # cert.pem / key.pem (0600); shared by domain
+├── certs/<domain>/        # cert.pem (0644) / key.pem (0600); shared by domain
 ├── sub/                   # oneclick-clash.yaml / -surge.conf / -singbox.json / -uri.txt
 └── <protocol key>/        # per-protocol config (0600)
 
@@ -316,7 +316,7 @@ bats tests/
 ```
 src/00-header.sh            constants, protocol registry
 src/lib/{os,ui,store,dl,net,cert,svc,share,upgrade}.sh
-src/proto/{vless_reality,hysteria2,snell,ss_rust,anytls}.sh
+src/proto/{vless_reality,hysteria2,snell,ss_rust,anytls,mieru}.sh
 src/99-menu.sh              menu, CLI, main
 ```
 

@@ -180,10 +180,12 @@ ocp_snell_ask_port() {
         fi
     fi
     port="${port//[[:space:]]/}"
-    ocp_snell_port_ok "$port" || {
+    local norm
+    norm="$(_net_port_num "$port")" || {
         oc_err "端口不合法：${port:-空}（应为 1-65535 的整数）"
         return 1
     }
+    port="$norm"
     if [[ "$port" != "$old" ]]; then
         for proto in "${protos[@]}"; do
             if net_port_in_use "$port" "$proto"; then
@@ -525,7 +527,7 @@ proto_snell_install() {
 
     # 9. 收尾
     oc_hr
-    oc_ok "Snell v6 安装完成"
+    oc_ok "Snell v${major} 安装完成"
     oc_kv "服务单元" "$unit"
     oc_kv "配置文件" "$cfg"
     oc_kv "监听端口" "${port}/tcp"

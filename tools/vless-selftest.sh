@@ -92,7 +92,9 @@ pid=$!
 for _ in 1 2 3 4 5 6 7 8 9 10; do
     kill -0 "$pid" 2>/dev/null || break
     if command -v ss >/dev/null 2>&1; then
-        ss -ltn 2>/dev/null | grep -q ":$SOCKS_PORT " && break
+        # 不用 `ss | grep -q`：pipefail 下 grep -q 命中即退出，上游 ss 收到
+        # SIGPIPE 会让整条管道返回 141（SC2337），循环直接白等满 10 次。
+        grep -q ":$SOCKS_PORT " <<< "$(ss -ltn 2>/dev/null)" && break
     fi
     sleep 0.3
 done
