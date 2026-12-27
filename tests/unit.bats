@@ -1503,9 +1503,9 @@ write_db_vless() {
     jq -e '.users[0].name == "oneclick" and .users[0].password == "deadbeef"' "$f" >/dev/null || {
         echo "users 字段不对"; return 1; }
     jq -e '.mtu == 1400' "$f" >/dev/null || { echo "缺 mtu 默认值"; return 1; }
-    # 权限必须是 600，密码明文在文件里
-    local mode; mode="$(perl -e 'printf "%04o", (stat(shift))[2] & 07777' "$f")"
-    [ "$mode" = "0600" ] || { echo "配置文件权限是 $mode，应为 0600"; return 1; }
+    # 权限必须是 600，密码明文在文件里（GNU/BSD stat 双兼容，不依赖 perl，Rocky 最小镜像无 perl）
+    local mode; mode="$(stat -c '%a' "$f" 2>/dev/null || stat -f '%Lp' "$f")"
+    [ "$mode" = "600" ] || { echo "配置文件权限是 $mode，应为 600"; return 1; }
 }
 
 @test "mieru_sha_table_covers_pinned_version" {
