@@ -814,8 +814,8 @@ proto_snell_singbox() {
     # sing-box 的 snell outbound 只支持 v4/v6，不认 v5（实测 1.14.4：
     # version=5 直接 "unsupported version: 5"）。与其产出起不来的配置，不如报错。
     if [[ "$major" == "5" ]]; then
-        oc_err "sing-box 不支持 Snell v5（仅支持 v4/v6）；请改用 Surge 或 Loon，或把节点切到 v4/v6"
-        return 1
+        _share_unsup "sing-box 不支持 Snell v5（仅支持 v4/v6）；请改用 Surge 或 Loon，或把节点切到 v4/v6"
+        return 2
     fi
     # PSK 走环境变量传给 jq，不进 argv（同 OC-02 约定）
     OC_JQ_PSK="$psk" jq -c -n \
@@ -854,8 +854,8 @@ proto_snell_loon() {
     }
     major="$(ocp_snell_db_major)"
     if [[ "$major" != "4" && "$major" != "5" ]]; then
-        oc_err "Loon 只支持 Snell v4/v5，不支持 v${major}；该节点请用 Surge"
-        return 1
+        _share_unsup "Loon 只支持 Snell v4/v5，不支持 v${major}；该节点请用 Surge"
+        return 2
     fi
     name="$(oc_loon_name snell)"
     line="${name} = Snell,${host},${port},\"${psk}\",version=${major}"
@@ -866,8 +866,8 @@ proto_snell_loon() {
             [[ -n "$(db_get snell obfs_host "")" ]] && line+=",obfs-host=$(db_get snell obfs_host "")"
             ;;
         tls)
-            oc_err "Loon 只实现了 Snell 的 http 混淆，tls 混淆无法渲染；请改用 Surge 或关掉混淆"
-            return 1
+            _share_unsup "Loon 只实现了 Snell 的 http 混淆，tls 混淆无法渲染；请改用 Surge 或关掉混淆"
+            return 2
             ;;
     esac
     # v4 只有 TCP，不声明 UDP；v5 才有 UDP 转发

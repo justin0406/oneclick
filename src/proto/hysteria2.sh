@@ -623,9 +623,8 @@ proto_hysteria2_surge() {
     # 服务端开了混淆而客户端不带，握手必然失败，所以宁可不给节点也不给坏节点。
     obfs="$(db_get hysteria2 obfs off)"
     if [[ "$obfs" == "salamander" ]]; then
-        oc_err "Surge 的 salamander 混淆需要 Mac 6.4.3+（iOS 未列出），已跳过该节点"
-        oc_err "  需要 Surge 节点可关闭服务端 salamander 混淆，或改用 Loon / sing-box / mihomo"
-        return 1
+        _share_unsup "Surge 的 salamander 混淆需要 Mac 6.4.3+（iOS 未列出），已跳过该节点；需要 Surge 节点可关闭服务端 salamander 混淆，或改用 Loon / sing-box / mihomo"
+        return 2
     fi
     sni="$(db_get hysteria2 sni bing.com)"
     hop="$(db_get hysteria2 hop "")"

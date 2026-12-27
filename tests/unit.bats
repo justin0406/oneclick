@@ -1587,37 +1587,98 @@ write_db_vless() {
 }
 
 @test "share_skips_formats_the_client_lacks" {
-    run _share_unsupported mieru surge
-    [ "$status" -eq 0 ] || { echo "mieru/surge 应跳过"; return 1; }
-    run _share_unsupported mieru loon
-    [ "$status" -ne 0 ] || { echo "mieru/loon 不该跳过（Loon 3.5.4 起支持）"; return 1; }
-    write_db '{"installed":["snell"],"snell":{"version":"6.0.1","major":"6","obfs":"off"}}'
-    run _share_unsupported snell loon
-    [ "$status" -eq 0 ] || { echo "snell v6/loon 应跳过"; return 1; }
-    write_db '{"installed":["snell"],"snell":{"version":"5.0.1","major":"5","obfs":"off"}}'
-    run _share_unsupported snell loon
-    [ "$status" -ne 0 ] || { echo "snell v5/loon 不该跳过"; return 1; }
-    write_db '{"installed":["snell"],"snell":{"version":"5.0.1","major":"5","obfs":"tls"}}'
-    run _share_unsupported snell loon
-    [ "$status" -eq 0 ] || { echo "snell v5 tls 混淆/loon 应跳过"; return 1; }
-    write_db '{"installed":["vless_reality"],"vless_reality":{"transport":"xhttp"}}'
-    run _share_unsupported vless_reality singbox
-    [ "$status" -eq 0 ] || { echo "xhttp/singbox 应跳过"; return 1; }
-    run _share_unsupported vless_reality loon
-    [ "$status" -ne 0 ] || { echo "xhttp/loon 不该跳过（Loon 3.5.4 起支持 XHTTP）"; return 1; }
-    write_db '{"installed":["vless_reality"],"vless_reality":{"transport":"tcp"}}'
-    run _share_unsupported vless_reality singbox
-    [ "$status" -ne 0 ] || { echo "tcp/singbox 不该跳过"; return 1; }
-    run _share_unsupported vless_reality loon
-    [ "$status" -ne 0 ] || { echo "tcp/loon 不该跳过"; return 1; }
-    write_db '{"installed":["hysteria2"],"hysteria2":{"obfs":"salamander"}}'
-    run _share_unsupported hysteria2 surge
-    [ "$status" -eq 0 ] || { echo "salamander/surge 应跳过（需 Mac 6.4.3+）"; return 1; }
-    run _share_unsupported hysteria2 loon
-    [ "$status" -ne 0 ] || { echo "salamander/loon 不该跳过（Loon 支持 salamander-password）"; return 1; }
-    write_db '{"installed":["hysteria2"],"hysteria2":{"obfs":"off"}}'
-    run _share_unsupported hysteria2 surge
-    [ "$status" -ne 0 ] || { echo "obfs=off 的 surge 不该跳过"; return 1; }
+    # OC-12：不支持矩阵只在 renderer 维护（返回码 2 = 客户端不支持，聚合静默跳过，
+    # 直接调用仍向 stderr 说明原因）；不再有 share 层 _share_unsupported 第二份表。
+    run bash -c 'declare -F _share_unsupported'
+    [ "$status" -ne 0 ] || { echo "share 层兼容矩阵 _share_unsupported 应已删除"; return 1; }
+
+    write_db '{"installed":["mieru"],"settings":{"ip":"1.2.3.4"},
+      "mieru":{"port":"2090","password":"deadbeef","username":"oneclick"}}'
+    run proto_mieru_surge
+    [ "$status" -eq 2 ] || { echo "mieru/surge 应返回 2（不支持），实际 $status"; return 1; }
+    run proto_mieru_singbox
+    [ "$status" -eq 2 ] || { echo "mieru/singbox 应返回 2，实际 $status"; return 1; }
+    run proto_mieru_loon
+    [ "$status" -eq 0 ] || { echo "mieru/loon 应支持（Loon 3.5.4 起）：$output"; return 1; }
+
+    write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4"},
+      "snell":{"port":"6160","psk":"testpsk1234567890","version":"6.0.1","major":"6","obfs":"off"}}'
+    run proto_snell_loon
+    [ "$status" -eq 2 ] || { echo "snell v6/loon 应返回 2，实际 $status"; return 1; }
+    write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4"},
+      "snell":{"port":"6160","psk":"testpsk1234567890","version":"5.0.1","major":"5","obfs":"off"}}'
+    run proto_snell_loon
+    [ "$status" -eq 0 ] || { echo "snell v5/loon 应支持：$output"; return 1; }
+    run proto_snell_singbox
+    [ "$status" -eq 2 ] || { echo "snell v5/singbox 应返回 2（仅 v4/v6）"; return 1; }
+    write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4"},
+      "snell":{"port":"6160","psk":"testpsk1234567890","version":"5.0.1","major":"5","obfs":"tls"}}'
+    run proto_snell_loon
+    [ "$status" -eq 2 ] || { echo "snell v5 tls 混淆/loon 应返回 2，实际 $status"; return 1; }
+
+    write_db '{"installed":["vless_reality"],"settings":{"ip":"1.2.3.4"},
+      "vless_reality":{"port":"443","uuid":"11111111-2222-3333-4444-555555555555","server_name":"www.debian.org",
+      "short_id":"abcd1234","public_key":"abc","dest":"www.debian.org:443","transport":"xhttp","xhttp_path":"/abcd1234"}}'
+    run proto_vless_reality_singbox
+    [ "$status" -eq 2 ] || { echo "xhttp/singbox 应返回 2，实际 $status"; return 1; }
+    run proto_vless_reality_loon
+    [ "$status" -eq 0 ] || { echo "xhttp/loon 应支持（Loon 3.5.4 起）：$output"; return 1; }
+    write_db '{"installed":["vless_reality"],"settings":{"ip":"1.2.3.4"},
+      "vless_reality":{"port":"443","uuid":"11111111-2222-3333-4444-555555555555","server_name":"www.debian.org",
+      "short_id":"abcd1234","public_key":"abc","dest":"www.debian.org:443","transport":"tcp"}}'
+    run proto_vless_reality_singbox
+    [ "$status" -eq 0 ] || { echo "tcp/singbox 应支持：$output"; return 1; }
+    run proto_vless_reality_loon
+    [ "$status" -eq 0 ] || { echo "tcp/loon 应支持：$output"; return 1; }
+
+    write_db '{"installed":["hysteria2"],"settings":{"ip":"1.2.3.4"},
+      "hysteria2":{"password":"p","port":"23456","sni":"bing.com","tls_mode":"self","obfs":"salamander","obfs_password":"obfspw"}}'
+    run proto_hysteria2_surge
+    [ "$status" -eq 2 ] || { echo "salamander/surge 应返回 2（需 Mac 6.4.3+），实际 $status"; return 1; }
+    run proto_hysteria2_loon
+    [ "$status" -eq 0 ] || { echo "salamander/loon 应支持：$output"; return 1; }
+    write_db '{"installed":["hysteria2"],"settings":{"ip":"1.2.3.4"},
+      "hysteria2":{"password":"p","port":"23456","sni":"bing.com","tls_mode":"self","obfs":"off"}}'
+    run proto_hysteria2_surge
+    [ "$status" -eq 0 ] || { echo "obfs=off 的 surge 应支持：$output"; return 1; }
+}
+
+@test "share_collect_unifies_render_loop_and_skips_unsupported_silently" {
+    local src="${BATS_TEST_DIRNAME}/../src/lib/share.sh"
+    # 5 个聚合渲染函数统一走 _share_collect，不再各自复制 for 循环
+    local n; n="$(grep -c '_share_collect ' "$src")"
+    [ "$n" -ge 6 ] || { echo "_share_collect 调用次数不足（$n）：聚合循环未统一"; return 1; }
+    local body; body="$(declare -f share_render_clash share_render_surge share_render_loon share_render_singbox share_render_uri_list)"
+    [[ "$body" != *'for key in "${OC_PROTOS[@]}"'* ]] || { echo "聚合渲染仍有各自复制的协议循环"; return 1; }
+
+    # 混合安装：不支持的节点被静默跳过（不刷"不支持"），支持的正常输出
+    net_ipv6() { return 0; }
+    write_db '{"installed":["mieru","snell","anytls"],"settings":{"ip":"1.2.3.4"},
+      "mieru":{"port":"2090","password":"deadbeef","username":"oneclick"},
+      "snell":{"port":"6160","psk":"testpsk1234567890","version":"6.0.1","major":"6","obfs":"off"},
+      "anytls":{"port":"8443","password":"pw123456789012","sni":"bing.com","tls_mode":"self"}}'
+    run share_render_surge stdout
+    [ "$status" -eq 0 ] || { echo "surge 聚合失败：$output"; return 1; }
+    [[ "$output" == *"= anytls,"* ]] || { echo "缺 anytls 节点：$output"; return 1; }
+    [[ "$output" == *"= snell,"* ]] || { echo "snell v6 应进 Surge：$output"; return 1; }
+    [[ "$output" != *"Mieru"* ]] || { echo "mieru 不支持 Surge，不应输出：$output"; return 1; }
+    [[ "$output" != *"不支持"* ]] || { echo "聚合时不应打印不支持提示：$output"; return 1; }
+
+    write_db '{"installed":["mieru","anytls"],"settings":{"ip":"1.2.3.4"},
+      "mieru":{"port":"2090","password":"deadbeef","username":"oneclick"},
+      "anytls":{"port":"8443","password":"pw123456789012","sni":"bing.com","tls_mode":"self"}}'
+    run share_render_singbox stdout
+    [ "$status" -eq 0 ] || { echo "singbox 聚合失败：$output"; return 1; }
+    [[ "$output" != *"Mieru"* ]] || { echo "singbox 不应含 mieru：$output"; return 1; }
+    [ "$(printf '%s' "$output" | jq -r '.outbounds | length')" -eq 2 ] || { echo "singbox outbound 数量不对"; return 1; }
+
+    # 全部不支持：整体返回 1 并给出「没有可用协议」
+    write_db '{"installed":["mieru"],"settings":{"ip":"1.2.3.4"},
+      "mieru":{"port":"2090","password":"deadbeef","username":"oneclick"}}'
+    run share_render_surge stdout
+    [ "$status" -ne 0 ] || { echo "只有 mieru 时 Surge 应失败"; return 1; }
+    [[ "$output" == *"没有可用的已安装协议"* ]] || { echo "缺空结果提示：$output"; return 1; }
+    [[ "$output" != *"不支持"* ]] || { echo "空结果路径也不应打印不支持提示：$output"; return 1; }
 }
 
 @test "mieru_unit_starts_proxy_and_skips_uds_hardening" {
@@ -1839,8 +1900,8 @@ EOF
     [[ "$output" == *"version: 4"* && "$output" != *"udp: true"* ]] || {
         echo "mihomo v4 不该声明 udp：$output"; return 1; }
 
-    run _share_unsupported snell loon
-    [ "$status" -ne 0 ] || { echo "snell v4/loon 不该跳过"; return 1; }
+    run proto_snell_loon
+    [ "$status" -eq 0 ] || { echo "snell v4/loon 应支持：$output"; return 1; }
 
     # URI 也要按实际大版本输出（曾经硬编码 version=6&mode=default）
     run proto_snell_link

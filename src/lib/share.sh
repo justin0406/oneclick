@@ -98,11 +98,14 @@ share_dual() {
         "$fn"
         return $?
     fi
-    local n=0
+    local n=0 st=0
     for ip in "${ips[@]}"; do
         OC_IP_OVERRIDE="$ip"
-        if ! out="$("$fn")"; then
-            rc=1
+        out="$("$fn")"; st=$?
+        if (( st != 0 )); then
+            # 保留渲染函数的返回码语义（OC-12）：2 = 客户端不支持（静默跳过），
+            # 1 = 真正的生成失败（警告）；只要有一个地址真失败就降级成 1。
+            if (( st == 1 || rc == 1 )); then rc=1; else rc="$st"; fi
             continue
         fi
         n=$((n + 1))
@@ -188,133 +191,113 @@ share_render_uri() {
     "$fn"
 }
 
-# 客户端本身没有该协议的实现（不是渲染失败）：聚合时静默跳过，
-# 否则「Surge/sing-box 不支持 Mieru」「sing-box 不支持 XHTTP」会被误报成
-# 「缺公网 IP 或状态库字段不全」，每次生成订阅都刷一遍假故障。
-_share_unsupported() {
-    local key="$1" fmt="$2"
-    case "$key:$fmt" in
-        mieru:surge|mieru:singbox) return 0 ;;
-        snell:loon)
-            # Loon 3.5.4 起支持 Snell v4/v5；v6 与 tls 混淆还没有实现
-            case "$(ocp_snell_db_major)" in
-                4|5) ;;
-                *) return 0 ;;
-            esac
-            [[ "$(db_get snell obfs off)" == "tls" ]] && return 0
-            ;;
-        vless_reality:singbox)
-            [[ "$(db_get vless_reality transport tcp)" == "xhttp" ]] && return 0
-            ;;
-        hysteria2:surge)
-            # Surge 的 salamander-password 需要 Mac 6.4.3+，iOS 未列出
-            [[ "$(db_get hysteria2 obfs off)" == "salamander" ]] && return 0
-            ;;
+# ===========================================================================
+# 统一收集器（OC-12）
+# ===========================================================================
+# 「不支持」只有一份真相：各协议 renderer 自己判断，返回约定退出码：
+#   0 = 成功（stdout 是片段）；2 = 该客户端/版本没有对应写法（不支持）；
+#   1 = 真正的生成失败（缺公网 IP / 状态库字段不全 / jq 出错）。
+# 聚合渲染统一走 _share_collect：返回 2 静默跳过（客户端没有该协议不是故障），
+# 返回 1 警告并跳过；不再在 share 层另维护一张兼容矩阵。
+
+# _share_unsup "<原因>" —— renderer 判定「客户端不支持」时的统一返回（rc=2）。
+# 直接调用（--link/--format）时向 stderr 说明原因；_share_collect 聚合时置
+# OC_SHARE_UNSUP_QUIET=1，避免整份订阅反复刷同一句"不支持"。
+_share_unsup() {
+    [[ "${OC_SHARE_UNSUP_QUIET:-0}" == "1" ]] || oc_err "${1:-该客户端不支持此协议/写法}"
+    return 2
+}
+
+# _share_fmt_label <format> —— 生成失败警告里的格式名（与历史文案保持逐字一致）
+_share_fmt_label() {
+    case "$1" in
+        clash)   printf 'Clash 片段' ;;
+        surge)   printf 'Surge 节点' ;;
+        loon)    printf 'Loon 节点' ;;
+        singbox) printf 'sing-box 片段' ;;
+        link)    printf 'URI' ;;
+        *)       printf '%s' "$1" ;;
     esac
-    return 1
+}
+
+# _share_collect <format> [key...] —— 收集已安装协议在该格式下的片段（stdout 每段按行拼接）
+# 不传 key 时按 OC_PROTOS 顺序遍历全部已安装协议。没有任何成功片段时返回 1。
+_share_collect() {
+    local fmt="$1"; shift
+    local key frag rc label
+    local -a keys=() frags=()
+    if (( $# > 0 )); then keys=("$@"); else keys=("${OC_PROTOS[@]}"); fi
+    label="$(_share_fmt_label "$fmt")"
+    # 局部作用域：仅本次聚合内压掉"不支持"提示（子壳里的 renderer 能继承这个变量）
+    local OC_SHARE_UNSUP_QUIET=1
+    for key in "${keys[@]}"; do
+        db_is_installed "$key" || continue
+        frag="$(share_dual "$key" "$fmt")"; rc=$?
+        if (( rc == 0 )); then
+            frags+=("$frag")
+        elif (( rc == 2 )); then
+            continue
+        else
+            oc_warn "跳过 $key：${label}生成失败（缺公网 IP 或状态库字段不全）"
+        fi
+    done
+    (( ${#frags[@]} > 0 )) || return 1
+    printf '%s\n' "${frags[@]}"
 }
 
 # share_render_clash [outfile|stdout] —— 只输出节点片段（可直接粘到已有 proxies: 下）
 share_render_clash() {
-    local out="${1:-stdout}" key fn frag body
-    local -a frags=()
+    local out="${1:-stdout}" body
     share_resolve_ips
-    for key in "${OC_PROTOS[@]}"; do
-        db_is_installed "$key" || continue
-        _share_unsupported "$key" clash && continue
-        if ! frag="$(share_dual "$key" clash)"; then
-            oc_warn "跳过 $key：Clash 片段生成失败（缺公网 IP 或状态库字段不全）"
-            continue
-        fi
-        frags+=("$frag")
-    done
-    if [[ ${#frags[@]} -eq 0 ]]; then
-        oc_err "没有可用的已安装协议，无法生成 Clash 订阅"
-        return 1
-    fi
-    body="$(for frag in "${frags[@]}"; do printf '%s\n' "$frag"; done)"
+    body="$(_share_collect clash)" || { oc_err "没有可用的已安装协议，无法生成 Clash 订阅"; return 1; }
     _share_write "Clash" "$out" "$body"
 }
 
 # share_render_surge [outfile|stdout] —— 只输出节点行（可直接粘到已有 [Proxy] 段）
 share_render_surge() {
-    local out="${1:-stdout}" key fn frag body
-    local -a frags=()
+    local out="${1:-stdout}" body
     share_resolve_ips
-    for key in "${OC_PROTOS[@]}"; do
-        db_is_installed "$key" || continue
-        _share_unsupported "$key" surge && continue
-        if ! frag="$(share_dual "$key" surge)"; then
-            oc_warn "跳过 $key：Surge 节点生成失败（缺公网 IP 或状态库字段不全）"
-            continue
-        fi
-        frags+=("$frag")
-    done
-    if [[ ${#frags[@]} -eq 0 ]]; then
-        oc_err "没有可用的已安装协议，无法生成 Surge 订阅"
-        return 1
-    fi
-    body="$(for frag in "${frags[@]}"; do printf '%s\n' "$frag"; done)"
+    body="$(_share_collect surge)" || { oc_err "没有可用的已安装协议，无法生成 Surge 订阅"; return 1; }
     _share_write "Surge" "$out" "$body"
 }
 
 # share_render_loon [outfile|stdout] —— 只输出节点行（可直接粘到已有 [Proxy] 段）
-# Loon 没有 Snell 支持（官方文档协议清单与订阅 URI 列表都不含 snell），这里跳过该节点。
+# Loon 3.5.4 起支持 Snell v4/v5、Mieru、XHTTP；版本边界由各 proto_*_loon 返回 2 决定。
 share_render_loon() {
-    local out="${1:-stdout}" key fn frag body
-    local -a frags=()
+    local out="${1:-stdout}" body
     share_resolve_ips
-    for key in "${OC_PROTOS[@]}"; do
-        db_is_installed "$key" || continue
-        _share_unsupported "$key" loon && continue
-        if ! frag="$(share_dual "$key" loon)"; then
-            oc_warn "跳过 $key：Loon 节点生成失败（缺公网 IP 或状态库字段不全）"
-            continue
-        fi
-        frags+=("$frag")
-    done
-    if [[ ${#frags[@]} -eq 0 ]]; then
-        oc_err "没有可用的已安装协议，无法生成 Loon 订阅"
-        return 1
-    fi
-    body="$(for frag in "${frags[@]}"; do printf '%s\n' "$frag"; done)"
+    body="$(_share_collect loon)" || { oc_err "没有可用的已安装协议，无法生成 Loon 订阅"; return 1; }
     _share_write "Loon" "$out" "$body"
 }
 
 # share_render_singbox [outfile|stdout] —— 完整 sing-box 配置（首个出站是 selector）
 # 默认不生成；仅在 --sub --format singbox / 菜单「仅生成 sing-box」时显式调用。
 share_render_singbox() {
-    local out="${1:-stdout}" key fn frag tag tags_json merged body
+    local out="${1:-stdout}" frag tag tags_json merged body collected
     local -a frags=() tags=()
     share_resolve_ips
-    for key in "${OC_PROTOS[@]}"; do
-        db_is_installed "$key" || continue
-        _share_unsupported "$key" singbox && continue
-        if ! frag="$(share_dual "$key" singbox)"; then
-            oc_warn "跳过 $key：sing-box 片段生成失败（缺公网 IP 或状态库字段不全）"
-            continue
-        fi
+    # 先按协议拿到原始片段（每个协议的片段可能有多行：双栈时一行一个 outbound），
+    # 再做 sing-box 特有的合法性校验 / 补 tag / 汇总。
+    collected="$(_share_collect singbox)" || { oc_err "没有可用的已安装协议，无法生成 sing-box 订阅"; return 1; }
+    while IFS= read -r frag; do
+        [[ -n "$frag" ]] || continue
         # share_dual 已保证每行是单行 JSON 对象且 tag 在双栈下唯一，
         # 这里只做合法性兜底。
-        local line
-        while IFS= read -r line; do
-            [[ -n "$line" ]] || continue
-            if ! printf '%s' "$line" | jq -e 'type == "object"' >/dev/null 2>&1; then
-                oc_warn "跳过 $key：sing-box 片段不是合法 JSON 对象"
+        if ! printf '%s' "$frag" | jq -e 'type == "object"' >/dev/null 2>&1; then
+            oc_warn "跳过 sing-box 片段：不是合法 JSON 对象"
+            continue
+        fi
+        tag="$(printf '%s' "$frag" | jq -r '.tag // empty' 2>/dev/null)"
+        if [[ -z "$tag" ]]; then
+            tag="sing-box"
+            frag="$(printf '%s' "$frag" | jq -c --arg t "$tag" '.tag = $t')" || {
+                oc_warn "跳过 sing-box 片段：无法补 tag"
                 continue
-            fi
-            tag="$(printf '%s' "$line" | jq -r '.tag // empty' 2>/dev/null)"
-            if [[ -z "$tag" ]]; then
-                tag="${OC_PROTO_TITLE[$key]:-$key}"
-                line="$(printf '%s' "$line" | jq -c --arg t "$tag" '.tag = $t')" || {
-                    oc_warn "跳过 $key：无法补 tag"
-                    continue
-                }
-            fi
-            frags+=("$line")
-            tags+=("$tag")
-        done <<< "$frag"
-    done
+            }
+        fi
+        frags+=("$frag")
+        tags+=("$tag")
+    done <<< "$collected"
     if [[ ${#frags[@]} -eq 0 ]]; then
         oc_err "没有可用的已安装协议，无法生成 sing-box 订阅"
         return 1
@@ -338,21 +321,10 @@ share_render_singbox() {
 
 # share_render_uri_list [outfile|stdout] —— 一行一个 URI（订阅 uri 格式用）
 share_render_uri_list() {
-    local out="${1:-stdout}" key fn uri body=""
+    local out="${1:-stdout}" body
     share_resolve_ips
-    for key in "${OC_PROTOS[@]}"; do
-        db_is_installed "$key" || continue
-        if ! uri="$(share_dual "$key" link)"; then
-            oc_warn "跳过 $key：URI 生成失败（缺公网 IP 或状态库字段不全）"
-            continue
-        fi
-        body+="$uri"$'\n'
-    done
-    if [[ -z "$body" ]]; then
-        oc_err "没有可用的已安装协议，无法生成 URI 列表"
-        return 1
-    fi
-    _share_write "URI 列表" "$out" "${body%$'\n'}"
+    body="$(_share_collect link)" || { oc_err "没有可用的已安装协议，无法生成 URI 列表"; return 1; }
+    _share_write "URI 列表" "$out" "$body"
 }
 
 # share_render_sub <format> —— 生成 /etc/oneclick/sub/oneclick-<format>.<ext>，stdout 只打印路径

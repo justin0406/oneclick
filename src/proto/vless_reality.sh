@@ -696,8 +696,8 @@ proto_vless_reality_singbox() {
     transport="$(ocp_vless_reality_transport)"
     if [[ "$transport" == "xhttp" ]]; then
         # sing-box 的 VLESS outbound 只支持 tcp/ws/http/h2/grpc/quic，文档里没有 xhttp
-        oc_err "sing-box 客户端不支持 XHTTP 传输；该节点请用 Surge/Loon/mihomo"
-        return 1
+        _share_unsup "sing-box 客户端不支持 XHTTP 传输；该节点请用 Surge/Loon/mihomo"
+        return 2
     fi
     ip="$(ocp_vless_reality_ip)"
     port="$(db_get "$key" port "")"

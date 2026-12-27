@@ -601,14 +601,14 @@ proto_mieru_clash() {
 
 # Surge 没有 Mieru 协议（手册 policies 清单里没有该项），聚合渲染侧静默跳过
 proto_mieru_surge() {
-    oc_err "Surge 不支持 Mieru 协议；该节点请用官方客户端 / mihomo"
-    return 1
+    _share_unsup "Surge 不支持 Mieru 协议；该节点请用官方客户端 / mihomo"
+    return 2
 }
 
 # sing-box 没有 Mieru 出站类型
 proto_mieru_singbox() {
-    oc_err "sing-box 不支持 Mieru 协议；该节点请用官方客户端 / mihomo"
-    return 1
+    _share_unsup "sing-box 不支持 Mieru 协议；该节点请用官方客户端 / mihomo"
+    return 2
 }
 
 # Loon 3.5.4 起支持 Mieru（官方文档 docs/Node：「Loon 使用 Mieru 的 TCP 传输」）：
