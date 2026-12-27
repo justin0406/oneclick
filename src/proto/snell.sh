@@ -131,38 +131,19 @@ ocp_snell_name() {
     printf 'Snell v%s' "${major:-$OC_SNELL_MAJOR}"
 }
 
-ocp_snell_dir() {
-    oc_proto_dir snell
-}
+ocp_snell_dir() { oc_proto_dir snell; }
 
-ocp_snell_cfg() {
-    printf '%s/snell-server.conf' "$(ocp_snell_dir)"
-}
+ocp_snell_cfg() { printf '%s/snell-server.conf' "$(ocp_snell_dir)"; }
 
-ocp_snell_bin() {
-    printf '%s/snell-server' "$OC_BIN_DIR"
-}
+ocp_snell_bin() { printf '%s/snell-server' "$OC_BIN_DIR"; }
 
-ocp_snell_unit() {
-    oc_unit_name snell
-}
+ocp_snell_unit() { oc_unit_name snell; }
 
 # 渲染/重生成前统一校验 PSK（OC-05）：非法字符会破坏 Surge 逗号参数表、Loon 引号、URI 与 YAML
-ocp_snell_creds_ok() {
-    oc_cred_ok snell psk "$(db_get snell psk "")"
-}
-
-# 默认端口：状态库已有值就沿用（重装/改端口后再装都保持同一个入口）
-ocp_snell_default_port() {
-    local port
-    port="$(db_get snell port "")"
-    printf '%s' "${port:-$(net_port_random)}"
-}
+ocp_snell_creds_ok() { oc_cred_ok snell psk "$(db_get snell psk "")"; }
 
 # 端口校验统一委托 lib/net.sh 的 _net_port_num（唯一权威实现，含去前导零）
-ocp_snell_port_ok() {
-    _net_port_num "${1:-}" >/dev/null
-}
+ocp_snell_port_ok() { _net_port_num "${1:-}" >/dev/null; }
 
 # 端口协商：统一走 oc_port_negotiate（OC-11/OC-14）。占用检测按版本区分：
 #   v5 是 QUIC 代理，启动时会明确要求"TCP 与 UDP 入站都要放行"，两个协议都要查；
@@ -304,13 +285,7 @@ ocp_snell_write_config() {
         oc_err "写入配置失败：$cfg"
         return 1
     }
-    chmod 600 "$tmp" 2>/dev/null || true
-    if ! mv -f -- "$tmp" "$cfg"; then
-        rm -f -- "$tmp"
-        oc_err "替换配置失败：$cfg"
-        return 1
-    fi
-    chmod 600 "$cfg" 2>/dev/null || true
+    oc_commit_secret "$tmp" "$cfg" || { oc_err "替换配置失败：$cfg"; return 1; }
 }
 
 # 从已有配置里读监听端口（重装/改端口时用来撤掉旧端口规则，避免规则越积越多）
@@ -319,31 +294,6 @@ ocp_snell_cfg_port() {
     [[ -f "$cfg" ]] || return 0
     # listen 可能是 "0.0.0.0:p" 或 "0.0.0.0:p,[::]:p"（双栈）：取第一个端点的端口。
     sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*[^,]*:\([0-9][0-9]*\).*/\1/p' "$cfg" | head -n1
-}
-
-ocp_snell_ip() {
-    local ip
-    # 双栈输出时由外层设置 OC_IP_OVERRIDE 指定本次渲染用的地址
-    if [[ -n "${OC_IP_OVERRIDE:-}" ]]; then
-        printf '%s' "$OC_IP_OVERRIDE"
-        return 0
-    fi
-    # share 层已解析过地址列表且结果为空：这里不再各自重新探测（OC-07）
-    [[ "${OC_IPS_RESOLVED:-0}" == "1" ]] && return 0
-    ip="$(db_setting ip)"
-    if [[ -z "$ip" ]]; then
-        ip="$(net_primary_ip)"
-    fi
-    printf '%s' "$ip"
-}
-
-# 主机名片段：IPv6 必须加方括号才能拼进 URI/Surge 行
-ocp_snell_host() {
-    local ip
-    ip="$(ocp_snell_ip)"
-    [[ -z "$ip" ]] && return 1
-    [[ "$ip" == *:* ]] && ip="[${ip}]"
-    printf '%s' "$ip"
 }
 
 # ---------- SPEC §10 契约函数 ----------
@@ -364,143 +314,79 @@ proto_snell_meta() {
 }
 
 proto_snell_install() {
-    local unit bin cfg port psk ver arch asset url tmp cur old_port ip major release dns
-    local prev_major=""
+    local unit bin cfg port psk ver arch asset cur major release dns prev_major=""
     local -a kv=()
-
     oc_require_root
     [[ -n "${OC_ARCH:-}" ]] || os_detect
-
     # 1. 判重：以 installed 登记为准，只有残留配置视为上次未完成
-    if db_has snell; then
-        if ! db_is_installed snell; then
-            oc_warn "检测到上次未完成的 Snell 安装（配置残留），本次将覆盖"
-        elif [[ "${OC_YES:-0}" == "1" ]]; then
-            oc_die "Snell 已安装；非交互模式不覆盖，请先卸载（oneclick --uninstall snell --yes）"
-        elif ! oc_confirm "Snell 已安装，是否重新安装（覆盖配置）？" n; then
-            oc_info "已取消"
-            return 0
-        fi
-    fi
-
+    oc_install_guard snell Snell \
+        --yes-msg "Snell 已安装；非交互模式不覆盖，请先卸载（oneclick --uninstall snell --yes）" || return 0
     # 0. 选版本：--snell-version > 已装版本（重装沿用）> 交互 > 默认 v6
     prev_major="$(ocp_snell_installed_major)"
     major="$(ocp_snell_choose_major)" || return 1
     release="${OC_SNELL_RELEASE[$major]:-$OC_SNELL_VER}"
-    if [[ -n "$prev_major" && "$prev_major" != "$major" ]]; then
-        oc_warn "将从 v${prev_major} 切换到 v${major}（配置文件与客户端参数都会相应改变）"
-    fi
+    [[ -n "$prev_major" && "$prev_major" != "$major" ]] && oc_warn "将从 v${prev_major} 切换到 v${major}（配置文件与客户端参数都会相应改变）"
     oc_title "安装 Snell v${major}"
-
     # 2. 残留清理与端口：先清上次中断留下的 unit（否则它自己的监听会被当成别人占用），
     #    再判端口，最后才下载，避免白下 10MB 才发现端口不可用。
     unit="$(ocp_snell_unit)"
     if ! db_has snell && [[ "$(svc_status "$unit")" != "not-found" ]]; then
-        oc_warn "发现上次安装残留的 systemd 单元 $unit，先清理"
-        svc_remove "$unit"
+        oc_warn "发现上次安装残留的 systemd 单元 $unit，先清理"; svc_remove "$unit"
     fi
     port="$(ocp_snell_ask_port "$major")" || return 1
-
     # 3. 依赖：Snell 是 zip 包，base 里的 unzip 已够用（dl_unzip 还会兜底安装）
     os_dep_install base || oc_die "基础依赖安装失败，无法继续"
-
     arch="$(ocp_snell_dl_arch "${OC_ARCH:-}" "$major")" || return 1
     bin="$(ocp_snell_bin)"
     ver=""
-    # 已装同主版本的二进制就复用，省一次 10MB 下载；主版本不是 6（比如上游脚本装的 v4）必须覆盖，
-    # 否则配置里的 mode 会被老版本当成未知键，链接声称 v6 实际却是 v4。
+    # 已装同主版本的二进制就复用；主版本不符（如上游脚本装的 v4）必须覆盖，否则配置键会打架。
     if [[ -x "$bin" ]]; then
-        # snell-server 把版本打到 stderr（[server_main] <NOTIFY> ...），必须合流才能读到
+        # snell-server 把版本打到 stderr（[server_main] <NOTIFY> ...），必须合流才能读到；
+        # 输出形如 "2026-11-09 00:02:34.504121 ... snell-server v6.0.0"，只认 v 前缀版本号。
         cur="$("$bin" --version 2>&1 | head -n1 || true)"
-        # 输出形如 "2026-11-09 00:02:34.504121 ... snell-server v6.0.0"，直接抓数字会先命中
-        # 时间戳里的小数（34.504121），所以只认 v 前缀的版本号。
         cur="$(printf '%s' "$cur" | grep -oE 'v[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1)"
         cur="${cur#v}"
         if [[ "${cur%%.*}" == "$major" ]]; then
-            ver="$cur"
-            oc_ok "复用已安装的 snell-server ${cur}：$bin"
+            ver="$cur"; oc_ok "复用已安装的 snell-server ${cur}：$bin"
         elif [[ -n "$cur" ]]; then
             oc_warn "已有 snell-server ${cur} 与所选大版本 v${major} 不符，将覆盖为 v${release}"
         fi
     fi
     if [[ -z "$ver" ]]; then
         asset="snell-server-v${release}-linux-${arch}.zip"
-        url="https://dl.nssurge.com/snell/${asset}"
-        tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-snell.XXXXXX")" || oc_die "创建临时目录失败"
         oc_info "下载 Snell v${release}（linux-${arch}）..."
-        if ! dl_verify_fetch "$url" "$tmp/snell.zip" none "$asset" "${OC_SNELL_SHA256[$asset]:-}"; then
-            rm -rf -- "$tmp"
-            oc_die "Snell 下载失败（dl.nssurge.com 可能限流或不可达）；可稍后重试或手动放到 $bin"
+        # 静态表兜底：dl.nssurge.com 不提供校验文件或 API，只能对代码内置版本做哈希校验。
+        if ! oc_dl_fetch_extract "$bin" "https://dl.nssurge.com/snell/${asset}" "$asset" \
+                none "${OC_SNELL_SHA256[$asset]:-}" "" zip snell-server oneclick-snell-dl \
+                "压缩包内未找到 snell-server"; then
+            oc_die "Snell 下载或校验失败（dl.nssurge.com 可能限流或不可达）；可稍后重试或手动放到 $bin"
         fi
-        # 静态表兜底：dl.nssurge.com 不提供任何校验文件或 API，
-        # 只能对代码内置的版本做哈希校验；其它版本仅结构校验。
-        if ! dl_verify_sha "$tmp/snell.zip" "${OC_SNELL_SHA256[$asset]:-}"; then
-            rm -rf -- "$tmp"
-            oc_die "Snell 校验失败（版本 v${release} 的资产哈希与代码内记录不符）"
-        fi
-        if ! dl_unzip "$tmp/snell.zip" "$tmp/x"; then
-            rm -rf -- "$tmp"
-            oc_die "Snell 压缩包解压失败"
-        fi
-        if [[ ! -f "$tmp/x/snell-server" ]]; then
-            rm -rf -- "$tmp"
-            oc_die "压缩包内未找到 snell-server"
-        fi
-        if ! install -m 755 "$tmp/x/snell-server" "$bin"; then
-            rm -rf -- "$tmp"
-            oc_die "安装 snell-server 到 $bin 失败"
-        fi
-        rm -rf -- "$tmp"
-        if ! "$bin" --version >/dev/null 2>&1; then
-            # 这里不直接判死：静态 Go 二进制正常都能跑，真跑不起来时下面的启动校验
-            # 会带着 journalctl 日志报错，比这里一句话更好排查。
-            oc_warn "snell-server 版本自检失败（继续，启动阶段会暴露真实原因）"
-        fi
-        ver="$release"
-        oc_ok "snell-server v${ver} 已安装：$bin"
+        # 不直接判死：静态 Go 二进制正常都能跑，真跑不起来时下面启动校验会带日志报错，更好排查。
+        "$bin" --version >/dev/null 2>&1 || oc_warn "snell-server 版本自检失败（继续，启动阶段会暴露真实原因）"
+        ver="$release"; oc_ok "snell-server v${ver} 已安装：$bin"
     fi
-
     # 4. 凭据
     psk="$(ocp_snell_psk)" || oc_die "生成 PSK 失败（os_random_token / openssl 不可用？）"
     [[ -n "$psk" ]] || oc_die "PSK 为空，已中止"
-
-    # 5. 配置（600）。先记下旧配置端口，成功后撤旧端口规则
-    #    --snell-dns 优先；否则沿用已装值的，都没写就 default（Surge 官方默认）。
+    # 5. 配置（600）：--snell-dns 优先；否则沿用已装值，都没写就 default（Surge 官方默认）
     if [[ -n "${OC_ARG_SNELL_DNS:-}" ]]; then
         ocp_snell_dns_valid "$OC_ARG_SNELL_DNS" || oc_die "--snell-dns 只能是 default / prefer-ipv4 / prefer-ipv6 / ipv4-only / ipv6-only（收到：$OC_ARG_SNELL_DNS）"
         dns="$OC_ARG_SNELL_DNS"
-    else
-        dns="$(ocp_snell_dns)"
-    fi
+    else dns="$(ocp_snell_dns)"; fi
     cfg="$(ocp_snell_cfg)"
-    old_port="$(ocp_snell_cfg_port "$cfg")"
     ocp_snell_write_config "$port" "$psk" "$major" \
         "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$dns" || oc_die "写入 Snell 配置失败"
     oc_ok "配置已写入：$cfg"
-
-    # 6. systemd：重装时先 stop。svc_start 对已运行的服务是空操作，
-    #    不先停就会"启动成功"但仍在跑旧配置。
+    # 6. systemd：重装先 stop（oc_service_cycle start），否则 svc_start 空操作、继续跑旧配置
     svc_create "$unit" "$bin -c $cfg" "OneClick Snell v${major} (snell-server)"
-    if ! oc_service_cycle "$unit" start; then
-        oc_err "Snell 启动失败，最近日志："
-        svc_logs "$unit" 30 >&2
-        oc_die "安装中止（配置保留在 $cfg，修正后可用 oneclick --regen snell 重试）"
-    fi
-    oc_ok "服务已启动：$unit"
-
+    oc_install_start_unit "$unit" "Snell" "安装中止（配置保留在 $cfg，修正后可用 oneclick --regen snell 重试）" 2
     # 8. 状态库：一次批量写全（单次加锁 + 单次 jq），最后才 mark_installed
     kv=(port "$port" psk "$psk" major "$major")
-    if [[ "$major" == "5" ]]; then
-        kv+=(obfs "$(db_get snell obfs "off")")
-    else
-        kv+=(mode "default")
-    fi
+    if [[ "$major" == "5" ]]; then kv+=(obfs "$(db_get snell obfs "off")"); else kv+=(mode "default"); fi
     kv+=(dns "$dns" version "$ver" created "$(os_now)")
     db_set_many snell "${kv[@]}"
     db_mark_installed snell
-    ip="$(net_primary_ip)"
-    [[ -n "$ip" ]] && db_setting ip "$ip"
-
+    oc_save_public_ip
     # 9. 收尾
     oc_hr
     oc_ok "Snell v${major} 安装完成"
@@ -532,8 +418,9 @@ proto_snell_uninstall() {
 
 # 升级 / 切换 snell-server 版本。
 # dl.nssurge.com 没有版本索引，所以"最新版"无从查询——但支持切大版本：
-# 不给版本时保持当前大版本并提示；给 --kernel-version 可升到指定发行版，
+# 不给版本时用当前大版本的钉死发行版；给 --kernel-version 可升到指定发行版，
 # 给 --snell-version 4|5|6 可整体切换大版本（配置键与客户端参数会随之改变）。
+# 换版本后配置必须按新版本重写；重启失败时二进制与配置一起回滚到旧版本格式。
 proto_snell_upgrade() {
     local bin cfg unit cur major prev_major target_ver release asset tmp bak now
     local arg="${1:-}"
@@ -568,64 +455,49 @@ proto_snell_upgrade() {
 
     # 版本号里可能带 v 前缀，统一去掉；同时推断目标大版本
     target_ver="${target_ver#v}"
-    major="$(ocp_snell_major_of "$target_ver")" || {
-        oc_err "无法识别版本 ${target_ver} 的大版本（应为 5.x 或 6.x）"
-        return 1
-    }
-    ocp_snell_version_supported "$major" || {
-        oc_err "Snell v${major} 在 ${OC_ARCH} 上没有官方构建"
-        return 1
-    }
+    major="$(ocp_snell_major_of "$target_ver")" || { oc_err "无法识别版本 ${target_ver} 的大版本（应为 5.x 或 6.x）"; return 1; }
+    ocp_snell_version_supported "$major" || { oc_err "Snell v${major} 在 ${OC_ARCH} 上没有官方构建"; return 1; }
     if [[ -n "$cur" && "$cur" == "$target_ver" && "$major" == "$prev_major" ]]; then
-        oc_ok "snell-server 已是 ${cur}"
-        return 0
+        oc_ok "snell-server 已是 ${cur}"; return 0
     fi
     oc_info "snell-server：${cur:-未知} → ${target_ver}（v${major}）"
-    if [[ "$major" != "$prev_major" ]]; then
-        oc_warn "大版本切换：配置键与客户端参数会相应改变（v5 用 obfs，v6 用 mode）"
-    fi
+    [[ "$major" != "$prev_major" ]] && oc_warn "大版本切换：配置键与客户端参数会相应改变（v5 用 obfs，v6 用 mode）"
 
-    asset="snell-server-v${target_ver}-linux-$(ocp_snell_dl_arch "${OC_ARCH:-}" "$major")" || return 1
+    local dl_arch
+    dl_arch="$(ocp_snell_dl_arch "${OC_ARCH:-}" "$major")" || return 1
+    asset="snell-server-v${target_ver}-linux-${dl_arch}"
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-snell-up.XXXXXX")" || return 1
-    if ! dl_verify_fetch "https://dl.nssurge.com/snell/${asset}.zip" "$tmp/snell.zip" none "${asset}.zip" \
-            "${OC_SNELL_SHA256[${asset}.zip]:-}"; then
+    if ! oc_dl_fetch_extract "$tmp/snell-server" "https://dl.nssurge.com/snell/${asset}.zip" \
+            "${asset}.zip" none "${OC_SNELL_SHA256[${asset}.zip]:-}" "" zip snell-server \
+            oneclick-snell-dl "压缩包内未找到 snell-server"; then
         rm -rf "$tmp"; return 1
     fi
-    dl_verify_sha "$tmp/snell.zip" "${OC_SNELL_SHA256[${asset}.zip]:-}" || { rm -rf "$tmp"; return 1; }
-    if ! dl_unzip "$tmp/snell.zip" "$tmp/x" || [[ ! -f "$tmp/x/snell-server" ]]; then
-        rm -rf "$tmp"; oc_err "压缩包内未找到 snell-server"; return 1
-    fi
-    if ! oc_bin_runnable "$tmp/x/snell-server"; then
+    if ! oc_bin_runnable "$tmp/snell-server"; then
         rm -rf "$tmp"; oc_err "下载的 snell-server 无法执行（版本不存在或架构不匹配）"; return 1
     fi
 
     bak="$(oc_upgrade_begin "$bin")" || { rm -rf "$tmp"; return 1; }
-    if ! oc_upgrade_install "$tmp/x/snell-server" "$bin"; then
+    if ! oc_upgrade_install "$tmp/snell-server" "$bin"; then
         rm -rf "$tmp"; oc_upgrade_rollback "$bak" "$bin"; return 1
     fi
     rm -rf "$tmp"
 
-    # 换版本后配置必须按新版本重写，否则 v5 会拿到 mode 键、v6 会拿到 obfs 键
     local port psk
     port="$(db_get snell port "")"
     psk="$(db_get snell psk "")"
-    ocp_snell_write_config "$port" "$psk" "$major" \
-        "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$(ocp_snell_dns)" || {
-        oc_upgrade_rollback "$bak" "$bin"
-        oc_err "按新版本重写配置失败，已回滚"
-        return 1
-    }
+    if ! ocp_snell_write_config "$port" "$psk" "$major" \
+            "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$(ocp_snell_dns)"; then
+        oc_upgrade_rollback "$bak" "$bin"; oc_err "按新版本重写配置失败，已回滚"; return 1
+    fi
 
     if ! oc_upgrade_service_restart "$unit" "$was_active"; then
-        oc_err "新版本 snell-server 启动失败，正在回滚："
-        svc_logs "$unit" 20 >&2
+        oc_err "新版本 snell-server 启动失败，正在回滚："; svc_logs "$unit" 20 >&2
         oc_upgrade_rollback "$bak" "$bin"
         # 配置也要回滚到旧版本格式
         ocp_snell_write_config "$port" "$psk" "$prev_major" \
             "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$(ocp_snell_dns)" >/dev/null 2>&1
         oc_upgrade_service_restart "$unit" "$was_active"
-        oc_err "已回滚到 ${cur:-旧版本}"
-        return 1
+        oc_err "已回滚到 ${cur:-旧版本}"; return 1
     fi
 
     oc_upgrade_commit "$bak"
@@ -637,48 +509,42 @@ proto_snell_upgrade() {
     oc_ok "Snell 内核已升级并重启（v${major}）"
 }
 
-proto_snell_status() {
-    proto_status_std snell
+proto_snell_status() { proto_status_std snell; }
+
+# 渲染公共装载（OC-11 二期）：已装/凭据校验 + 节点字段载入 N_* 全局
+# 用法：ocp_snell_load host|ip
+ocp_snell_load() {
+    if ! db_has snell; then oc_err "Snell 未安装"; return 1; fi
+    ocp_snell_creds_ok || return 1
+    N_PORT="$(db_get snell port "")"; N_PSK="$(db_get snell psk "")"
+    [[ -n "$N_PORT" && -n "$N_PSK" ]] || { oc_err "状态库缺少 port/psk，请重新安装"; return 1; }
+    if [[ "${1:-ip}" == "host" ]]; then
+        N_HOST="$(oc_server_host)" || { oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"; return 1; }
+    else
+        N_HOST="$(oc_server_ip)"
+        [[ -n "$N_HOST" ]] || { oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"; return 1; }
+    fi
+    N_NAME="$(ocp_snell_name)"; N_MAJOR="$(ocp_snell_db_major)"
+    N_OBFS="$(db_get snell obfs "off")"; N_OBFS_HOST="$(db_get snell obfs_host "")"
 }
 
 proto_snell_link() {
-    local port psk host name major q
-    if ! db_has snell; then
-        oc_err "Snell 未安装"
-        return 1
-    fi
-    ocp_snell_creds_ok || return 1
-    port="$(db_get snell port "")"
-    psk="$(db_get snell psk "")"
-    [[ -n "$port" && -n "$psk" ]] || {
-        oc_err "状态库缺少 port/psk，请重新安装"
-        return 1
-    }
-    host="$(ocp_snell_host)" || {
-        oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"
-        return 1
-    }
-    name="$(ocp_snell_name)"
-    major="$(ocp_snell_db_major)"
-    # 官方没有标准化 URI。PSK 直接放 userinfo（不 base64）。
-    # v6 带 mode；v5 带 obfs（若启用）。空格编码成 %20。
-    if [[ "$major" == "4" || "$major" == "5" ]]; then
-        q="version=${major}"
-        local obfs; obfs="$(db_get snell obfs "off")"
-        [[ "$obfs" == "http" || "$obfs" == "tls" ]] && q+="&obfs=${obfs}"
+    ocp_snell_load host || return 1
+    local q
+    # 官方没有标准化 URI。PSK 直接放 userinfo（不 base64）。v6 带 mode；v4/v5 带 version 与可选 obfs。
+    if [[ "$N_MAJOR" == "4" || "$N_MAJOR" == "5" ]]; then
+        q="version=${N_MAJOR}"
+        [[ "$N_OBFS" == "http" || "$N_OBFS" == "tls" ]] && q+="&obfs=${N_OBFS}"
     else
         q="version=6&mode=default"
     fi
-    printf 'snell://%s@%s:%s?%s#%s\n' "$psk" "$host" "$port" "$q" "${name// /%20}"
+    printf 'snell://%s@%s:%s?%s#%s\n' "$N_PSK" "$N_HOST" "$N_PORT" "$q" "${N_NAME// /%20}"
 }
 
 proto_snell_regen() {
-    local unit bin cfg port psk old_port major
+    local unit bin cfg port psk major
     oc_require_root
-    if ! db_has snell; then
-        oc_err "Snell 未安装，无法重生成配置"
-        return 1
-    fi
+    if ! db_has snell; then oc_err "Snell 未安装，无法重生成配置"; return 1; fi
     port="$(db_get snell port "")"
     psk="$(db_get snell psk "")"
     ocp_snell_port_ok "$port" || {
@@ -696,7 +562,6 @@ proto_snell_regen() {
     }
 
     cfg="$(ocp_snell_cfg)"
-    old_port="$(ocp_snell_cfg_port "$cfg")"
     major="$(ocp_snell_db_major)"
     ocp_snell_write_config "$port" "$psk" "$major" \
         "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$(ocp_snell_dns)" || {
@@ -708,11 +573,7 @@ proto_snell_regen() {
     # 这样菜单里的"改端口/换凭据"在任何情况下都能生效。
     unit="$(ocp_snell_unit)"
     svc_create "$unit" "$bin -c $cfg" "OneClick Snell v${major} (snell-server)"
-    if ! oc_service_cycle "$unit" restart; then
-        oc_err "重启后服务未运行，最近日志："
-        svc_logs "$unit" 30 >&2
-        return 1
-    fi
+    oc_regen_restart "$unit" 2 || return 1
 
     oc_ok "配置已重生成并重启：$cfg"
     proto_snell_status | head -n1
@@ -720,112 +581,54 @@ proto_snell_regen() {
 }
 
 proto_snell_clash() {
-    local port psk host name major obfs
-    if ! db_has snell; then
-        oc_err "Snell 未安装"
-        return 1
-    fi
-    ocp_snell_creds_ok || return 1
-    port="$(db_get snell port "")"
-    psk="$(db_get snell psk "")"
-    host="$(ocp_snell_ip)"
-    [[ -n "$host" ]] || {
-        oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"
-        return 1
-    }
-    name="$(ocp_snell_name)"
-    major="$(ocp_snell_db_major)"
-    printf '  - name: "%s"\n' "$name"
+    ocp_snell_load ip || return 1
+    printf '  - name: "%s"\n' "$N_NAME"
     printf '    type: snell\n'
-    printf '    server: "%s"\n' "$host"
-    printf '    port: %s\n' "$port"
-    printf '    psk: "%s"\n' "$psk"
-    printf '    version: %s\n' "$major"
-    if [[ "$major" == "5" || "$major" == "4" ]]; then
-        obfs="$(db_get snell obfs "off")"
-        if [[ "$obfs" == "http" || "$obfs" == "tls" ]]; then
+    printf '    server: "%s"\n' "$N_HOST"
+    printf '    port: %s\n' "$N_PORT"
+    printf '    psk: "%s"\n' "$N_PSK"
+    printf '    version: %s\n' "$N_MAJOR"
+    if [[ "$N_MAJOR" == "5" || "$N_MAJOR" == "4" ]]; then
+        if [[ "$N_OBFS" == "http" || "$N_OBFS" == "tls" ]]; then
             printf '    obfs-opts:\n'
-            printf '      mode: %s\n' "$obfs"
-            [[ -n "$(db_get snell obfs_host "")" ]] && printf '      host: %s\n' "$(db_get snell obfs_host "")"
+            printf '      mode: %s\n' "$N_OBFS"
+            [[ -n "$N_OBFS_HOST" ]] && printf '      host: %s\n' "$N_OBFS_HOST"
         fi
-        # v4 只有 TCP，不声明 UDP；v5 才有
-        # 注意写成 if 而不是 `[[ ... ]] && printf`：后者在 v4 上返回 1，
-        # 会把整个函数（以及批量渲染）判成失败。
-        if [[ "$major" == "5" ]]; then
-            printf '    udp: true\n'
-        fi
+        # v4 只有 TCP，不声明 UDP；v5 才有（写成 if 而不是 &&，避免 v4 返回 1 把批量渲染判成失败）
+        if [[ "$N_MAJOR" == "5" ]]; then printf '    udp: true\n'; fi
     else
-        # mihomo 的 snell outbound 支持 version 1–6（v3/4/5/6 才支持 udp），v6 不会被内核拒绝；
-        # mode 是 v6 专属的可选参数（default|unshaped|unsafe-raw），写在非 v6 上会直接报错。
-        # 片段里省略 mode 是安全的：mihomo 省略时按 default 解析（transport/snell/v6.go 的
-        # ParseV6Mode("") 返回 V6ModeDefault），而本项目服务端配置固定写 mode = default
-        # （见 ocp_snell_write_config），两端一致。若把服务端 mode 改成 unshaped/unsafe-raw，
-        # 这里必须同步补 mode，否则握手失败。
+        # mihomo 支持 Snell v1-v6（v6 的 mode 可选，省略即 default，需与服务端一致）；v6 也可用 Surge 或 sing-box >= 1.14
         printf '  # mihomo 支持 Snell v1-v6（v6 的 mode 可选，省略即 default，需与服务端一致）；v6 也可用 Surge 或 sing-box >= 1.14\n'
         printf '    udp: true\n'
     fi
 }
 
 proto_snell_surge() {
-    local port psk host name major line obfs
-    if ! db_has snell; then
-        oc_err "Snell 未安装"
-        return 1
-    fi
-    ocp_snell_creds_ok || return 1
-    port="$(db_get snell port "")"
-    psk="$(db_get snell psk "")"
-    host="$(ocp_snell_ip)"
-    [[ -n "$host" ]] || {
-        oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"
-        return 1
-    }
-    name="$(ocp_snell_name)"
-    major="$(ocp_snell_db_major)"
-    # v6 用 mode；v5 用 obfs。reuse/ecn 是 Surge 侧优化项，对端不支持会自动忽略。
-    if [[ "$major" == "5" || "$major" == "4" ]]; then
-        line="$name = snell, $host, $port, psk=$psk, version=$major"
-        obfs="$(db_get snell obfs "off")"
-        [[ "$obfs" == "http" || "$obfs" == "tls" ]] && line+=", obfs=$obfs"
-        [[ -n "$(db_get snell obfs_host "")" && "$obfs" != "off" ]] && line+=", obfs-host=$(db_get snell obfs_host "")"
+    ocp_snell_load ip || return 1
+    local line
+    # v6 用 mode；v4/v5 用 obfs。reuse/ecn 是 Surge 侧优化项，对端不支持会自动忽略。
+    if [[ "$N_MAJOR" == "5" || "$N_MAJOR" == "4" ]]; then
+        line="$N_NAME = snell, $N_HOST, $N_PORT, psk=$N_PSK, version=$N_MAJOR"
+        [[ "$N_OBFS" == "http" || "$N_OBFS" == "tls" ]] && line+=", obfs=$N_OBFS"
+        [[ -n "$N_OBFS_HOST" && "$N_OBFS" != "off" ]] && line+=", obfs-host=$N_OBFS_HOST"
     else
-        line="$name = snell, $host, $port, psk=$psk, version=6, mode=default"
+        line="$N_NAME = snell, $N_HOST, $N_PORT, psk=$N_PSK, version=6, mode=default"
     fi
     line+=", reuse=true, tfo=true, ecn=true"
     printf '%s\n' "$line"
 }
 
 proto_snell_singbox() {
-    local port psk host name major
-    if ! db_has snell; then
-        oc_err "Snell 未安装"
-        return 1
-    fi
-    ocp_snell_creds_ok || return 1
-    port="$(db_get snell port "")"
-    psk="$(db_get snell psk "")"
-    host="$(ocp_snell_ip)"
-    [[ -n "$host" ]] || {
-        oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"
-        return 1
-    }
-    name="$(ocp_snell_name)"
-    # sing-box 自 1.14.0 起支持 Snell v6（outbound/snell：version + mode），
-    # 所以这里给合法对象，不需要像 mihomo 那样退回失败。
-    local major; major="$(ocp_snell_db_major)"
-    # sing-box 的 snell outbound 只支持 v4/v6，不认 v5（实测 1.14.4：
-    # version=5 直接 "unsupported version: 5"）。与其产出起不来的配置，不如报错。
-    if [[ "$major" == "5" ]]; then
-        oc_err "sing-box 不支持 Snell v5（仅支持 v4/v6）；请改用 Surge 或 Loon，或把节点切到 v4/v6"
-        return 1
+    ocp_snell_load ip || return 1
+    # sing-box 的 snell outbound 只支持 v4/v6，不认 v5（实测 1.14.4：version=5 直接 "unsupported version: 5"）
+    if [[ "$N_MAJOR" == "5" ]]; then
+        _share_unsup "sing-box 不支持 Snell v5（仅支持 v4/v6）；请改用 Surge 或 Loon，或把节点切到 v4/v6"
+        return 2
     fi
     # PSK 走环境变量传给 jq，不进 argv（同 OC-02 约定）
-    OC_JQ_PSK="$psk" jq -c -n \
-        --argjson port "$port" \
-        --argjson ver "$major" \
-        --arg server "$host" \
-        --arg tag "$name" \
-        '{
+    OC_JQ_PSK="$N_PSK" jq -c -n \
+        --argjson port "$N_PORT" --argjson ver "$N_MAJOR" --arg server "$N_HOST" --arg tag "$N_NAME" '
+        {
             type: "snell",
             tag: $tag,
             server: $server,
@@ -840,39 +643,28 @@ proto_snell_singbox() {
 #   名称 = Snell,服务器,端口,"PSK",version=5
 # 本脚本只装 v5/v6，所以只有 v5 能渲染；v6 Loon 还没实现，必须报错而不是产出
 # 一条起不来的节点。Loon 侧只实现了 obfs=http（没有 obfs-uri 之外的 tls 混淆）。
+# Loon 自 3.5.4(1017) 起支持 Snell v4/v5（官方文档 docs/Node，标题 Snell）：
+#   名称 = Snell,服务器,端口,"PSK",version=5
+# v6 尚未实现，必须报不支持而不是产出起不来的节点；Loon 只实现 obfs=http。
 proto_snell_loon() {
-    local port psk host name major line obfs
-    if ! db_has snell; then
-        oc_err "Snell 未安装"
-        return 1
+    ocp_snell_load ip || return 1
+    if [[ "$N_MAJOR" != "4" && "$N_MAJOR" != "5" ]]; then
+        _share_unsup "Loon 只支持 Snell v4/v5，不支持 v${N_MAJOR}；该节点请用 Surge"
+        return 2
     fi
-    ocp_snell_creds_ok || return 1
-    port="$(db_get snell port "")"
-    psk="$(db_get snell psk "")"
-    host="$(ocp_snell_ip)"
-    [[ -n "$host" ]] || {
-        oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"
-        return 1
-    }
-    major="$(ocp_snell_db_major)"
-    if [[ "$major" != "4" && "$major" != "5" ]]; then
-        oc_err "Loon 只支持 Snell v4/v5，不支持 v${major}；该节点请用 Surge"
-        return 1
-    fi
-    name="$(oc_loon_name snell)"
-    line="${name} = Snell,${host},${port},\"${psk}\",version=${major}"
-    obfs="$(db_get snell obfs "off")"
-    case "$obfs" in
+    local line
+    line="$(oc_loon_name snell) = Snell,${N_HOST},${N_PORT},\"${N_PSK}\",version=${N_MAJOR}"
+    case "$N_OBFS" in
         http)
             line+=",obfs=http"
-            [[ -n "$(db_get snell obfs_host "")" ]] && line+=",obfs-host=$(db_get snell obfs_host "")"
+            [[ -n "$N_OBFS_HOST" ]] && line+=",obfs-host=${N_OBFS_HOST}"
             ;;
         tls)
-            oc_err "Loon 只实现了 Snell 的 http 混淆，tls 混淆无法渲染；请改用 Surge 或关掉混淆"
-            return 1
+            _share_unsup "Loon 只实现了 Snell 的 http 混淆，tls 混淆无法渲染；请改用 Surge 或关掉混淆"
+            return 2
             ;;
     esac
     # v4 只有 TCP，不声明 UDP；v5 才有 UDP 转发
-    [[ "$major" == "5" ]] && line+=",udp=true"
+    [[ "$N_MAJOR" == "5" ]] && line+=",udp=true"
     printf '%s\n' "$line"
 }

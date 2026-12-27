@@ -9,12 +9,38 @@ _dl_is_gh() {
     esac
 }
 
+# _dl_mirror_prefix —— 取当前生效的 GitHub 镜像前缀（OC_GH_PROXY > settings.gh_proxy）
+_dl_mirror_prefix() {
+    local prefix="${OC_GH_PROXY:-}"
+    [[ -n "$prefix" ]] || prefix="$(db_get settings gh_proxy "")"
+    printf '%s' "$prefix"
+}
+
+# _dl_warn_insecure_mirror <prefix> —— 非 https 镜像前缀告警（OC-17）
+# 只告警不阻断解析：真正的下载默认被 --proto '=https' 拦下，用户显式
+# OC_ALLOW_HTTP=1 才放行明文源。提示走 stderr，不污染 $() 返回值。
+_dl_warn_insecure_mirror() {
+    local prefix="$1"
+    [[ -n "$prefix" ]] || return 0
+    [[ "$prefix" == https://* ]] && return 0
+    oc_warn "GitHub 镜像前缀不是 https://（${prefix%/}）：明文镜像可被篡改，默认拒绝下载；确认可信可设 OC_ALLOW_HTTP=1 放行" >&2
+    return 0
+}
+
+# _dl_curl_proto —— 设置全局数组 OC_DL_CURL_PROTO 为下载/查询用 curl 的协议限制参数（OC-17）
+# 默认只允许 https（含重定向），防降级到 http；OC_ALLOW_HTTP=1 时只放开 http/https。
+# 用法：_dl_curl_proto; local -a cproto=("${OC_DL_CURL_PROTO[@]}"); curl "${cproto[@]}" ...
+_dl_curl_proto() {
+    if [[ "${OC_ALLOW_HTTP:-0}" == "1" ]]; then
+        OC_DL_CURL_PROTO=(--proto '=http,https' --proto-redir '=http,https')
+    else
+        OC_DL_CURL_PROTO=(--proto '=https' --proto-redir '=https')
+    fi
+}
+
 dl_mirror_url() {
     local url="$1" prefix=""
-    prefix="${OC_GH_PROXY:-}"
-    if [[ -z "$prefix" ]]; then
-        prefix="$(db_get settings gh_proxy "")"
-    fi
+    prefix="$(_dl_mirror_prefix)"
     [[ -z "$prefix" ]] && { printf '%s' "$url"; return 0; }
     _dl_is_gh "$url" || { printf '%s' "$url"; return 0; }
     printf '%s/%s' "${prefix%/}" "$url"
@@ -25,8 +51,8 @@ dl_mirror_url() {
 #   也能替换同名 .dgst/.sha256，两边都走镜像等于没校验。
 dl_fetch() {
     local url="$1" out="$2" sha="${3:-}" direct="${4:-0}"
-    local -a urls=()
-    local m tmp src attempt ok=0
+    local -a urls=() cproto=()
+    local m tmp src ok=0
     if [[ "$direct" == "1" ]]; then
         urls=("$url")
     else
@@ -34,17 +60,19 @@ dl_fetch() {
         # 配了镜像就优先走镜像：国内用户设镜像正是因为直连不通，
         # 先试直连要白耗 3×10s 连接超时才轮到镜像。镜像失败再回退直连。
         if [[ "$m" != "$url" ]]; then
+            _dl_warn_insecure_mirror "$(_dl_mirror_prefix)"
             urls=("$m" "$url")
         else
             urls=("$url")
         fi
     fi
+    _dl_curl_proto; cproto=("${OC_DL_CURL_PROTO[@]}")
     mkdir -p "$(dirname "$out")" 2>/dev/null || true
     tmp="${out}.part.$$"
     for src in "${urls[@]}"; do
-        for attempt in 1 2 3; do
+        for _ in 1 2 3; do
             # no-cache：get.hy2.sh 同款，防止镜像/CDN 缓存返回旧版本二进制
-            if curl -fL -H 'Cache-Control: no-cache' --connect-timeout 10 --max-time 900 --retry 1 -o "$tmp" "$src" >/dev/null 2>&1; then
+            if curl -fL "${cproto[@]}" -H 'Cache-Control: no-cache' --connect-timeout 10 --max-time 900 --retry 1 -o "$tmp" "$src" >/dev/null 2>&1; then
                 ok=1; break 2
             fi
             rm -f "$tmp"; sleep 1
@@ -71,20 +99,23 @@ dl_fetch() {
 # 需要不带 v 的纯版本号用 dl_latest_ver
 dl_latest_tag() {
     local repo="$1" api tag prefix
+    local -a cproto=()
     api="https://api.github.com/repos/$repo/releases/latest"
-    prefix="${OC_GH_PROXY:-$(db_get settings gh_proxy "")}"
+    prefix="$(_dl_mirror_prefix)"
+    _dl_curl_proto; cproto=("${OC_DL_CURL_PROTO[@]}")
     # 与 dl_fetch 同一顺序：配了镜像就镜像优先，镜像失败（空 tag）再直连兜底。
     # 先试直连时，被墙用户每次都要白等 --connect-timeout 10 才轮到镜像。
     tag=""
     if [[ -n "$prefix" ]]; then
-        tag="$(curl -fsSL --connect-timeout 10 --max-time 30 "${prefix%/}/$api" 2>/dev/null \
+        _dl_warn_insecure_mirror "$prefix"
+        tag="$(curl -fsSL "${cproto[@]}" --connect-timeout 10 --max-time 30 "${prefix%/}/$api" 2>/dev/null \
             | jq -r '.tag_name // empty' 2>/dev/null)"
         # 版本号来自镜像：二进制仍会被直连的官方哈希校验，但"哪个是最新的"由镜像说了算，
         # 它可以把版本钉回一个已知有漏洞的旧版。提示必须走 stderr（stdout 是返回值，会被 $() 吃掉）。
         [[ -n "$tag" ]] && oc_warn "版本号来自镜像（${prefix%/}）：$repo → $tag" >&2
     fi
     if [[ -z "$tag" ]]; then
-        tag="$(curl -fsSL --connect-timeout 10 --max-time 30 "$api" 2>/dev/null \
+        tag="$(curl -fsSL "${cproto[@]}" --connect-timeout 10 --max-time 30 "$api" 2>/dev/null \
             | jq -r '.tag_name // empty' 2>/dev/null)"
     fi
     printf '%s' "$tag"
@@ -102,7 +133,9 @@ dl_latest_ver() {
 # 更近——get.hy2.sh 就是用它查版本的。作为 dl_latest_tag 失败时的备用源。
 dl_hy2_latest_tag() {
     local out
-    out="$(curl -fsS --connect-timeout 10 --max-time 30 \
+    local -a cproto=()
+    _dl_curl_proto; cproto=("${OC_DL_CURL_PROTO[@]}")
+    out="$(curl -fsS "${cproto[@]}" --connect-timeout 10 --max-time 30 \
         "https://api.hy2.io/v1/update?cver=installscript&plat=linux&arch=${OC_ARCH:-amd64}&chan=release&side=server" 2>/dev/null \
         | jq -r '.lver // empty' 2>/dev/null)"
     printf '%s' "$out"
@@ -115,12 +148,14 @@ dl_hy2_latest_tag() {
 # tag 传 latest 时先解析成真实 tag。取不到（老资产无 digest / API 限流）输出空。
 dl_asset_digest() {
     local repo="$1" tag="$2" asset="$3" api json
+    local -a cproto=()
     [[ "$tag" == "latest" ]] && tag="$(dl_latest_tag "$repo")"
     [[ -n "$tag" ]] || return 0
     api="https://api.github.com/repos/$repo/releases/tags/$tag"
+    _dl_curl_proto; cproto=("${OC_DL_CURL_PROTO[@]}")
     # 只走直连 api.github.com：镜像返回的 digest 可以和它自己替换过的二进制配套，
     # 等于让镜像给自己发合格证。取不到就输出空，由调用方降级到静态表 / 结构校验。
-    json="$(curl -fsSL --connect-timeout 10 --max-time 30 "$api" 2>/dev/null)"
+    json="$(curl -fsSL "${cproto[@]}" --connect-timeout 10 --max-time 30 "$api" 2>/dev/null)"
     [[ -n "$json" ]] || return 0
     printf '%s' "$json" | jq -r --arg a "$asset" '
         (.assets[]? | select(.name == $a) | .digest // empty)
@@ -137,6 +172,21 @@ dl_gh() {
         [[ -z "$tag" ]] && { oc_err "无法获取 $repo 最新版本号（网络或 API 限流）"; return 1; }
     fi
     dl_fetch "https://github.com/$repo/releases/download/$tag/$asset" "$out"
+}
+
+# dl_ensure_xz —— .tar.xz 解压需要 xz（os_dep_install 的 base 里没有），按发行族补装
+dl_ensure_xz() {
+    command -v xz >/dev/null 2>&1 && return 0
+    oc_info "安装 xz（解开 .tar.xz 需要）..."
+    case "$(os_family)" in
+        debian) os_pkg_install xz-utils || return 1 ;;
+        rhel)   os_pkg_install xz || return 1 ;;
+        *)
+            oc_err "系统缺少 xz，且未识别的发行版，请手动安装 xz 后重试"
+            return 1
+            ;;
+    esac
+    command -v xz >/dev/null 2>&1
 }
 
 # dl_unzip <zip> <destdir>

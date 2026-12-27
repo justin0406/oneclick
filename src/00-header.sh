@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034  # 全局常量/参数表由后续拼接模块使用，单独检查本文件时看不到引用
 # =============================================================================
 # OneClick —— 一键多协议代理安装器
 # 支持：VLESS-Reality（TCP/XHTTP）/ Hysteria2 / Snell v6 / SS-Rust(+ShadowTLS v3)

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # lib/os.sh —— 系统识别、包管理、随机数、通用小工具
 
+# shellcheck disable=SC2034  # OC_OS_ID/OC_OS_VER/OC_ARCH 等为跨模块全局（status/各 proto 读取）
 os_detect() {
     if [[ -f /etc/os-release ]]; then
         # shellcheck disable=SC1091
@@ -63,7 +64,7 @@ _os_pkg_name() {
 }
 
 os_pkg_install() {
-    local -a pkgs=() need=() p
+    local -a need=() p
     for p in "$@"; do
         p="$(_os_pkg_name "$p")"
         os_pkg_has "$p" && continue

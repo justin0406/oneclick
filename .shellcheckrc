@@ -1,0 +1,11 @@
+# .shellcheckrc —— 源级 shellcheck 的分层抑制（OC-21）
+#
+# 只抑制「拼接片段」这一架构下的两类设计性噪声，其余告警（含 info/note）保持可见：
+#   - SC2148：src/ 下是 build.sh 拼接的片段，只有 00-header.sh 带 shebang；
+#             片段故意不写 shebang（拼接时会被 sed 剥掉），避免被误当独立脚本执行。
+#   - SC2016：jq 过滤器里的 $var 必须用单引号防 shell 展开（store/cert/share 等
+#             既定写法），属误报；写单引号字符串时仍需自查是否误用了 shell 变量。
+# 跨文件共享的全局变量（OC_* / C_* 等）在各文件内用 `# shellcheck disable=SC2034`
+# 做文件/函数级标注，不使用全局 SC2034 抑制，避免掩盖真正的未使用变量。
+disable=SC2148
+disable=SC2016

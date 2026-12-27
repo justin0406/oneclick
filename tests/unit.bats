@@ -831,9 +831,9 @@ EOS
     # OC_IP_OVERRIDE 必须优先于 db 里的 settings.ip
     write_db '{"installed":[],"settings":{"ip":"1.2.3.4"}}'
     OC_IP_OVERRIDE="9.9.9.9"
-    [ "$(ocp_anytls_ip)" = "9.9.9.9" ] || { echo "override 未生效：$(ocp_anytls_ip)"; return 1; }
+    [ "$(oc_server_ip)" = "9.9.9.9" ] || { echo "override 未生效：$(oc_server_ip)"; return 1; }
     unset OC_IP_OVERRIDE
-    [ "$(ocp_anytls_ip)" = "1.2.3.4" ] || { echo "恢复后应读 db：$(ocp_anytls_ip)"; return 1; }
+    [ "$(oc_server_ip)" = "1.2.3.4" ] || { echo "恢复后应读 db：$(oc_server_ip)"; return 1; }
 }
 
 @test "share_dual_emits_one_fragment_per_address" {
@@ -1075,9 +1075,13 @@ EOS
 @test "svc_create_adds_common_hardening" {
     local body; body="$(declare -f svc_create)"
     local d
-    for d in NoNewPrivileges=true PrivateTmp=true ProtectHome=true ProtectKernelTunables=true ProtectKernelModules=true RestrictSUIDSGID=true; do
+    for d in NoNewPrivileges=true PrivateTmp=true ProtectHome=true ProtectKernelTunables=true ProtectKernelModules=true RestrictSUIDSGID=true              PrivateDevices=true ProtectClock=true ProtectControlGroups=true ProtectKernelLogs=true ProtectHostname=true RestrictRealtime=true; do
         [[ "$body" == *"$d"* ]] || { echo "svc_create 缺加固项：$d"; return 1; }
     done
+    # 深度加固项未在真机逐协议验证前不得盲目启用（验证清单见 svc.sh 末尾注释）
+    ! grep -qE '^[[:space:]]*ProtectSystem=strict' <<< "$body" || { echo "ProtectSystem=strict 不应盲目全局启用"; return 1; }
+    ! grep -qE '^[[:space:]]*RestrictAddressFamilies=' <<< "$body" || { echo "RestrictAddressFamilies 不应盲目全局启用"; return 1; }
+    grep -q '深度加固逐协议验证清单' "${BATS_TEST_DIRNAME}/../src/lib/svc.sh" || { echo "缺逐协议验证清单"; return 1; }
 }
 
 @test "rhel_package_names_are_mapped" {
@@ -1587,37 +1591,98 @@ write_db_vless() {
 }
 
 @test "share_skips_formats_the_client_lacks" {
-    run _share_unsupported mieru surge
-    [ "$status" -eq 0 ] || { echo "mieru/surge 应跳过"; return 1; }
-    run _share_unsupported mieru loon
-    [ "$status" -ne 0 ] || { echo "mieru/loon 不该跳过（Loon 3.5.4 起支持）"; return 1; }
-    write_db '{"installed":["snell"],"snell":{"version":"6.0.1","major":"6","obfs":"off"}}'
-    run _share_unsupported snell loon
-    [ "$status" -eq 0 ] || { echo "snell v6/loon 应跳过"; return 1; }
-    write_db '{"installed":["snell"],"snell":{"version":"5.0.1","major":"5","obfs":"off"}}'
-    run _share_unsupported snell loon
-    [ "$status" -ne 0 ] || { echo "snell v5/loon 不该跳过"; return 1; }
-    write_db '{"installed":["snell"],"snell":{"version":"5.0.1","major":"5","obfs":"tls"}}'
-    run _share_unsupported snell loon
-    [ "$status" -eq 0 ] || { echo "snell v5 tls 混淆/loon 应跳过"; return 1; }
-    write_db '{"installed":["vless_reality"],"vless_reality":{"transport":"xhttp"}}'
-    run _share_unsupported vless_reality singbox
-    [ "$status" -eq 0 ] || { echo "xhttp/singbox 应跳过"; return 1; }
-    run _share_unsupported vless_reality loon
-    [ "$status" -ne 0 ] || { echo "xhttp/loon 不该跳过（Loon 3.5.4 起支持 XHTTP）"; return 1; }
-    write_db '{"installed":["vless_reality"],"vless_reality":{"transport":"tcp"}}'
-    run _share_unsupported vless_reality singbox
-    [ "$status" -ne 0 ] || { echo "tcp/singbox 不该跳过"; return 1; }
-    run _share_unsupported vless_reality loon
-    [ "$status" -ne 0 ] || { echo "tcp/loon 不该跳过"; return 1; }
-    write_db '{"installed":["hysteria2"],"hysteria2":{"obfs":"salamander"}}'
-    run _share_unsupported hysteria2 surge
-    [ "$status" -eq 0 ] || { echo "salamander/surge 应跳过（需 Mac 6.4.3+）"; return 1; }
-    run _share_unsupported hysteria2 loon
-    [ "$status" -ne 0 ] || { echo "salamander/loon 不该跳过（Loon 支持 salamander-password）"; return 1; }
-    write_db '{"installed":["hysteria2"],"hysteria2":{"obfs":"off"}}'
-    run _share_unsupported hysteria2 surge
-    [ "$status" -ne 0 ] || { echo "obfs=off 的 surge 不该跳过"; return 1; }
+    # OC-12：不支持矩阵只在 renderer 维护（返回码 2 = 客户端不支持，聚合静默跳过，
+    # 直接调用仍向 stderr 说明原因）；不再有 share 层 _share_unsupported 第二份表。
+    run bash -c 'declare -F _share_unsupported'
+    [ "$status" -ne 0 ] || { echo "share 层兼容矩阵 _share_unsupported 应已删除"; return 1; }
+
+    write_db '{"installed":["mieru"],"settings":{"ip":"1.2.3.4"},
+      "mieru":{"port":"2090","password":"deadbeef","username":"oneclick"}}'
+    run proto_mieru_surge
+    [ "$status" -eq 2 ] || { echo "mieru/surge 应返回 2（不支持），实际 $status"; return 1; }
+    run proto_mieru_singbox
+    [ "$status" -eq 2 ] || { echo "mieru/singbox 应返回 2，实际 $status"; return 1; }
+    run proto_mieru_loon
+    [ "$status" -eq 0 ] || { echo "mieru/loon 应支持（Loon 3.5.4 起）：$output"; return 1; }
+
+    write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4"},
+      "snell":{"port":"6160","psk":"testpsk1234567890","version":"6.0.1","major":"6","obfs":"off"}}'
+    run proto_snell_loon
+    [ "$status" -eq 2 ] || { echo "snell v6/loon 应返回 2，实际 $status"; return 1; }
+    write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4"},
+      "snell":{"port":"6160","psk":"testpsk1234567890","version":"5.0.1","major":"5","obfs":"off"}}'
+    run proto_snell_loon
+    [ "$status" -eq 0 ] || { echo "snell v5/loon 应支持：$output"; return 1; }
+    run proto_snell_singbox
+    [ "$status" -eq 2 ] || { echo "snell v5/singbox 应返回 2（仅 v4/v6）"; return 1; }
+    write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4"},
+      "snell":{"port":"6160","psk":"testpsk1234567890","version":"5.0.1","major":"5","obfs":"tls"}}'
+    run proto_snell_loon
+    [ "$status" -eq 2 ] || { echo "snell v5 tls 混淆/loon 应返回 2，实际 $status"; return 1; }
+
+    write_db '{"installed":["vless_reality"],"settings":{"ip":"1.2.3.4"},
+      "vless_reality":{"port":"443","uuid":"11111111-2222-3333-4444-555555555555","server_name":"www.debian.org",
+      "short_id":"abcd1234","public_key":"abc","dest":"www.debian.org:443","transport":"xhttp","xhttp_path":"/abcd1234"}}'
+    run proto_vless_reality_singbox
+    [ "$status" -eq 2 ] || { echo "xhttp/singbox 应返回 2，实际 $status"; return 1; }
+    run proto_vless_reality_loon
+    [ "$status" -eq 0 ] || { echo "xhttp/loon 应支持（Loon 3.5.4 起）：$output"; return 1; }
+    write_db '{"installed":["vless_reality"],"settings":{"ip":"1.2.3.4"},
+      "vless_reality":{"port":"443","uuid":"11111111-2222-3333-4444-555555555555","server_name":"www.debian.org",
+      "short_id":"abcd1234","public_key":"abc","dest":"www.debian.org:443","transport":"tcp"}}'
+    run proto_vless_reality_singbox
+    [ "$status" -eq 0 ] || { echo "tcp/singbox 应支持：$output"; return 1; }
+    run proto_vless_reality_loon
+    [ "$status" -eq 0 ] || { echo "tcp/loon 应支持：$output"; return 1; }
+
+    write_db '{"installed":["hysteria2"],"settings":{"ip":"1.2.3.4"},
+      "hysteria2":{"password":"p","port":"23456","sni":"bing.com","tls_mode":"self","obfs":"salamander","obfs_password":"obfspw"}}'
+    run proto_hysteria2_surge
+    [ "$status" -eq 2 ] || { echo "salamander/surge 应返回 2（需 Mac 6.4.3+），实际 $status"; return 1; }
+    run proto_hysteria2_loon
+    [ "$status" -eq 0 ] || { echo "salamander/loon 应支持：$output"; return 1; }
+    write_db '{"installed":["hysteria2"],"settings":{"ip":"1.2.3.4"},
+      "hysteria2":{"password":"p","port":"23456","sni":"bing.com","tls_mode":"self","obfs":"off"}}'
+    run proto_hysteria2_surge
+    [ "$status" -eq 0 ] || { echo "obfs=off 的 surge 应支持：$output"; return 1; }
+}
+
+@test "share_collect_unifies_render_loop_and_skips_unsupported_silently" {
+    local src="${BATS_TEST_DIRNAME}/../src/lib/share.sh"
+    # 5 个聚合渲染函数统一走 _share_collect，不再各自复制 for 循环
+    local n; n="$(grep -c '_share_collect ' "$src")"
+    [ "$n" -ge 6 ] || { echo "_share_collect 调用次数不足（$n）：聚合循环未统一"; return 1; }
+    local body; body="$(declare -f share_render_clash share_render_surge share_render_loon share_render_singbox share_render_uri_list)"
+    [[ "$body" != *'for key in "${OC_PROTOS[@]}"'* ]] || { echo "聚合渲染仍有各自复制的协议循环"; return 1; }
+
+    # 混合安装：不支持的节点被静默跳过（不刷"不支持"），支持的正常输出
+    net_ipv6() { return 0; }
+    write_db '{"installed":["mieru","snell","anytls"],"settings":{"ip":"1.2.3.4"},
+      "mieru":{"port":"2090","password":"deadbeef","username":"oneclick"},
+      "snell":{"port":"6160","psk":"testpsk1234567890","version":"6.0.1","major":"6","obfs":"off"},
+      "anytls":{"port":"8443","password":"pw123456789012","sni":"bing.com","tls_mode":"self"}}'
+    run share_render_surge stdout
+    [ "$status" -eq 0 ] || { echo "surge 聚合失败：$output"; return 1; }
+    [[ "$output" == *"= anytls,"* ]] || { echo "缺 anytls 节点：$output"; return 1; }
+    [[ "$output" == *"= snell,"* ]] || { echo "snell v6 应进 Surge：$output"; return 1; }
+    [[ "$output" != *"Mieru"* ]] || { echo "mieru 不支持 Surge，不应输出：$output"; return 1; }
+    [[ "$output" != *"不支持"* ]] || { echo "聚合时不应打印不支持提示：$output"; return 1; }
+
+    write_db '{"installed":["mieru","anytls"],"settings":{"ip":"1.2.3.4"},
+      "mieru":{"port":"2090","password":"deadbeef","username":"oneclick"},
+      "anytls":{"port":"8443","password":"pw123456789012","sni":"bing.com","tls_mode":"self"}}'
+    run share_render_singbox stdout
+    [ "$status" -eq 0 ] || { echo "singbox 聚合失败：$output"; return 1; }
+    [[ "$output" != *"Mieru"* ]] || { echo "singbox 不应含 mieru：$output"; return 1; }
+    [ "$(printf '%s' "$output" | jq -r '.outbounds | length')" -eq 2 ] || { echo "singbox outbound 数量不对"; return 1; }
+
+    # 全部不支持：整体返回 1 并给出「没有可用协议」
+    write_db '{"installed":["mieru"],"settings":{"ip":"1.2.3.4"},
+      "mieru":{"port":"2090","password":"deadbeef","username":"oneclick"}}'
+    run share_render_surge stdout
+    [ "$status" -ne 0 ] || { echo "只有 mieru 时 Surge 应失败"; return 1; }
+    [[ "$output" == *"没有可用的已安装协议"* ]] || { echo "缺空结果提示：$output"; return 1; }
+    [[ "$output" != *"不支持"* ]] || { echo "空结果路径也不应打印不支持提示：$output"; return 1; }
 }
 
 @test "mieru_unit_starts_proxy_and_skips_uds_hardening" {
@@ -1839,8 +1904,8 @@ EOF
     [[ "$output" == *"version: 4"* && "$output" != *"udp: true"* ]] || {
         echo "mihomo v4 不该声明 udp：$output"; return 1; }
 
-    run _share_unsupported snell loon
-    [ "$status" -ne 0 ] || { echo "snell v4/loon 不该跳过"; return 1; }
+    run proto_snell_loon
+    [ "$status" -eq 0 ] || { echo "snell v4/loon 应支持：$output"; return 1; }
 
     # URI 也要按实际大版本输出（曾经硬编码 version=6&mode=default）
     run proto_snell_link
@@ -2317,14 +2382,22 @@ EOF
 
 @test "proto_upgrade_paths_do_not_verify_digest_twice" {
     local src="${BATS_TEST_DIRNAME}/../src"
-    # 升级/安装路径已把 digest 作为第 6 参传进 dl_verify_fetch，不再下载后 dl_verify_sha 二次校验
+    # 升级/安装路径已把 digest 作为第 6 参传进 dl_verify_fetch / oc_dl_fetch_extract，
+    # 不再下载后 dl_verify_sha 二次校验（OC-08）；OC-11 二期后统一骨架在 proto_common.sh。
     local f
-    for f in vless_reality hysteria2 ss_rust anytls mieru; do
+    for f in vless_reality hysteria2 ss_rust anytls mieru snell; do
         ! grep -q 'dl_verify_sha "\$tmp' "$src/proto/$f.sh" || { echo "$f.sh 仍有重复的 dl_verify_sha"; return 1; }
-        grep -q 'dl_verify_fetch' "$src/proto/$f.sh" || { echo "$f.sh 缺 dl_verify_fetch"; return 1; }
+        grep -qE 'oc_dl_fetch_extract|oc_upgrade_flow' "$src/proto/$f.sh" || { echo "$f.sh 未走统一下载/升级骨架"; return 1; }
+    done
+    for f in vless_reality hysteria2 anytls mieru; do
+        grep -q 'oc_upgrade_flow' "$src/proto/$f.sh" || { echo "$f.sh 升级未走 oc_upgrade_flow 模板"; return 1; }
     done
     local body; body="$(declare -f dl_verify_fetch)"
     [[ "$body" == *'known_digest'* ]] || { echo "dl_verify_fetch 缺 known-digest 参数"; return 1; }
+    local dl; dl="$(declare -f oc_dl_fetch_extract)"
+    [[ "$dl" == *'dl_verify_fetch'* ]] || { echo "oc_dl_fetch_extract 未复用 dl_verify_fetch"; return 1; }
+    local flow; flow="$(declare -f oc_upgrade_flow)"
+    [[ "$flow" == *'dl_asset_digest'* && "$flow" == *'oc_dl_fetch_extract'* ]] || { echo "oc_upgrade_flow 未复用 digest/统一解包"; return 1; }
 }
 
 # ---------- OC-07 IP 解析一次注入 + ip6 负缓存 ----------
@@ -2542,7 +2615,21 @@ EOF
 @test "self_update_only_checks_interactively_and_respects_no_update" {
     local marker="$BATS_TEST_TMPDIR/curl.called"
     rm -f "$marker" "$OC_ROOT/.update_check"
-    curl() { : > "$marker"; return 7; }
+    # 容器冒烟会带 OC_NO_UPDATE=1 启动（防真实自更新）；本用例要自己验证该开关，先清掉继承值
+    unset OC_NO_UPDATE OC_JUST_UPDATED
+    # 用 PATH 上的假 curl 而不是 shell 函数：`oc_self_update` 先 `command -v curl`
+    # 才调用；精简容器（如 debian:13 冒烟镜像）没有真 curl，函数桩会永远走不到。
+    local fakebin="$BATS_TEST_TMPDIR/bin"
+    mkdir -p "$fakebin"
+    cat > "$fakebin/curl" <<'SH'
+#!/usr/bin/env bash
+: > "$CURL_MARKER"
+exit 7
+SH
+    chmod +x "$fakebin/curl"
+    export CURL_MARKER="$marker"
+    local saved_path="$PATH"
+    export PATH="$fakebin:$PATH"
     # bats 的 stdin/stdout 不是 TTY：默认跳过，不发请求、不写时间戳
     run oc_self_update
     [ "$status" -eq 0 ]
@@ -2552,6 +2639,7 @@ EOF
     OC_UPDATE_FORCE=1 run oc_self_update
     [ "$status" -eq 0 ]
     [ -e "$marker" ] || { echo "OC_UPDATE_FORCE 未触发检查"; return 1; }
+    export PATH="$saved_path"
     # --no-update 优先于强制
     rm -f "$marker"
     OC_NO_UPDATE=1 OC_UPDATE_FORCE=1 run oc_self_update
@@ -2773,7 +2861,7 @@ EOS
     for k in anytls hysteria2 snell ss_rust vless_reality mieru; do
         grep -q 'proto_uninstall_std' "$src/$k.sh" || { echo "$k 未迁移 uninstall"; return 1; }
         grep -q 'proto_status_std' "$src/$k.sh" || { echo "$k 未迁移 status"; return 1; }
-        grep -q 'oc_service_cycle' "$src/$k.sh" || { echo "$k 未迁移服务周期"; return 1; }
+        grep -qE 'oc_service_cycle|oc_install_start_unit|oc_regen_restart' "$src/$k.sh" || { echo "$k 未迁移服务周期"; return 1; }
         grep -q 'oc_port_negotiate' "$src/$k.sh" || { echo "$k 未迁移端口协商"; return 1; }
     done
     # 安装/重生成路径不再有固定 sleep 1（mieru 启动脚本 heredoc 里的运行期轮询除外）
@@ -2929,4 +3017,297 @@ EOS
     sleep() { :; }
     run oc_service_cycle demo restart
     [ "$status" -ne 0 ] || { echo "判活失败却返回成功"; return 1; }
+}
+
+# ===========================================================================
+# 2026-12-27 一个月修复回归（OC-17 / OC-21）
+# ===========================================================================
+
+# ---------- OC-17 下载 curl 协议限制 + 非 https 镜像告警 ----------
+
+@test "dl_curl_restricts_protocols_and_warns_on_insecure_mirror" {
+    local d="$BATS_TEST_TMPDIR/dl17" log="$BATS_TEST_TMPDIR/curl17.log"
+    mkdir -p "$d"; : > "$log"
+    export CURL_LOG="$log"
+    curl() {
+        printf '%s\n' "$*" >> "$CURL_LOG"
+        local out="" prev=""
+        for a in "$@"; do [[ "$prev" == "-o" ]] && out="$a"; prev="$a"; done
+        [[ -n "$out" ]] && printf 'payload' > "$out"
+        return 0
+    }
+    write_db '{"installed":[],"settings":{}}'
+    run dl_fetch "https://github.com/o/r/releases/download/v1/x.bin" "$d/a.bin"
+    [ "$status" -eq 0 ] || { echo "直连下载失败：$output"; return 1; }
+    grep -qF -- '--proto =https' "$log" || { echo "缺 --proto '=https'：$(cat "$log")"; return 1; }
+    grep -qF -- '--proto-redir =https' "$log" || { echo "缺 --proto-redir '=https'：$(cat "$log")"; return 1; }
+
+    # OC_ALLOW_HTTP=1：显式放开 http/https
+    : > "$log"
+    OC_ALLOW_HTTP=1 run dl_fetch "http://mirror.example/x.bin" "$d/b.bin"
+    [ "$status" -eq 0 ] || { echo "OC_ALLOW_HTTP 放行失败：$output"; return 1; }
+    grep -qF -- '--proto =http,https' "$log" || { echo "OC_ALLOW_HTTP 未放开 http：$(cat "$log")"; return 1; }
+
+    # 非 https 镜像前缀：告警 + 仍带协议限制
+    : > "$log"
+    OC_GH_PROXY="http://mirror.example" run dl_fetch "https://github.com/o/r/releases/download/v1/y.bin" "$d/c.bin"
+    [ "$status" -eq 0 ] || { echo "镜像下载流程失败：$output"; return 1; }
+    [[ "$output" == *"不是 https://"* ]] || { echo "非 https 镜像未告警：$output"; return 1; }
+    grep -qF 'http://mirror.example/https://github.com' "$log" || { echo "镜像前缀未优先请求：$(cat "$log")"; return 1; }
+    grep -qF -- '--proto =https' "$log" || { echo "镜像请求缺协议限制：$(cat "$log")"; return 1; }
+
+    # https 镜像不告警
+    : > "$log"
+    OC_GH_PROXY="https://mirror.example" run dl_fetch "https://github.com/o/r/releases/download/v1/z.bin" "$d/d.bin"
+    [ "$status" -eq 0 ] || { echo "https 镜像下载失败：$output"; return 1; }
+    [[ "$output" != *"不是 https://"* ]] || { echo "https 镜像被误告警：$output"; return 1; }
+
+    # dl_latest_tag 的镜像/直连 curl 同样受限
+    : > "$log"
+    OC_GH_PROXY="http://mirror.example" run dl_latest_tag o/r
+    [ "$(grep -cF -- '--proto =https' "$log")" -ge 2 ] || { echo "dl_latest_tag 未限制协议：$(cat "$log")"; return 1; }
+}
+
+# ---------- OC-21 build.sh 前缀白名单显式化 + .shellcheckrc 分层抑制 ----------
+
+@test "build_prefix_whitelist_and_shellcheckrc_are_explicit" {
+    local root="${BATS_TEST_DIRNAME}/.." line
+    line="$(grep '^SCAN_PREFIXES=(' "$root/build.sh" || true)"
+    [ -n "$line" ] || { echo "build.sh 缺显式前缀白名单 SCAN_PREFIXES"; return 1; }
+    local p
+    line="${line//[()]/ }"
+    for p in oc ocp proto db dl os net cert svc share menu bk cli up reality main; do
+        [[ " $line " == *" $p "* ]] || { echo "SCAN_PREFIXES 缺前缀：$p"; return 1; }
+    done
+    grep -q 'OC_SCAN_PREFIX_RE' "$root/build.sh" || { echo "扫描未使用显式前缀表"; return 1; }
+    grep -q '发现未登记前缀的函数' "$root/build.sh" || { echo "缺未登记前缀守卫"; return 1; }
+    [ -f "$root/.shellcheckrc" ] || { echo "缺 .shellcheckrc"; return 1; }
+    grep -qx 'disable=SC2148' "$root/.shellcheckrc" || { echo "缺 SC2148 分层抑制"; return 1; }
+    grep -qx 'disable=SC2016' "$root/.shellcheckrc" || { echo "缺 SC2016 分层抑制"; return 1; }
+    ! grep -qE '^[[:space:]]*disable=.*SC2034' "$root/.shellcheckrc" || { echo "SC2034 不该全局抑制（应文件/函数级标注）"; return 1; }
+}
+
+# ===========================================================================
+# 2026-12-27 一个月修复回归（OC-11 二期：upgrade 模板方法 + install 骨架）
+# ===========================================================================
+
+@test "upgrade_flow_rejects_uninstalled_and_reports_latest" {
+    oc_require_root() { return 0; }
+    os_detect() { OC_ARCH=amd64; }
+    write_db '{"installed":[],"settings":{}}'
+    run oc_upgrade_flow "demo" --key mieru --title "Mieru" --repo o/r --asset-tpl 'x'
+    [ "$status" -ne 0 ] || { echo "未安装应失败"; return 1; }
+    [[ "$output" == *"Mieru 未安装"* ]] || { echo "缺未安装提示：$output"; return 1; }
+
+    write_db '{"installed":["mieru"],"settings":{},"mieru":{"port":"2090"}}'
+    OC_ARCH=amd64
+    svc_is_active() { return 1; }
+    oc_bin_version() { printf '1.2.3'; }
+    dl_latest_tag() { printf 'v1.2.3'; }
+    oc_dl_fetch_extract() { echo SHOULD_NOT_DOWNLOAD >&2; return 1; }
+    run oc_upgrade_flow "mita" --key mieru --title "Mieru" --repo enfein/mieru --asset-tpl 'x'
+    [ "$status" -eq 0 ] || { echo "已最新应返回 0：$output"; return 1; }
+    [[ "$output" == *"已是最新：1.2.3"* ]] || { echo "缺已最新提示：$output"; return 1; }
+    [[ "$output" != *"SHOULD_NOT_DOWNLOAD"* ]] || { echo "已最新仍触发下载"; return 1; }
+}
+
+@test "upgrade_flow_rolls_back_on_check_failure_and_restores_old_bin" {
+    write_db '{"installed":["demo"],"settings":{}}'
+    local dir="$BATS_TEST_TMPDIR/updemo"
+    local tbin="$dir/tool" log="$BATS_TEST_TMPDIR/updemo.log"
+    mkdir -p "$dir"; printf 'OLD' > "$tbin"; chmod 755 "$tbin"; : > "$log"
+    export UP_LOG="$log"
+    OC_ARCH=amd64
+    oc_require_root() { return 0; }
+    os_detect() { OC_ARCH=amd64; }
+    svc_is_active() { return 0; }
+    svc_logs() { echo "logs $1" >> "$UP_LOG"; }
+    svc_restart() { echo "restart $1" >> "$UP_LOG"; return 0; }
+    sleep() { :; }
+    dl_latest_tag() { printf 'v9.9.9'; }
+    dl_asset_digest() { printf ''; }
+    dl_verify_fetch() { printf 'NEW' > "$2"; return 0; }
+    oc_bin_version() {
+        case "$(cat "$1" 2>/dev/null)" in OLD) printf '1.0.0' ;; NEW) printf '9.9.9' ;; *) return 1 ;; esac
+    }
+    db_set() { echo "dbset $*" >> "$UP_LOG"; }
+    fake_check() {
+        echo "check $1 $2" >> "$UP_LOG"
+        echo "simulated check error"
+        return 1
+    }
+    run oc_upgrade_flow "demo" --key demo --title "Demo" --bin "$tbin" --cfg "/tmp/demo.cfg" \
+        --repo o/r --asset-tpl 'demo-{ver}.bin' --extract raw --member "" \
+        --tmp-prefix oneclick-test-up --check-fn fake_check --db-field ver \
+        --ok-msg "Demo 已升级"
+    [ "$status" -ne 0 ] || { echo "自检失败应返回非零"; return 1; }
+    [ "$(cat "$tbin")" = "OLD" ] || { echo "未回滚旧二进制：$(cat "$tbin")"; return 1; }
+    [ -z "$(find "$dir" -name '*.bak.*' -o -name '*.new.*' 2>/dev/null)" ] || { echo "遗留备份/临时文件：$(find "$dir")"; return 1; }
+    [[ "$output" == *"已回滚到 1.0.0"* ]] || { echo "缺回滚提示：$output"; return 1; }
+    [[ "$output" == *"simulated check error"* ]] || { echo "缺自检诊断输出：$output"; return 1; }
+    ! grep -q '^dbset ' "$log" || { echo "自检失败后仍写库：$(cat "$log")"; return 1; }
+    grep -q '^restart oneclick-demo$' "$log" || { echo "回滚后未重启旧服务：$(cat "$log")"; return 1; }
+    grep -q '^check .* /tmp/demo.cfg$' "$log" || { echo "check-fn 未收到 bin/cfg：$(cat "$log")"; return 1; }
+}
+
+@test "upgrade_flow_rolls_back_on_restart_failure" {
+    write_db '{"installed":["demo"],"settings":{}}'
+    local dir="$BATS_TEST_TMPDIR/updemo2"
+    local tbin="$dir/tool" log="$BATS_TEST_TMPDIR/updemo2.log"
+    mkdir -p "$dir"; printf 'OLD' > "$tbin"; chmod 755 "$tbin"; : > "$log"
+    export UP_LOG="$log"
+    OC_ARCH=amd64
+    oc_require_root() { return 0; }
+    os_detect() { OC_ARCH=amd64; }
+    svc_is_active() { return 0; }
+    svc_logs() { echo "logs $1" >> "$UP_LOG"; }
+    dl_latest_tag() { printf 'v9.9.9'; }
+    dl_asset_digest() { printf ''; }
+    dl_verify_fetch() { printf 'NEW' > "$2"; return 0; }
+    oc_bin_version() {
+        case "$(cat "$1" 2>/dev/null)" in OLD) printf '1.0.0' ;; NEW) printf '9.9.9' ;; *) return 1 ;; esac
+    }
+    # 新版本重启失败；回滚后旧版本重启成功
+    oc_upgrade_service_restart() {
+        echo "restart $1 $(cat "$tbin" 2>/dev/null)" >> "$UP_LOG"
+        [[ "$(cat "$tbin" 2>/dev/null)" == "OLD" ]]
+    }
+    run oc_upgrade_flow "demo" --key demo --title "Demo" --bin "$tbin" \
+        --repo o/r --asset-tpl 'demo-{ver}.bin' --extract raw --member "" \
+        --tmp-prefix oneclick-test-up2 --ok-msg "Demo 已升级"
+    [ "$status" -ne 0 ] || { echo "重启失败应返回非零"; return 1; }
+    [ "$(cat "$tbin")" = "OLD" ] || { echo "重启失败未回滚旧二进制"; return 1; }
+    [[ "$output" == *"启动失败，正在回滚"* && "$output" == *"已回滚到 1.0.0"* ]] || { echo "回滚文案不对：$output"; return 1; }
+    [ "$(grep -c '^restart ' "$log")" -eq 2 ] || { echo "应先试新版本再回滚重启旧版本：$(cat "$log")"; return 1; }
+    [ "$(grep '^restart ' "$log" | sed -n '1p')" = "restart oneclick-demo NEW" ] || { echo "首次重启的不是新版本：$(cat "$log")"; return 1; }
+    [ "$(grep '^restart ' "$log" | sed -n '2p')" = "restart oneclick-demo OLD" ] || { echo "回滚后重启的不是旧版本：$(cat "$log")"; return 1; }
+}
+
+@test "upgrade_flow_success_commits_sets_db_and_extra_gate_is_active_only" {
+    write_db '{"installed":["demo"],"settings":{}}'
+    local dir="$BATS_TEST_TMPDIR/updemo3"
+    local tbin="$dir/tool" log="$BATS_TEST_TMPDIR/updemo3.log"
+    mkdir -p "$dir"; printf 'OLD' > "$tbin"; chmod 755 "$tbin"; : > "$log"
+    export UP_LOG="$log"
+    OC_ARCH=amd64
+    oc_require_root() { return 0; }
+    os_detect() { OC_ARCH=amd64; }
+    svc_is_active() { return 1; }        # was_active=0
+    svc_logs() { echo "logs $1" >> "$UP_LOG"; }
+    oc_upgrade_service_restart() { echo "restart $1 $2" >> "$UP_LOG"; return 0; }
+    dl_latest_tag() { printf 'v9.9.9'; }
+    dl_asset_digest() { printf ''; }
+    dl_verify_fetch() { printf 'NEW' > "$2"; return 0; }
+    oc_bin_version() {
+        case "$(cat "$1" 2>/dev/null)" in OLD) printf '1.0.0' ;; NEW) printf '9.9.9' ;; *) return 1 ;; esac
+    }
+    db_set() { echo "dbset $*" >> "$UP_LOG"; }
+    gate() { echo "gate" >> "$UP_LOG"; return 1; }
+    run oc_upgrade_flow "demo" --key demo --title "Demo" --bin "$tbin" \
+        --repo o/r --asset-tpl 'demo-{ver}.bin' --extract raw --member "" \
+        --tmp-prefix oneclick-test-up3 --db-field ver \
+        --extra-gate-fn gate --extra-gate-active-only --ok-msg "Demo 已升级"
+    [ "$status" -eq 0 ] || { echo "升级应成功：$output"; return 1; }
+    [ "$(cat "$tbin")" = "NEW" ] || { echo "新二进制未落位"; return 1; }
+    [ -z "$(find "$dir" -name '*.bak.*' -o -name '*.new.*' 2>/dev/null)" ] || { echo "commit 后遗留备份"; return 1; }
+    grep -q '^dbset demo ver 9.9.9$' "$log" || { echo "未写回 db 字段：$(cat "$log")"; return 1; }
+    ! grep -q '^gate$' "$log" || { echo "was_active=0 时不该跑 active-only 附加检查"; return 1; }
+    [[ "$output" == *"Demo 已升级"* ]] || { echo "缺成功文案：$output"; return 1; }
+
+    # was_active=1 且附加检查失败 → 回滚
+    printf 'OLD' > "$tbin"; chmod 755 "$tbin"; : > "$log"
+    svc_is_active() { return 0; }
+    run oc_upgrade_flow "demo" --key demo --title "Demo" --bin "$tbin" \
+        --repo o/r --asset-tpl 'demo-{ver}.bin' --extract raw --member "" \
+        --tmp-prefix oneclick-test-up3b --db-field ver \
+        --extra-gate-fn gate --extra-gate-active-only --ok-msg "Demo 已升级"
+    [ "$status" -ne 0 ] || { echo "附加检查失败应回滚"; return 1; }
+    [ "$(cat "$tbin")" = "OLD" ] || { echo "附加检查失败未还原旧版"; return 1; }
+    ! grep -q '^dbset ' "$log" || { echo "回滚后仍写库"; return 1; }
+    [[ "$output" == *"已回滚到 1.0.0"* ]] || { echo "缺回滚提示：$output"; return 1; }
+}
+
+@test "dl_fetch_extract_handles_raw_zip_and_missing_member" {
+    local d="$BATS_TEST_TMPDIR/dle" src="$BATS_TEST_TMPDIR/dle_src"
+    mkdir -p "$d" "$src"; printf 'BIN' > "$src/payload"
+    dl_verify_fetch() { cp -f "$DL_SRC" "$2"; }
+    DL_SRC="$src/payload" run oc_dl_fetch_extract "$d/rawbin" "https://x/y" "y" none "" "" raw ""
+    [ "$status" -eq 0 ] && [ "$(cat "$d/rawbin")" = "BIN" ] && [ -x "$d/rawbin" ] || { echo "raw 落盘不对：$output"; return 1; }
+
+    dl_unzip() { mkdir -p "$2"; printf 'Z' > "$2/tool"; }
+    DL_SRC="$src/payload" run oc_dl_fetch_extract "$d/zipbin" "https://x/y.zip" "y.zip" none "" "" zip tool
+    [ "$status" -eq 0 ] && [ "$(cat "$d/zipbin")" = "Z" ] || { echo "zip 提取不对：$output"; return 1; }
+    DL_SRC="$src/payload" run oc_dl_fetch_extract "$d/miss" "https://x/y.zip" "y.zip" none "" "" zip no-such-tool
+    [ "$status" -ne 0 ] || { echo "缺 member 应失败"; return 1; }
+    [[ "$output" == *"未找到 no-such-tool"* ]] || { echo "缺缺失提示：$output"; return 1; }
+    [ ! -e "$d/miss" ] || { echo "失败仍落盘"; return 1; }
+}
+
+@test "install_guard_dedup_semantics_equivalent_to_old_inline_blocks" {
+    # 未装：直接继续
+    write_db '{"installed":[],"settings":{}}'
+    run oc_install_guard demo Demo
+    [ "$status" -eq 0 ] || { echo "未安装应继续"; return 1; }
+    # 残留配置（未登记 installed）：警告并覆盖
+    write_db '{"installed":[],"settings":{},"demo":{"port":"1"}}'
+    run oc_install_guard demo Demo
+    [ "$status" -eq 0 ] && [[ "$output" == *"上次未完成的 Demo 安装"* && "$output" == *"本次将覆盖"* ]] || { echo "残留覆盖提示不对：$output"; return 1; }
+    # 已安装 + --yes：拒绝（oc_die），自定义文案透传
+    write_db '{"installed":["demo"],"settings":{},"demo":{"port":"1"}}'
+    oc_die() { echo "DIE: $1"; return 1; }
+    OC_YES=1 run oc_install_guard demo Demo --yes-msg "Demo 已安装（--yes 模式不覆盖；请先 --uninstall）"
+    [ "$status" -ne 0 ] || { echo "--yes 应拒绝覆盖"; return 1; }
+    [[ "$output" == *"--yes 模式不覆盖"* ]] || { echo "--yes 文案未透传：$output"; return 1; }
+    # 已安装 + 交互默认 n：取消返回 1；确认返回 0
+    OC_YES=0
+    oc_confirm() { return 1; }
+    run oc_install_guard demo Demo
+    [ "$status" -eq 1 ] && [[ "$output" == *"已取消"* ]] || { echo "取消语义不对：$output"; return 1; }
+    oc_confirm() { return 0; }
+    run oc_install_guard demo Demo
+    [ "$status" -eq 0 ] || { echo "确认重装应继续"; return 1; }
+}
+
+@test "proto_install_and_upgrade_share_skeletons" {
+    local src="${BATS_TEST_DIRNAME}/../src"
+    local k common="$src/lib/proto_common.sh"
+    for k in anytls hysteria2 mieru snell ss_rust vless_reality; do
+        grep -q 'oc_install_guard' "$src/proto/$k.sh" || { echo "$k 未用统一判重骨架"; return 1; }
+        grep -q 'db_set_many' "$src/proto/$k.sh" || { echo "$k 未批量落库"; return 1; }
+        grep -q 'db_mark_installed' "$src/proto/$k.sh" || { echo "$k 未 mark_installed"; return 1; }
+        grep -q 'oc_save_public_ip' "$src/proto/$k.sh" || { echo "$k 未用统一公网 IP 落库"; return 1; }
+        grep -q 'oc_dl_fetch_extract' "$src/proto/$k.sh" || { echo "$k 未用统一下载解包入口"; return 1; }
+    done
+    for fn in oc_install_guard oc_install_cert_ensure oc_install_start_unit oc_dl_fetch_extract \
+              oc_upgrade_flow oc_arch_require oc_regen_begin oc_regen_restart oc_commit_secret \
+              oc_server_ip oc_server_host oc_tls_insecure oc_save_public_ip oc_check_singbox_config \
+              oc_check_xray_config oc_check_bin_version; do
+        grep -q "^${fn}()" "$common" || { echo "proto_common 缺 $fn"; return 1; }
+    done
+    # 各协议私有 *_ip/_host/_insecure 重复实现已收敛到 proto_common
+    ! grep -q 'ocp_.*_ip()' "$src"/proto/*.sh || { echo "proto 仍有重复的 *_ip 实现"; return 1; }
+    ! grep -q 'ocp_.*_insecure()' "$src"/proto/*.sh || { echo "proto 仍有重复的 *_insecure 实现"; return 1; }
+    # 6 协议目录净减目标（周修复基线 4767 行 → 目标 ≤3500，本次实际 3267）
+    local lines; lines="$(cat "$src"/proto/*.sh | wc -l | tr -d ' ')"
+    [ "$lines" -le 3500 ] || { echo "proto 目录仍有 ${lines} 行（目标 ≤3500）"; return 1; }
+}
+
+@test "ci_pins_toolchain_and_runs_container_smoke" {
+    local root="${BATS_TEST_DIRNAME}/.."
+    local wf="$root/.github/workflows/build.yml"
+    grep -q 'SHELLCHECK_VERSION: "v0.12.0"' "$wf" || { echo "workflow 未钉 shellcheck 版本"; return 1; }
+    grep -q 'SHELLCHECK_SHA256: "' "$wf" || { echo "workflow 缺 shellcheck 校验和"; return 1; }
+    grep -q 'BATS_VERSION: "1.14.0"' "$wf" || { echo "workflow 未钉 bats 版本"; return 1; }
+    grep -q 'BATS_SHA256: "' "$wf" || { echo "workflow 缺 bats 校验和"; return 1; }
+    # action 必须钉 commit SHA（40 位十六进制），不能用可移动 tag
+    grep -qE 'uses: actions/checkout@[0-9a-f]{40}' "$wf" || { echo "actions/checkout 未钉 SHA"; return 1; }
+    ! grep -qE 'uses: actions/[a-z-]+@v[0-9]' "$wf" || { echo "仍有 action 按 tag 引用"; return 1; }
+    # 容器冒烟矩阵：Debian 12/13 + Ubuntu 22.04，跑 --version/--help/--status json + bats
+    grep -q 'debian:12' "$wf" && grep -q 'debian:13' "$wf" && grep -q 'ubuntu:22.04' "$wf" || { echo "缺容器冒烟镜像矩阵"; return 1; }
+    grep -q 'container-smoke.sh' "$wf" || { echo "workflow 未调用 container-smoke.sh"; return 1; }
+    [ -f "$root/tools/container-smoke.sh" ] || { echo "缺 tools/container-smoke.sh"; return 1; }
+    grep -q 'status --format json' "$root/tools/container-smoke.sh" || { echo "容器冒烟缺 --status --format json"; return 1; }
+    # oc_self_install 的提示走 stderr，避免污染 --status --format json 的 stdout
+    local body; body="$(declare -f oc_self_install)"
+    grep -q '已安装命令.*>&2' <<< "$body" || { echo "oc_self_install 提示未走 stderr"; return 1; }
 }

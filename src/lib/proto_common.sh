@@ -305,3 +305,412 @@ oc_service_cycle() {
     fi
     oc_wait_active "$unit"
 }
+
+# ===========================================================================
+# OC-11 第二阶段：公共渲染地址 / 安装与升级骨架
+# ===========================================================================
+
+# oc_server_ip —— 渲染用服务器地址：双栈遍历 OC_IP_OVERRIDE > share 层解析缓存 >
+#   db.settings.ip > 实时探测 net_primary_ip（取不到返回空串，由调用方报错）
+oc_server_ip() {
+    local ip
+    if [[ -n "${OC_IP_OVERRIDE:-}" ]]; then
+        printf '%s' "$OC_IP_OVERRIDE"
+        return 0
+    fi
+    # share 层已解析过地址列表且结果为空：这里不再各自重新探测（OC-07）
+    [[ "${OC_IPS_RESOLVED:-0}" == "1" ]] && return 0
+    ip="$(db_setting ip)"
+    if [[ -z "$ip" ]]; then
+        ip="$(net_primary_ip)"
+    fi
+    printf '%s' "$ip"
+}
+
+# oc_server_host —— 主机名片段：取不到 IP 返回 1；IPv6 加方括号（URI/Surge/Loon 用）
+oc_server_host() {
+    local ip
+    ip="$(oc_server_ip)"
+    [[ -z "$ip" ]] && return 1
+    [[ "$ip" == *:* ]] && ip="[${ip}]"
+    printf '%s' "$ip"
+}
+
+# oc_tls_insecure <key> —— 自签证书输出 1（客户端 skip-cert-verify），acme/existing 输出 0
+oc_tls_insecure() {
+    if [[ "$(db_get "$1" tls_mode self)" == "self" ]]; then
+        printf '1'
+    else
+        printf '0'
+    fi
+}
+
+# oc_install_guard <key> <label> —— 安装判重（OC-11 二期）
+# 返回 0 = 继续安装；1 = 已取消（调用方 `|| return 0`）。
+# 库里有记录但没登记 installed = 上次未完成，只警告并覆盖；已安装时 --yes 拒绝覆盖，
+# 交互模式二次确认（默认 n）。--yes 的拒绝文案由 --yes-msg 指定（各协议历史文案不同）。
+oc_install_guard() {
+    local key="$1" label="$2"; shift 2
+    local yes_msg=""
+    while (( $# > 0 )); do
+        case "$1" in
+            --yes-msg) yes_msg="${2:-}"; shift 2 ;;
+            *) oc_err "oc_install_guard: 未知参数 $1"; return 1 ;;
+        esac
+    done
+    db_has "$key" || return 0
+    if ! db_is_installed "$key"; then
+        oc_warn "检测到上次未完成的 ${label} 安装（配置残留），本次将覆盖"
+        return 0
+    fi
+    if [[ "${OC_YES:-0}" == "1" ]]; then
+        oc_die "${yes_msg:-${label} 已安装；非交互模式不覆盖，请先卸载后重装}"
+    fi
+    if ! oc_confirm "${label} 已安装，是否重新安装（覆盖配置）？" n; then
+        oc_info "已取消"
+        return 1
+    fi
+    return 0
+}
+
+# oc_save_public_ip —— 安装/升级后把探测到的公网 IPv4 写入 settings.ip（探测失败不写）
+oc_save_public_ip() {
+    local ip
+    ip="$(net_primary_ip)"
+    [[ -n "$ip" ]] && db_setting ip "$ip"
+    return 0
+}
+
+# oc_commit_secret <tmp> <cfg> [--keep-same]
+# 600 权限临时文件提交为正式配置：--keep-same 时内容无变化不重写（保留 mtime）。
+oc_commit_secret() {
+    local tmp="$1" cfg="$2" keep="${3:-}"
+    chmod 600 "$tmp" 2>/dev/null || true
+    if [[ "$keep" == "--keep-same" && -f "$cfg" ]] && cmp -s "$tmp" "$cfg"; then
+        rm -f -- "$tmp"
+        chmod 600 "$cfg" 2>/dev/null || true
+        return 0
+    fi
+    if ! mv -f -- "$tmp" "$cfg"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    chmod 600 "$cfg" 2>/dev/null || true
+}
+
+# oc_regen_restart <unit> [log-stream] —— regen 统一收尾：重启 + 轮询判活 + 失败打印日志
+# log-stream：svc_logs 的重定向目标（"2" 写到 stderr，缺省 stdout，保持各协议历史行为）
+oc_regen_restart() {
+    local unit="$1" stream="${2:-}"
+    if ! oc_service_cycle "$unit" restart; then
+        oc_err "重启后服务未运行，最近日志："
+        if [[ "$stream" == "2" ]]; then
+            svc_logs "$unit" 30 >&2
+        else
+            svc_logs "$unit" 30
+        fi
+        return 1
+    fi
+    return 0
+}
+
+# oc_cert_register_unit <sni> <unit> —— 重装可能换了域名：先摘旧登记，再登记当前域名
+oc_cert_register_unit() {
+    cert_unregister_user "$2" 2>/dev/null || true
+    cert_register_user "$1" "$2" 2>/dev/null || true
+}
+
+# oc_dl_fetch_extract <out> <url> <asset> <style> <static-sha> <digest> <kind> <member> [tmp-prefix] [missing-err]
+# 下载 + 校验 + 解包 + 落盘可执行文件的统一入口（OC-11 二期，安装与升级共用）：
+#   kind: raw（资产本身就是二进制）| zip | tar（.tar/.tar.gz）| tarxz（.tar.xz）
+#   校验顺序沿用 dl_verify_fetch：sidecar（直连）→ digest（直连，已取到则复用）→
+#   静态哈希表 → 结构校验；镜像且无哈希默认阻断。成功返回 0，<out> 为 755 可执行文件；
+#   失败已 oc_err 并返回 1（具体场景的补充文案由调用方给出）。
+oc_dl_fetch_extract() {
+    local out="$1" url="$2" asset="$3" style="$4" static_sha="${5:-}" digest="${6:-}"
+    local kind="$7" member="${8:-}" tpl="${9:-oneclick-dl}" missing_err="${10:-}"
+    local tmp archive got
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/${tpl}.XXXXXX")" || { oc_err "创建临时目录失败"; return 1; }
+    archive="$tmp/$asset"
+    if ! dl_verify_fetch "$url" "$archive" "$style" "$asset" "$static_sha" "$digest"; then
+        rm -rf -- "$tmp"
+        return 1
+    fi
+    case "$kind" in
+        raw)
+            got="$archive"
+            ;;
+        zip)
+            if ! dl_unzip "$archive" "$tmp/x"; then
+                rm -rf -- "$tmp"; return 1
+            fi
+            ;;
+        tar|tarxz)
+            if [[ "$kind" == "tarxz" ]] && ! dl_ensure_xz; then
+                rm -rf -- "$tmp"; return 1
+            fi
+            if ! dl_untar "$archive" "$tmp/x"; then
+                rm -rf -- "$tmp"; return 1
+            fi
+            ;;
+        *)
+            rm -rf -- "$tmp"
+            oc_err "oc_dl_fetch_extract: 未知解包类型 $kind"
+            return 1
+            ;;
+    esac
+    if [[ "$kind" != "raw" ]]; then
+        if [[ -f "$tmp/x/$member" ]]; then
+            got="$tmp/x/$member"
+        else
+            got="$(find "$tmp/x" -type f -name "$member" 2>/dev/null | head -1)"
+        fi
+        if [[ -z "$got" || ! -f "$got" ]]; then
+            rm -rf -- "$tmp"
+            oc_err "${missing_err:-压缩包内未找到 ${member} 可执行文件}"
+            return 1
+        fi
+    fi
+    if [[ ! -f "$got" || ! -s "$got" ]] || ! cp -f -- "$got" "$out" || ! chmod 755 "$out"; then
+        rm -rf -- "$tmp"
+        oc_err "写入 ${out} 失败"
+        return 1
+    fi
+    rm -rf -- "$tmp"
+}
+
+# oc_check_singbox_config / oc_check_xray_config / oc_check_bin_version —— 升级关卡一自检
+# 统一签名 <bin> <cfg>；输出交给 oc_upgrade_flow 截取末 10 行。
+oc_check_singbox_config() { "$1" check -c "$2" 2>&1; }
+oc_check_xray_config() { "$1" run -test -c "$2" 2>&1; }
+oc_check_bin_version() { "$1" version 2>&1 | head -n 5; }
+
+# _oc_up_ver_basename <tag> —— hy2 风格 tag（app/v2.13.0）→ 纯版本号 2.13.0
+_oc_up_ver_basename() {
+    local t="$1"
+    t="${t##*/}"
+    printf '%s' "${t#v}"
+}
+
+# oc_upgrade_flow <label> [选项] —— 单二进制「GitHub Release 最新版」升级模板方法（OC-11 二期）
+# 步骤：检查已装 →（架构）→ 查最新 tag → 已最新则退出 → 下载校验解包 → 备份并原子替换
+#       → 关卡一自检 → 重启判活 → 关卡二附加检查 → 失败回滚并重启旧版 → commit + 落库
+# 选项：
+#   --key KEY                 协议 key（默认取已装校验 / unit / db 字段）
+#   --title NAME              中文展示名（未安装文案 / 默认成功文案）
+#   --bin PATH                目标二进制（默认 $OC_BIN_DIR/<label>）
+#   --unit UNIT               默认 oc_unit_name <key>
+#   --repo OWNER/REPO         dl_latest_tag 查询的 GitHub 仓库
+#   --tag-fn FN               dl_latest_tag 为空时的兜底源（如 hy2 官方 API）
+#   --ver-fn FN               tag → 版本号函数（默认 ${tag#v}；hy2 传 _oc_up_ver_basename）
+#   --arch-fn FN              架构 → 资产架构段（在查版本前执行，失败报 --arch-err）
+#   --arch-err MSG            不支持当前架构时的错误文案
+#   --asset-tpl STR           资产名模板，占位符 {ver} {arch} {tag}
+#   --asset-fn FN             或由函数直接产出资产名（覆盖 --arch-fn 的架构段用途）
+#   --url-tpl STR             下载地址模板，占位符 {repo} {tag} {ver} {arch} {asset}
+#   --style STYLE             无 digest 时的 sidecar 校验方式：dgst|hashlist|plain|none
+#   --static-fn FN            钉死版本静态哈希：FN <asset> 输出 sha
+#   --no-digest               不查 release API digest（非 GitHub 源，如 dl.nssurge.com）
+#   --extract KIND            raw|zip|tar|tarxz
+#   --member NAME             压缩包内可执行文件名
+#   --cfg PATH                关卡一自检用的配置文件路径
+#   --check-fn FN             关卡一：FN <bin> <cfg>，失败自动回滚并重启旧版
+#   --extra-gate-fn FN        关卡二附加检查：重启并确认存活后再跑，失败同样回滚
+#   --extra-gate-active-only  仅升级前 was_active=1 时跑附加检查（mieru RUNNING）
+#   --pre-fn FN               取版本前的无参钩子（mieru reset-failed）
+#   --report NAME             _oc_upgrade_report 的内核名
+#   --ok-msg MSG              成功文案；--quiet-ok 表示不打印成功行（ss_rust 分步升级）
+#   --db-field FIELD          成功后 db_set <key> <field> <newver>
+# 返回：0 成功/已最新；1 失败（已尝试回滚）
+oc_upgrade_flow() {
+    local label="$1"; shift
+    local key="" title="" bin="" unit="" repo="" tag_fn="" ver_fn="" arch_fn="" arch_err=""
+    local asset_tpl="" asset_fn="" url_tpl="https://github.com/{repo}/releases/download/{tag}/{asset}"
+    local style="none" static_fn="" no_digest=0 extract="raw" member="" tmp_prefix="oneclick-up"
+    local cfg="" check_fn="" extra_gate_fn="" extra_gate_active_only=0 pre_fn=""
+    local report="" ok_msg="" quiet_ok=0 db_field="" missing_err=""
+    local opt val
+    while (( $# > 0 )); do
+        opt="$1"; val="${2:-}"
+        case "$opt" in
+            --key) key="$val"; shift 2 ;;
+            --title) title="$val"; shift 2 ;;
+            --bin) bin="$val"; shift 2 ;;
+            --unit) unit="$val"; shift 2 ;;
+            --repo) repo="$val"; shift 2 ;;
+            --tag-fn) tag_fn="$val"; shift 2 ;;
+            --ver-fn) ver_fn="$val"; shift 2 ;;
+            --arch-fn) arch_fn="$val"; shift 2 ;;
+            --arch-err) arch_err="$val"; shift 2 ;;
+            --asset-tpl) asset_tpl="$val"; shift 2 ;;
+            --asset-fn) asset_fn="$val"; shift 2 ;;
+            --url-tpl) url_tpl="$val"; shift 2 ;;
+            --style) style="$val"; shift 2 ;;
+            --static-fn) static_fn="$val"; shift 2 ;;
+            --no-digest) no_digest=1; shift ;;
+            --extract) extract="$val"; shift 2 ;;
+            --member) member="$val"; shift 2 ;;
+            --tmp-prefix) tmp_prefix="$val"; shift 2 ;;
+            --missing-err) missing_err="$val"; shift 2 ;;
+            --cfg) cfg="$val"; shift 2 ;;
+            --check-fn) check_fn="$val"; shift 2 ;;
+            --extra-gate-fn) extra_gate_fn="$val"; shift 2 ;;
+            --extra-gate-active-only) extra_gate_active_only=1; shift ;;
+            --pre-fn) pre_fn="$val"; shift 2 ;;
+            --report) report="$val"; shift 2 ;;
+            --ok-msg) ok_msg="$val"; shift 2 ;;
+            --quiet-ok) quiet_ok=1; shift ;;
+            --db-field) db_field="$val"; shift 2 ;;
+            *) oc_err "oc_upgrade_flow: 未知参数 $opt"; return 1 ;;
+        esac
+    done
+    oc_require_root
+    [[ -n "${OC_ARCH:-}" ]] || os_detect
+    (( ${#key} > 0 )) || { oc_err "oc_upgrade_flow: 缺少 --key"; return 1; }
+    title="${title:-${OC_PROTO_TITLE[$key]:-$label}}"
+    if ! db_is_installed "$key"; then
+        oc_err "${title} 未安装；请用 --install ${key}"
+        return 1
+    fi
+    bin="${bin:-$OC_BIN_DIR/$label}"
+    unit="${unit:-$(oc_unit_name "$key")}"
+    local was_active=0
+    svc_is_active "$unit" && was_active=1
+    if [[ -n "$pre_fn" ]]; then "$pre_fn"; fi
+    local cur tag newver arch="" asset url static_sha="" digest="" tmp newbin bak now cout
+    if [[ -n "$arch_fn" ]]; then
+        arch="$("$arch_fn")" || { oc_err "${arch_err:-${title} 不支持当前架构：${OC_ARCH:-未知}}"; return 1; }
+    fi
+    if [[ -n "$asset_fn" ]]; then
+        asset="$("$asset_fn")" || { oc_err "${arch_err:-${title} 不支持当前架构：${OC_ARCH:-未知}}"; return 1; }
+    fi
+    cur="$(oc_bin_version "$bin" || true)"
+    tag="$(dl_latest_tag "$repo")"
+    if [[ -z "$tag" && -n "$tag_fn" ]]; then tag="$("$tag_fn")"; fi
+    if [[ -z "$tag" ]]; then
+        oc_err "取不到 ${label} 最新版本号（网络或 API 限流）"
+        return 1
+    fi
+    if [[ -n "$ver_fn" ]]; then newver="$("$ver_fn" "$tag")"; else newver="${tag#v}"; fi
+    if [[ -n "$cur" && "$cur" == "$newver" ]]; then
+        oc_ok "${label} 已是最新：${cur}"
+        return 0
+    fi
+    oc_info "${label}：${cur:-未知} → ${newver}"
+    if [[ -z "$asset" ]]; then
+        asset="${asset_tpl:-${label}}"
+        asset="${asset//\{ver\}/$newver}"
+        asset="${asset//\{arch\}/$arch}"
+        asset="${asset//\{tag\}/$tag}"
+    fi
+    url="$url_tpl"
+    url="${url//\{repo\}/$repo}"
+    url="${url//\{tag\}/$tag}"
+    url="${url//\{ver\}/$newver}"
+    url="${url//\{arch\}/$arch}"
+    url="${url//\{asset\}/$asset}"
+    if (( ! no_digest )) && [[ -n "$repo" ]]; then
+        digest="$(dl_asset_digest "$repo" "$tag" "$asset")"
+    fi
+    local use_style="$style"
+    [[ -n "$digest" ]] && use_style="none"
+    if [[ -n "$static_fn" ]]; then static_sha="$("$static_fn" "$asset")"; fi
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/${tmp_prefix}.XXXXXX")" || return 1
+    newbin="$tmp/newbin"
+    if ! oc_dl_fetch_extract "$newbin" "$url" "$asset" "$use_style" "$static_sha" "$digest" \
+            "$extract" "$member" "$tmp_prefix" "$missing_err"; then
+        rm -rf -- "$tmp"
+        return 1
+    fi
+    bak="$(oc_upgrade_begin "$bin")" || { rm -rf -- "$tmp"; return 1; }
+    if ! oc_upgrade_install "$newbin" "$bin"; then
+        rm -rf -- "$tmp"; oc_upgrade_rollback "$bak" "$bin"; return 1
+    fi
+    rm -rf -- "$tmp"
+
+    # 关卡一：新二进制能否解析现有配置 / 能否运行
+    if [[ -n "$check_fn" ]]; then
+        if ! cout="$("$check_fn" "$bin" "$cfg" 2>&1)"; then
+            oc_err "新版本 ${label} 无法通过现有配置校验，正在回滚："
+            printf '%s\n' "$cout" | tail -n 10 >&2
+            oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
+            oc_err "已回滚到 ${cur:-旧版本}"
+            return 1
+        fi
+    fi
+
+    # 关卡二：重启后存活（+ 可选的附加检查，如 mieru 代理回到 RUNNING）
+    if ! oc_upgrade_service_restart "$unit" "$was_active"; then
+        oc_err "新版本 ${label} 启动失败，正在回滚："
+        svc_logs "$unit" 20 >&2
+        oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
+        oc_err "已回滚到 ${cur:-旧版本}"
+        return 1
+    fi
+    if [[ -n "$extra_gate_fn" ]] && { (( ! extra_gate_active_only )) || [[ "$was_active" == "1" ]]; }; then
+        if ! "$extra_gate_fn"; then
+            oc_err "新版本 ${label} 启动后检查未通过，正在回滚："
+            svc_logs "$unit" 20 >&2
+            oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
+            oc_err "已回滚到 ${cur:-旧版本}"
+            return 1
+        fi
+    fi
+
+    oc_upgrade_commit "$bak"
+    [[ -n "$db_field" ]] && db_set "$key" "$db_field" "$newver"
+    now="$(oc_bin_version "$bin" || true)"
+    _oc_upgrade_report "${report:-$label}" "$cur" "$now"
+    (( quiet_ok )) || oc_ok "${ok_msg:-${title} 内核已升级并重启}"
+    return 0
+}
+
+# oc_arch_require "<允许的 OC_ARCH 空格列表>" "<不支持时的错误文案>"
+# 架构白名单校验（OC-11 二期）：不匹配直接 oc_die。返回 0 时调用方继续。
+oc_arch_require() {
+    local allowed=" $1 " msg="$2"
+    [[ "$allowed" == *" ${OC_ARCH:-} "* ]] && return 0
+    oc_die "$msg"
+}
+
+# oc_install_cert_ensure —— 安装期证书准备（hy2/anytls 共用）：
+# 校验 --cert-mode → cert_ensure（按域名共享/签发）→ 确认 cert/key 文件就位。
+# 结果直接读 cert_ensure 写入的全局 CERT_PATH / KEY_PATH / SNI / CERT_MODE。
+oc_install_cert_ensure() {
+    local mode="${OC_ARG_CERT_MODE:-}"
+    case "$mode" in
+        ''|self|acme|existing) ;;
+        *) oc_die "无效的证书方式：${mode}（可选 self/acme/existing）" ;;
+    esac
+    if ! cert_ensure "${OC_ARG_SNI:-${OC_ARG_DOMAIN:-}}" "$mode"; then
+        oc_die "证书准备失败，安装已中止（未写入任何配置）"
+    fi
+    if [[ -z "${CERT_PATH:-}" || -z "${KEY_PATH:-}" || ! -f "${CERT_PATH:-}" || ! -f "${KEY_PATH:-}" ]]; then
+        oc_die "证书文件缺失（cert=${CERT_PATH:-空} key=${KEY_PATH:-空}），安装已中止"
+    fi
+    return 0
+}
+
+# oc_install_start_unit <unit> <label> <die-msg> [2]
+# 安装期启动服务：oc_service_cycle start（enable→stop→start→轮询判活）；
+# 失败打印最近日志并 oc_die（第 4 参 "2" 把日志送 stderr，保持 hy2 历史行为）。
+oc_install_start_unit() {
+    local unit="$1" label="$2" msg="$3" stream="${4:-}"
+    if ! oc_service_cycle "$unit" start; then
+        oc_err "${label} 启动失败，最近日志："
+        if [[ "$stream" == "2" ]]; then svc_logs "$unit" 30 >&2; else svc_logs "$unit" 30; fi
+        oc_die "$msg"
+    fi
+    oc_ok "服务已启动：${unit}"
+}
+
+# oc_regen_begin <key> <title> —— regen 统一入口：root + 已装校验（可恢复失败：oc_err+return 1）
+oc_regen_begin() {
+    local key="$1" title="$2"
+    oc_require_root
+    db_is_installed "$key" || {
+        oc_err "${title} 未安装，无法重生成配置"
+        return 1
+    }
+    return 0
+}

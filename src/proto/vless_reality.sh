@@ -52,9 +52,7 @@ ocp_vless_reality_port() {
 #   3) 它必须是真站点、TLS 1.3、支持 h2、且（我们的链接带 support-x25519mlkem768）
 #      最好支持 X25519MLKEM768：www.debian.org 实测 TLSv1.3 + h2 + X25519MLKEM768 全中，
 #      且是 MIT 自己的源站（AS3），不经 CDN。
-ocp_vless_reality_dest_default() {
-    printf '%s' "${OC_ARG_SNI:-www.debian.org}"
-}
+ocp_vless_reality_dest_default() { printf '%s' "${OC_ARG_SNI:-www.debian.org}"; }
 
 # Xray 会告警的目标特征（命中只提示，不拦——用户可能就是要用某个大站）
 ocp_vless_reality_dest_warn() {
@@ -164,45 +162,15 @@ ocp_vless_reality_cfg_write() {
         oc_err "生成 Xray 配置失败（jq 出错）"
         return 1
     fi
-    chmod 600 "$tmp"
-    if ! mv -f "$tmp" "$cfg"; then
-        rm -f "$tmp"
+    if ! oc_commit_secret "$tmp" "$cfg"; then
         oc_err "写入 Xray 配置失败：$cfg"
         return 1
     fi
-    chmod 600 "$cfg"
     printf '%s' "$cfg"
 }
 
-# 服务器地址：db.settings.ip 优先，其次实时探测（IPv6 原样返回，由调用方决定是否加方括号）
-ocp_vless_reality_ip() {
-    local ip
-    # 双栈输出时由外层设置 OC_IP_OVERRIDE 指定本次渲染用的地址
-    if [[ -n "${OC_IP_OVERRIDE:-}" ]]; then
-        printf '%s' "$OC_IP_OVERRIDE"
-        return 0
-    fi
-    # share 层已解析过地址列表且结果为空：这里不再各自重新探测（OC-07）
-    [[ "${OC_IPS_RESOLVED:-0}" == "1" ]] && return 0
-    ip="$(db_get settings ip "")"
-    [[ -z "$ip" ]] && ip="$(net_primary_ip)"
-    printf '%s' "$ip"
-}
-
-# 主机名片段：取不到 IP 返回 1（调用方据此报错，不产出坏节点）；
-# IPv6 加方括号后才能拼进 URI / Surge / Loon 行。
-ocp_vless_reality_host() {
-    local ip
-    ip="$(ocp_vless_reality_ip)"
-    [[ -z "$ip" ]] && return 1
-    [[ "$ip" == *:* ]] && ip="[${ip}]"
-    printf '%s' "$ip"
-}
-
 # 渲染/重生成前统一校验 UUID（OC-05）：必须是标准 8-4-4-4-12 十六进制
-ocp_vless_reality_creds_ok() {
-    oc_cred_ok vless_reality uuid "$(db_get vless_reality uuid "")"
-}
+ocp_vless_reality_creds_ok() { oc_cred_ok vless_reality uuid "$(db_get vless_reality uuid "")"; }
 
 # 传输方式：tcp（TCP + xtls-rprx-vision，默认）或 xhttp（Xray ≥24.10.31）。
 # 老版本状态库里没有 transport 字段，一律按 tcp 处理，保证既有安装行为不变。
@@ -256,38 +224,23 @@ proto_vless_reality_meta() {
 
 proto_vless_reality_install() {
     local key="vless_reality"
-    local dir unit bin cfg port uuid sid sni dest priv pub ip transport path
+    local dir unit bin cfg port uuid sid sni dest priv pub transport path
     local ver="" asset tmp kp
     local -a kv=()
-
     oc_require_root
     os_detect
-
-    if db_has "$key"; then
-        if ! db_is_installed "$key"; then
-            oc_warn "检测到上次未完成的 VLESS-Reality 安装（配置残留），本次将覆盖"
-        elif [[ "$OC_YES" == "1" ]]; then
-            oc_die "VLESS-Reality 已安装（--yes 模式不覆盖；请先 --uninstall）"
-        elif ! oc_confirm "VLESS-Reality 已安装，是否重新安装（覆盖配置）？" n; then
-            oc_info "已取消安装"
-            return 0
-        fi
-    fi
-
+    oc_install_guard "$key" "VLESS-Reality" \
+        --yes-msg "VLESS-Reality 已安装（--yes 模式不覆盖；请先 --uninstall）" || return 0
     oc_title "安装 VLESS-Reality"
     os_dep_install base || oc_die "系统依赖安装失败"
-
     # 端口先判，避免下载完才发现被占用
     port="$(ocp_vless_reality_port)" || return 1
-
     # dest 与端口一起问完再下载：以前放在下载之后，是唯一"下载完才突然要输入"的提问，
-    # 提示又被 $(...) 吞掉，实际表现就是安装无声卡住、按一次回车才继续。
+    # 提示又被 $({...}) 吞掉，实际表现就是安装无声卡住、按一次回车才继续。
     ocp_vless_reality_dest
-    sni="$VLR_SNI"
-    dest="$VLR_DEST"
+    sni="$VLR_SNI"; dest="$VLR_DEST"
     [[ -n "$sni" && -n "$dest" ]] || oc_die "REALITY dest 获取失败"
     oc_kv "伪装目标" "$dest"
-
     # 传输方式与 dest 一起在下载前问完，避免"下载完才突然要输入"
     transport="$(ocp_vless_reality_decide_transport)" || return 1
     path=""
@@ -298,7 +251,6 @@ proto_vless_reality_install() {
     else
         oc_kv "传输方式" "TCP + Vision"
     fi
-
     bin="$OC_BIN_DIR/xray"
     if [[ -x "$bin" ]] && "$bin" version >/dev/null 2>&1; then
         ver="$("$bin" version 2>/dev/null | head -n1 | awk '{print $2}')"
@@ -308,85 +260,47 @@ proto_vless_reality_install() {
         ver="$(dl_latest_tag XTLS/Xray-core)"
         [[ -z "$ver" ]] && oc_die "获取 Xray-core 版本失败（网络或 GitHub API 限流），可设环境变量 OC_GH_PROXY=<镜像前缀> 后重试"
         oc_info "下载 Xray-core $ver（$asset）..."
-        tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-xray.XXXXXX")" || oc_die "创建临时目录失败"
         # Xray 每个资产都有同名 .dgst（内含 SHA2-256），下载即校验
-        if ! dl_verify_fetch "https://github.com/XTLS/Xray-core/releases/download/$ver/$asset" \
-                "$tmp/xray.zip" dgst "$asset"; then
-            rm -rf "$tmp"
+        oc_dl_fetch_extract "$bin" "https://github.com/XTLS/Xray-core/releases/download/$ver/$asset" \
+            "$asset" dgst "" "" zip xray oneclick-xray-dl "压缩包内未找到 xray 可执行文件" ||
             oc_die "Xray-core 下载或校验失败"
-        fi
-        if ! dl_unzip "$tmp/xray.zip" "$tmp/unzip"; then
-            rm -rf "$tmp"
-            oc_die "Xray-core 解压失败"
-        fi
-        if [[ ! -f "$tmp/unzip/xray" ]]; then
-            rm -rf "$tmp"
-            oc_die "压缩包内未找到 xray 可执行文件"
-        fi
-        if ! cp -f "$tmp/unzip/xray" "$bin" || ! chmod 755 "$bin"; then
-            rm -rf "$tmp"
-            oc_die "安装 xray 到 $bin 失败"
-        fi
-        rm -rf "$tmp"
         if ! "$bin" version >/dev/null 2>&1; then
             oc_die "xray 无法执行（CPU 架构不匹配？）"
         fi
         oc_ok "xray 已安装：$("$bin" version 2>/dev/null | head -n1)"
     fi
-
-    # XHTTP 传输自 Xray v24.10.31 才有；老内核会在配置自检时报
-    # "unknown transport protocol: xhttp"，这里提前给出可执行的结论
+    # XHTTP 传输自 Xray v24.10.31 才有；提前给出可执行的结论
     if [[ "$transport" == "xhttp" && -n "$ver" ]] && oc_version_gt 24.10.31 "$ver"; then
         oc_die "XHTTP 传输需要 Xray ≥24.10.31，当前 ${ver}；请先升级内核（--upgrade vless_reality）或改用 --transport tcp"
     fi
-
     uuid="$(os_uuid)"
     sid="$(os_random_hex 4)"
     sid="${sid:0:8}"
     [[ -n "$sid" ]] || oc_die "生成 shortId 失败"
-
     kp="$(ocp_vless_reality_keys)" || oc_die "REALITY 密钥对生成失败"
     priv="$(printf '%s\n' "$kp" | sed -n '1p')"
     pub="$(printf '%s\n' "$kp" | sed -n '2p')"
     [[ -n "$priv" && -n "$pub" ]] || oc_die "REALITY 密钥为空"
-
     # 私钥第一时间落库（一次批量写），避免安装中断后私钥只剩内存/半截文件
     db_set_many "$key" private_key "$priv" public_key "$pub" uuid "$uuid" short_id "$sid"
-
     dir="$(oc_proto_dir "$key")"
-    if ! cfg="$(ocp_vless_reality_cfg_write "$port" "$uuid" "$priv" "$sni" "$sid" "$dest" "$transport" "$path")"; then
+    cfg="$(ocp_vless_reality_cfg_write "$port" "$uuid" "$priv" "$sni" "$sid" "$dest" "$transport" "$path")" ||
         oc_die "写入配置失败（目录：$dir）"
-    fi
     oc_ok "配置已写入：$cfg"
-
     if ! "$bin" run -test -c "$cfg" >/dev/null 2>&1; then
         oc_err "Xray 配置自检失败，输出如下："
         "$bin" run -test -c "$cfg" 2>&1 | tail -n 20 >&2
         oc_die "已中止（配置保留在 $cfg 供排查）"
     fi
-
     unit="$(oc_unit_name "$key")"
     svc_create "$unit" "$bin run -c $cfg" "OneClick VLESS-Reality (Xray-core)"
-    # 重装时先 stop 再 start（oc_service_cycle start），否则 svc_start 空操作、仍跑旧配置
-    if ! oc_service_cycle "$unit" start; then
-        oc_err "VLESS-Reality 启动失败，最近日志："
-        svc_logs "$unit" 30 >&2
-        oc_die "安装中止（配置保留在 $cfg）"
-    fi
-    oc_ok "服务已启动：$unit"
-
+    oc_install_start_unit "$unit" "VLESS-Reality" "安装中止（配置保留在 $cfg）" 2
     kv=(port "$port" server_name "$sni" dest "$dest" transport "$transport" xhttp_path "$path")
-    if [[ "$transport" == "xhttp" ]]; then
-        kv+=(flow "")
-    else
-        kv+=(flow "xtls-rprx-vision")
-    fi
+    if [[ "$transport" == "xhttp" ]]; then kv+=(flow ""); else kv+=(flow "xtls-rprx-vision"); fi
     kv+=(version "$ver" created "$(os_now)")
     db_set_many "$key" "${kv[@]}"
     db_mark_installed "$key"
-    ip="$(net_primary_ip)"
-    [[ -n "$ip" ]] && db_setting ip "$ip"
-
+    oc_save_public_ip
     oc_hr
     oc_ok "VLESS-Reality 安装完成"
     oc_kv "服务单元" "$unit"
@@ -413,140 +327,70 @@ proto_vless_reality_uninstall() {
         --done "VLESS-Reality 已卸载"
 }
 
-# 升级 xray 内核。只换二进制，不动配置。
-# 两道关卡：换完先用新二进制跑 `xray run -test` 校验现有配置；重启后确认存活。
+# 升级 xray 内核（模板方法见 oc_upgrade_flow）。只换二进制，不动配置；
+# 关卡一用新二进制跑 `xray run -test` 校验现有配置，关卡二重启判活，
 # 任一关失败都还原旧版本并重启，备份保留到确认存活为止。
 proto_vless_reality_upgrade() {
-    local key="vless_reality" bin cfg unit asset tag digest tmp cur newver bak now
-    oc_require_root
-    os_detect
-    if ! db_is_installed "$key"; then
-        oc_err "VLESS-Reality 未安装；请用 --install vless_reality"
-        return 1
-    fi
-    bin="$OC_BIN_DIR/xray"
-    cfg="$(oc_proto_dir "$key")/config.json"
-    unit="$(oc_unit_name "$key")"
-    local was_active=0
-    svc_is_active "$unit" && was_active=1
-    asset="$(ocp_vless_reality_asset)" || { oc_err "当前架构 ${OC_ARCH} 无 Xray 预编译包"; return 1; }
-
-    cur="$(oc_bin_version "$bin" || true)"
-    tag="$(dl_latest_tag XTLS/Xray-core)"
-    [[ -n "$tag" ]] || { oc_err "取不到 Xray-core 最新版本号（网络或 API 限流）"; return 1; }
-    newver="${tag#v}"
-    if [[ -n "$cur" && "$cur" == "$newver" ]]; then
-        oc_ok "xray 已是最新：$cur"
-        return 0
-    fi
-    oc_info "xray：${cur:-未知} → ${newver}"
-
-    tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-xray-up.XXXXXX")" || return 1
-    digest="$(dl_asset_digest XTLS/Xray-core "$tag" "$asset")"
-    if [[ -n "$digest" ]]; then
-        dl_verify_fetch "https://github.com/XTLS/Xray-core/releases/download/$tag/$asset" \
-            "$tmp/xray.zip" none "$asset" "" "$digest" || { rm -rf "$tmp"; return 1; }
-    else
-        dl_verify_fetch "https://github.com/XTLS/Xray-core/releases/download/$tag/$asset" \
-            "$tmp/xray.zip" dgst "$asset" || { rm -rf "$tmp"; return 1; }
-    fi
-    if ! dl_unzip "$tmp/xray.zip" "$tmp/x" || [[ ! -f "$tmp/x/xray" ]]; then
-        rm -rf "$tmp"; oc_err "解压后未找到 xray 可执行文件"; return 1
-    fi
-
-    bak="$(oc_upgrade_begin "$bin")" || { rm -rf "$tmp"; return 1; }
-    if ! oc_upgrade_install "$tmp/x/xray" "$bin"; then
-        rm -rf "$tmp"; oc_upgrade_rollback "$bak" "$bin"
-        return 1
-    fi
-    rm -rf "$tmp"
-
-    # 关卡一：新二进制能否解析现有配置
-    if ! "$bin" run -test -c "$cfg" >/dev/null 2>&1; then
-        oc_err "新版本 xray 无法通过现有配置自检，正在回滚："
-        "$bin" run -test -c "$cfg" 2>&1 | tail -n 10 >&2
-        oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
-        oc_err "已回滚到 ${cur:-旧版本}"
-        return 1
-    fi
-
-    # 关卡二：重启后是否存活
-    if ! oc_upgrade_service_restart "$unit" "$was_active"; then
-        oc_err "新版本 xray 启动失败，正在回滚："
-        svc_logs "$unit" 20 >&2
-        oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
-        oc_err "已回滚到 ${cur:-旧版本}"
-        return 1
-    fi
-
-    oc_upgrade_commit "$bak"
-    now="$(oc_bin_version "$bin" || true)"
-    _oc_upgrade_report "xray" "$cur" "$now"
-    oc_ok "VLESS-Reality 内核已升级并重启"
+    oc_upgrade_flow "xray" \
+        --key vless_reality --title "VLESS-Reality" --bin "$OC_BIN_DIR/xray" \
+        --cfg "$(oc_proto_dir vless_reality)/config.json" \
+        --repo XTLS/Xray-core --asset-fn ocp_vless_reality_asset \
+        --arch-err "当前架构 ${OC_ARCH} 无 Xray 预编译包" \
+        --style dgst --extract zip --member xray --tmp-prefix oneclick-xray-up \
+        --missing-err "解压后未找到 xray 可执行文件" \
+        --check-fn oc_check_xray_config \
+        --report xray --ok-msg "VLESS-Reality 内核已升级并重启"
 }
 
-proto_vless_reality_status() {
-    proto_status_std vless_reality
+proto_vless_reality_status() { proto_status_std vless_reality; }
+
+# 渲染公共装载（OC-11 二期）：已装/凭据校验 + 节点字段载入 N_* 全局
+# 用法：ocp_vless_reality_load host|ip
+ocp_vless_reality_load() {
+    local key="vless_reality"
+    if ! db_has "$key"; then oc_err "VLESS-Reality 未安装"; return 1; fi
+    ocp_vless_reality_creds_ok || return 1
+    if [[ "${1:-ip}" == "host" ]]; then
+        N_HOST="$(oc_server_host)" || { oc_err "无法获取服务器公网 IP（可执行 oneclick --check-ip 后重试）"; return 1; }
+    else
+        N_HOST="$(oc_server_ip)"
+        [[ -n "$N_HOST" ]] || return 1
+    fi
+    N_PORT="$(db_get "$key" port "")"; N_UUID="$(db_get "$key" uuid "")"
+    N_SNI="$(db_get "$key" server_name "www.debian.org")"
+    N_SID="$(db_get "$key" short_id "")"; N_PUB="$(db_get "$key" public_key "")"
+    N_TRANSPORT="$(ocp_vless_reality_transport)"; N_PATH="$(ocp_vless_reality_path)"
+    N_NAME="${OC_PROTO_TITLE[$key]:-VLESS-Reality}"; N_LOON_NAME="$(oc_loon_name "$key")"
 }
 
 proto_vless_reality_link() {
-    local key="vless_reality" uuid ip port sni sid pub name transport path qpath
-    if ! db_has "$key"; then
-        oc_err "VLESS-Reality 未安装"
-        return 1
-    fi
-    ocp_vless_reality_creds_ok || return 1
-    uuid="$(db_get "$key" uuid "")"
-    port="$(db_get "$key" port "")"
-    sni="$(db_get "$key" server_name "www.debian.org")"
-    sid="$(db_get "$key" short_id "")"
-    pub="$(db_get "$key" public_key "")"
-    transport="$(ocp_vless_reality_transport)"
-    path="$(ocp_vless_reality_path)"
-    if [[ -z "$uuid" || -z "$sid" || -z "$pub" ]]; then
+    ocp_vless_reality_load host || return 1
+    if [[ -z "$N_UUID" || -z "$N_SID" || -z "$N_PUB" ]]; then
         oc_err "状态库缺少 uuid / short_id / public_key，请重新安装"
         return 1
     fi
-    # URI 是 host:port 连写，IPv6 必须加方括号
-    ip="$(ocp_vless_reality_host)" || {
-        oc_err "无法获取服务器公网 IP（可执行 oneclick --check-ip 后重试）"
-        return 1
-    }
-    name="${OC_PROTO_TITLE[$key]:-VLESS-Reality}"
-    # support-x25519mlkem768=true：Xray >= 26.9.9 的 REALITY 服务端强制要求
-    # ClientHello 带 X25519MLKEM768；mihomo v1.19.31+ 从链接读取该开关，
-    # 未识别该参数的老客户端会直接忽略，不影响兼容性。
+    # support-x25519mlkem768=true：Xray >= 26.9.9 的 REALITY 服务端强制要求 ClientHello 带
+    # X25519MLKEM768；mihomo v1.19.31+ 从链接读取该开关，老客户端会忽略。
     # XHTTP 的 flow 必须缺省（只对 RAW/TCP 生效），路径按 RFC3986 编码后再进 query。
-    if [[ "$transport" == "xhttp" ]]; then
-        qpath="${path//\//%2F}"
+    if [[ "$N_TRANSPORT" == "xhttp" ]]; then
         printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&support-x25519mlkem768=true&type=xhttp&path=%s&mode=auto#%s\n' \
-            "$uuid" "$ip" "$port" "$sni" "$pub" "$sid" "$qpath" "$name"
+            "$N_UUID" "$N_HOST" "$N_PORT" "$N_SNI" "$N_PUB" "$N_SID" "${N_PATH//\//%2F}" "$N_NAME"
         return 0
     fi
     printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&support-x25519mlkem768=true&type=tcp&flow=xtls-rprx-vision#%s\n' \
-        "$uuid" "$ip" "$port" "$sni" "$pub" "$sid" "$name"
+        "$N_UUID" "$N_HOST" "$N_PORT" "$N_SNI" "$N_PUB" "$N_SID" "$N_NAME"
 }
 
 proto_vless_reality_regen() {
-    local key="vless_reality" port uuid priv pub sni sid dest cfg unit bin transport path
+    local key="vless_reality" port uuid priv pub sni sid dest cfg unit bin transport path missing=""
     oc_require_root
-    if ! db_has "$key"; then
-        oc_err "VLESS-Reality 未安装，无法重生成配置"
-        return 1
-    fi
-    port="$(db_get "$key" port "")"
-    uuid="$(db_get "$key" uuid "")"
-    priv="$(db_get "$key" private_key "")"
-    pub="$(db_get "$key" public_key "")"
-    sni="$(db_get "$key" server_name "")"
-    sid="$(db_get "$key" short_id "")"
+    if ! db_has "$key"; then oc_err "VLESS-Reality 未安装，无法重生成配置"; return 1; fi
+    port="$(db_get "$key" port "")"; uuid="$(db_get "$key" uuid "")"
+    priv="$(db_get "$key" private_key "")"; pub="$(db_get "$key" public_key "")"
+    sni="$(db_get "$key" server_name "")"; sid="$(db_get "$key" short_id "")"
     dest="$(db_get "$key" dest "")"
-    transport="$(ocp_vless_reality_transport)"
-    path="$(ocp_vless_reality_path)"
-
-    # regen 是可恢复操作：预期失败一律 oc_err + return 1，让菜单/CLI 拿到退出码
-    # 并走回滚（oc_die 会 exit 整个进程，菜单里的失败提示与回滚都执行不到）
-    local missing=""
+    transport="$(ocp_vless_reality_transport)"; path="$(ocp_vless_reality_path)"
+    # regen 是可恢复操作：预期失败一律 oc_err + return 1，让菜单/CLI 拿到退出码并走回滚
     [[ -z "$port" ]] && missing+=" port"
     [[ -z "$uuid" ]] && missing+=" uuid"
     [[ -z "$priv" ]] && missing+=" private_key"
@@ -557,96 +401,62 @@ proto_vless_reality_regen() {
     [[ -n "$missing" ]] && { oc_err "状态库缺少字段：${missing# }（请重新安装）"; return 1; }
     oc_cred_ok vless_reality uuid "$uuid" || { oc_err "状态库里的 UUID 不合法，请用「换凭据」重设"; return 1; }
     if [[ "$transport" == "xhttp" && "$path" != /* ]]; then
-        oc_err "XHTTP 路径无效：${path}（需以 / 开头，请重新安装）"
-        return 1
+        oc_err "XHTTP 路径无效：${path}（需以 / 开头，请重新安装）"; return 1
     fi
-
     bin="$OC_BIN_DIR/xray"
     [[ -x "$bin" ]] || { oc_err "缺少 $bin，请重新安装"; return 1; }
     if [[ "$transport" == "xhttp" ]]; then
-        local v
-        v="$(oc_bin_version "$bin" || true)"
+        local v; v="$(oc_bin_version "$bin" || true)"
         if [[ -n "$v" ]] && oc_version_gt 24.10.31 "$v"; then
-            oc_err "当前 Xray ${v} 不支持 XHTTP（需 ≥24.10.31），请先升级内核"
-            return 1
+            oc_err "当前 Xray ${v} 不支持 XHTTP（需 ≥24.10.31），请先升级内核"; return 1
         fi
     fi
-
     local dir staging
-    dir="$(oc_proto_dir "$key")"
-    cfg="$dir/config.json"
-    # staging 必须保留 .json 扩展名：xray 按扩展名判断配置格式，
-    # config.json.new 会被判成未知格式（Failed to get format），自检必然失败。
+    dir="$(oc_proto_dir "$key")"; cfg="$dir/config.json"
+    # staging 必须保留 .json 扩展名：xray 按扩展名判断配置格式（config.json.new 会 Failed to get format）
     staging="$dir/config.staging.json"
     # 先写 staging 再自检：校验不过时在线配置原封不动，服务继续用旧配置跑
     if ! ocp_vless_reality_cfg_write "$port" "$uuid" "$priv" "$sni" "$sid" "$dest" "$transport" "$path" "$staging" >/dev/null; then
-        rm -f "$staging"
-        oc_err "写入配置失败"
-        return 1
+        rm -f "$staging"; oc_err "写入配置失败"; return 1
     fi
     if ! "$bin" run -test -c "$staging" >/dev/null 2>&1; then
         "$bin" run -test -c "$staging" 2>&1 | tail -n 20 >&2
-        rm -f "$staging"
-        oc_err "新配置自检失败，已保留旧配置（请检查状态库字段）"
-        return 1
+        rm -f "$staging"; oc_err "新配置自检失败，已保留旧配置（请检查状态库字段）"; return 1
     fi
     mv -f "$staging" "$cfg" || { oc_err "替换配置失败：$cfg"; return 1; }
     chmod 600 "$cfg" 2>/dev/null || true
-
     unit="$(oc_unit_name "$key")"
     if ! oc_service_cycle "$unit" restart; then
-        oc_err "重启失败，最近日志："
-        svc_logs "$unit" 30 >&2
-        return 1
+        oc_err "重启失败，最近日志："; svc_logs "$unit" 30 >&2; return 1
     fi
     oc_ok "配置已重写并重启：$cfg"
     proto_vless_reality_status
 }
 
 proto_vless_reality_clash() {
-    local key="vless_reality" ip port uuid sni sid pub name transport path
-    if ! db_has "$key"; then
-        oc_err "VLESS-Reality 未安装"
-        return 1
-    fi
-    ocp_vless_reality_creds_ok || return 1
-    ip="$(ocp_vless_reality_ip)"
-    port="$(db_get "$key" port "")"
-    uuid="$(db_get "$key" uuid "")"
-    sni="$(db_get "$key" server_name "www.debian.org")"
-    sid="$(db_get "$key" short_id "")"
-    pub="$(db_get "$key" public_key "")"
-    transport="$(ocp_vless_reality_transport)"
-    path="$(ocp_vless_reality_path)"
-    name="${OC_PROTO_TITLE[$key]:-VLESS-Reality}"
-    [[ -z "$ip" ]] && return 1
-    printf '  - name: "%s"\n' "$name"
+    ocp_vless_reality_load ip || return 1
+    printf '  - name: "%s"\n' "$N_NAME"
     printf '    type: vless\n'
-    printf '    server: "%s"\n' "$ip"
-    printf '    port: %s\n' "$port"
-    printf '    uuid: %s\n' "$uuid"
-    if [[ "$transport" == "xhttp" ]]; then
-        # mihomo 自 v1.19.22 起支持 xhttp 传输（在此之前 network: xhttp 会被拒）
-        printf '    network: xhttp\n'
-    else
-        printf '    network: tcp\n'
-    fi
+    printf '    server: "%s"\n' "$N_HOST"
+    printf '    port: %s\n' "$N_PORT"
+    printf '    uuid: %s\n' "$N_UUID"
+    # mihomo 自 v1.19.22 起支持 xhttp 传输（在此之前 network: xhttp 会被拒）
+    if [[ "$N_TRANSPORT" == "xhttp" ]]; then printf '    network: xhttp\n'; else printf '    network: tcp\n'; fi
     printf '    tls: true\n'
     printf '    udp: true\n'
     # XHTTP 不能带 flow：xtls-rprx-vision 只在 RAW/TCP 下有效
-    [[ "$transport" == "xhttp" ]] || printf '    flow: xtls-rprx-vision\n'
-    printf '    servername: %s\n' "$sni"
+    [[ "$N_TRANSPORT" == "xhttp" ]] || printf '    flow: xtls-rprx-vision\n'
+    printf '    servername: %s\n' "$N_SNI"
     printf '    reality-opts:\n'
-    printf '      public-key: %s\n' "$pub"
-    printf '      short-id: %s\n' "$sid"
-    # mihomo 默认会把 uTLS 的 ML-KEM 密钥共享剥掉，而 Xray >= 26.9.9 的 REALITY
-    # 服务端强制要求 ClientHello 带 X25519MLKEM768（XTLS/REALITY 8cdf7bf），
-    # 不开这个开关就是握手被拒。mihomo v1.19.31+ 才认该字段，旧版忽略。
+    printf '      public-key: %s\n' "$N_PUB"
+    printf '      short-id: %s\n' "$N_SID"
+    # mihomo 默认会剥掉 uTLS 的 ML-KEM key share，而 Xray >= 26.9.9 的 REALITY 服务端强制要求
+    # X25519MLKEM768（XTLS/REALITY 8cdf7bf）；不开这个开关就是握手被拒（mihomo v1.19.31+ 才认）。
     printf '      support-x25519mlkem768: true\n'
     printf '    client-fingerprint: chrome\n'
-    if [[ "$transport" == "xhttp" ]]; then
+    if [[ "$N_TRANSPORT" == "xhttp" ]]; then
         printf '    xhttp-opts:\n'
-        printf '      path: %s\n' "$path"
+        printf '      path: %s\n' "$N_PATH"
         printf '      mode: auto\n'
     fi
 }
@@ -654,75 +464,42 @@ proto_vless_reality_clash() {
 # Surge 自 iOS 6.0.0 / Mac 6.12.0 起支持 VLESS，含 REALITY。
 # 参数名以官方手册 policies/vless.html 为准：REALITY 由 reality-public-key 开启，
 # 没有独立的 reality=true 开关；short-id 对应 reality-short-id；用户名参数叫 username。
+# Surge 自 iOS 6.0.0 / Mac 6.12.0 起支持 VLESS（含 REALITY）。参数名以官方手册
+# policies/vless.html 为准：reality-public-key 隐含 TLS（不需要 tls=true），short-id 叫
+# reality-short-id，用户名参数叫 username。
 proto_vless_reality_surge() {
-    local key="vless_reality" ip port uuid sni sid pub name line transport path
-    if ! db_has "$key"; then
-        oc_err "VLESS-Reality 未安装"
-        return 1
-    fi
-    ocp_vless_reality_creds_ok || return 1
-    ip="$(ocp_vless_reality_ip)"
-    [[ -n "$ip" ]] || return 1
-    port="$(db_get "$key" port "")"
-    uuid="$(db_get "$key" uuid "")"
-    sni="$(db_get "$key" server_name "www.debian.org")"
-    sid="$(db_get "$key" short_id "")"
-    pub="$(db_get "$key" public_key "")"
-    transport="$(ocp_vless_reality_transport)"
-    path="$(ocp_vless_reality_path)"
-    [[ -n "$port" && -n "$uuid" && -n "$sid" && -n "$pub" ]] || return 1
-    name="${OC_PROTO_TITLE[$key]:-VLESS-Reality}"
-    # reality-public-key 隐含 TLS，不需要 tls=true（手册明确说明）
-    line="$name = vless, $ip, $port, username=$uuid"
-    # XHTTP 下没有 flow（Vision 在 XHTTP 上要配 VLESS Encryption 才生效，不用）；
-    # 该传输需 Surge iOS 6.0.0+ / Mac 6.12.0+ 的版本才支持 xhttp 参数。
-    if [[ "$transport" == "xhttp" ]]; then
-        line+=", sni=$sni, reality-public-key=$pub, reality-short-id=$sid"
-        line+=", xhttp=true, xhttp-path=$path"
+    ocp_vless_reality_load ip || return 1
+    [[ -n "$N_PORT" && -n "$N_UUID" && -n "$N_SID" && -n "$N_PUB" ]] || return 1
+    local line="$N_NAME = vless, $N_HOST, $N_PORT, username=$N_UUID"
+    if [[ "$N_TRANSPORT" == "xhttp" ]]; then
+        line+=", sni=$N_SNI, reality-public-key=$N_PUB, reality-short-id=$N_SID"
+        line+=", xhttp=true, xhttp-path=$N_PATH"
     else
         line+=", flow=xtls-rprx-vision"
-        line+=", reality-public-key=$pub, reality-short-id=$sid, sni=$sni"
+        line+=", reality-public-key=$N_PUB, reality-short-id=$N_SID, sni=$N_SNI"
     fi
     printf '%s\n' "$line"
 }
 
 proto_vless_reality_singbox() {
-    local key="vless_reality" ip port uuid sni sid pub name transport
-    if ! db_has "$key"; then
-        oc_err "VLESS-Reality 未安装"
-        return 1
-    fi
+    # 先判传输方式（不支持的组合无需地址）；跨客户端不支持约定见 _share_unsup（OC-12）
+    if ! db_has vless_reality; then oc_err "VLESS-Reality 未安装"; return 1; fi
     ocp_vless_reality_creds_ok || return 1
-    transport="$(ocp_vless_reality_transport)"
-    if [[ "$transport" == "xhttp" ]]; then
+    if [[ "$(ocp_vless_reality_transport)" == "xhttp" ]]; then
         # sing-box 的 VLESS outbound 只支持 tcp/ws/http/h2/grpc/quic，文档里没有 xhttp
-        oc_err "sing-box 客户端不支持 XHTTP 传输；该节点请用 Surge/Loon/mihomo"
-        return 1
+        _share_unsup "sing-box 客户端不支持 XHTTP 传输；该节点请用 Surge/Loon/mihomo"
+        return 2
     fi
-    ip="$(ocp_vless_reality_ip)"
-    port="$(db_get "$key" port "")"
-    uuid="$(db_get "$key" uuid "")"
-    sni="$(db_get "$key" server_name "www.debian.org")"
-    sid="$(db_get "$key" short_id "")"
-    pub="$(db_get "$key" public_key "")"
-    name="${OC_PROTO_TITLE[$key]:-VLESS-Reality}"
-    [[ -z "$ip" ]] && return 1
+    ocp_vless_reality_load ip || return 1
     # Xray >= 26.9.8 的 REALITY 要求 ClientHello 的 key_share 里 X25519MLKEM768 排在 X25519 之前
-    # （SagerNet/sing-box#4520，issue 仍 open）。sing-box <= 1.14.4 的 uTLS 还在过滤这个 group，
-    # 连本项目服务端会被静默 fallback 到 dest、客户端报 reality verification failed；1.14.5 起
-    # 已删掉这段过滤（只覆盖 chrome 指纹，firefox/safari/edge/ios/qq 仍无混合密钥共享、
-    # randomized 不稳定）。片段仍按标准格式输出，但必须让用户知道版本边界。
-    # 另：1.14.5+ 的 ClientHello 从约 500 字节涨到约 1.7KB，部分网络（如俄区 DPI）会截断 TLS
-    # 记录甚至整 IP 封禁，临时规避是把 utls.fingerprint 改成 firefox。
+    # （SagerNet/sing-box#4520）。sing-box <= 1.14.4 的 uTLS 还在过滤这个 group，连本项目服务端会被
+    # 静默 fallback 到 dest；1.14.5 起已修复。片段仍按标准格式输出，但必须让用户知道版本边界。
     oc_warn "sing-box ≤1.14.4 连不上 Xray ≥26.9.8 的 REALITY（上游 issue #4520），≥1.14.5 已修复；部分网络下大 ClientHello 可能被 DPI 拦截，可把 fingerprint 改成 firefox" >&2
     # uuid / shortId 是凭据，走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
-    OC_JQ_UUID="$uuid" OC_JQ_SID="$sid" jq -c -n \
-        --arg tag "$name" \
-        --arg server "$ip" \
-        --argjson port "$port" \
-        --arg sni "$sni" \
-        --arg pbk "$pub" \
-        '{
+    OC_JQ_UUID="$N_UUID" OC_JQ_SID="$N_SID" jq -c -n \
+        --arg tag "$N_NAME" --arg server "$N_HOST" --argjson port "$N_PORT" \
+        --arg sni "$N_SNI" --arg pbk "$N_PUB" '
+        {
             type: "vless",
             tag: $tag,
             server: $server,
@@ -740,39 +517,18 @@ proto_vless_reality_singbox() {
 
 # Loon 片段：Loon 用 sni + public-key + short-id 表达 REALITY，
 # tls-profile=chrome 对应客户端的 client-fingerprint（见 Sub-Store 的 loon producer）。
+# Loon 片段：Loon 用 sni + public-key + short-id 表达 REALITY（tls-profile=chrome 对应
+# client-fingerprint）；Loon 3.5.4 起支持 XHTTP（需显式 over-tls=true，REALITY 固定 alpn=h2，
+# xhttp-mode=auto 取 stream-one，XHTTP 下不带 flow）。
 proto_vless_reality_loon() {
-    local key="vless_reality" ip port uuid sni sid pub name transport path
-    if ! db_has "$key"; then
-        oc_err "VLESS-Reality 未安装"
-        return 1
-    fi
-    ocp_vless_reality_creds_ok || return 1
-    ip="$(ocp_vless_reality_ip)"
-    port="$(db_get "$key" port "")"
-    uuid="$(db_get "$key" uuid "")"
-    sni="$(db_get "$key" server_name "www.debian.org")"
-    sid="$(db_get "$key" short_id "")"
-    pub="$(db_get "$key" public_key "")"
-    transport="$(ocp_vless_reality_transport)"
-    path="$(ocp_vless_reality_path)"
-    [[ -n "$ip" && -n "$uuid" && -n "$sid" && -n "$pub" ]] || return 1
-    name="$(oc_loon_name "$key")"
-    if [[ "$transport" == "xhttp" ]]; then
-        # Loon 3.5.4 起支持 XHTTP（官方文档 docs/Node 的 XHTTP 一节，DL/2026-12 更新）。
-        # 参数依据官方「基础参数 / 传输模式 / ALPN 与 HTTP 版本」：
-        #   - VLESS + REALITY 要显式 over-tls=true（public-key 并不自动开启 TLS）
-        #   - REALITY 固定走 HTTP/2 → alpn=h2
-        #   - 没配置独立下行时 xhttp-mode=auto 取 stream-one（服务端 mode=auto 接受）
-        #   - XHTTP 下不带 flow（Vision 只用于 RAW/TCP）
-        # 其余 TLS/REALITY 参数与 tcp 分支一致（tls-profile=chrome147 等）。
+    ocp_vless_reality_load ip || return 1
+    [[ -n "$N_UUID" && -n "$N_SID" && -n "$N_PUB" ]] || return 1
+    if [[ "$N_TRANSPORT" == "xhttp" ]]; then
         printf '%s = VLESS,%s,%s,"%s",transport=xhttp,path=%s,host=%s,alpn=h2,over-tls=true,public-key="%s",short-id=%s,sni=%s,tls-profile=chrome147,xhttp-mode=auto,udp=true,block-quic=false\n' \
-            "$name" "$ip" "$port" "$uuid" "$path" "$sni" "$pub" "$sid" "$sni"
+            "$N_LOON_NAME" "$N_HOST" "$N_PORT" "$N_UUID" "$N_PATH" "$N_SNI" "$N_PUB" "$N_SID" "$N_SNI"
         return 0
     fi
-    # 参数对齐 Loon 官方示例（LoonExampleConfig/Nodes/ExampleNodes.list 的
-    # vlessReality 行）：flow 紧跟 transport，public-key/short-id 在 sni 之前。
-    # tls-profile 的合法值见该文件注释：global/default/safari-ios18/
-    # safari-ios-26/chrome/chrome147 —— chrome 与 chrome147 都合法。
+    # 参数对齐 Loon 官方示例（flow 紧跟 transport，public-key/short-id 在 sni 之前）
     printf '%s = VLESS,%s,%s,"%s",transport=tcp,flow=xtls-rprx-vision,over-tls=true,public-key="%s",short-id=%s,sni=%s,tls-profile=chrome147,udp=true,block-quic=false\n' \
-        "$name" "$ip" "$port" "$uuid" "$pub" "$sid" "$sni"
+        "$N_LOON_NAME" "$N_HOST" "$N_PORT" "$N_UUID" "$N_PUB" "$N_SID" "$N_SNI"
 }

@@ -64,6 +64,7 @@ setup_lib() {
     source "$LIB"
     # 默认让"实时探测"失败（不联网），但 db_setting 走真实读取，
     # 这样测试只要在 db 里写好 settings.ip 就能拿到确定的服务器地址。
+    # shellcheck disable=SC2329  # 测试桩：被测函数间接调用
     net_primary_ip() { return 0; }
 }
 
