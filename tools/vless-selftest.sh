@@ -44,6 +44,7 @@ printf '    uuid=%s\n    sni =%s\n    pbk =%s\n    sid =%s\n    port=%s\n' "$uui
 
 tmp="$(mktemp -d)" || die "临时目录创建失败"
 pid=""
+# shellcheck disable=SC2329  # trap 回调
 cleanup() {
     [[ -n "$pid" ]] && kill "$pid" 2>/dev/null
     rm -rf "$tmp"

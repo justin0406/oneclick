@@ -2930,3 +2930,71 @@ EOS
     run oc_service_cycle demo restart
     [ "$status" -ne 0 ] || { echo "判活失败却返回成功"; return 1; }
 }
+
+# ===========================================================================
+# 2026-12-27 一个月修复回归（OC-17 / OC-21）
+# ===========================================================================
+
+# ---------- OC-17 下载 curl 协议限制 + 非 https 镜像告警 ----------
+
+@test "dl_curl_restricts_protocols_and_warns_on_insecure_mirror" {
+    local d="$BATS_TEST_TMPDIR/dl17" log="$BATS_TEST_TMPDIR/curl17.log"
+    mkdir -p "$d"; : > "$log"
+    export CURL_LOG="$log"
+    curl() {
+        printf '%s\n' "$*" >> "$CURL_LOG"
+        local out="" prev=""
+        for a in "$@"; do [[ "$prev" == "-o" ]] && out="$a"; prev="$a"; done
+        [[ -n "$out" ]] && printf 'payload' > "$out"
+        return 0
+    }
+    write_db '{"installed":[],"settings":{}}'
+    run dl_fetch "https://github.com/o/r/releases/download/v1/x.bin" "$d/a.bin"
+    [ "$status" -eq 0 ] || { echo "直连下载失败：$output"; return 1; }
+    grep -qF -- '--proto =https' "$log" || { echo "缺 --proto '=https'：$(cat "$log")"; return 1; }
+    grep -qF -- '--proto-redir =https' "$log" || { echo "缺 --proto-redir '=https'：$(cat "$log")"; return 1; }
+
+    # OC_ALLOW_HTTP=1：显式放开 http/https
+    : > "$log"
+    OC_ALLOW_HTTP=1 run dl_fetch "http://mirror.example/x.bin" "$d/b.bin"
+    [ "$status" -eq 0 ] || { echo "OC_ALLOW_HTTP 放行失败：$output"; return 1; }
+    grep -qF -- '--proto =http,https' "$log" || { echo "OC_ALLOW_HTTP 未放开 http：$(cat "$log")"; return 1; }
+
+    # 非 https 镜像前缀：告警 + 仍带协议限制
+    : > "$log"
+    OC_GH_PROXY="http://mirror.example" run dl_fetch "https://github.com/o/r/releases/download/v1/y.bin" "$d/c.bin"
+    [ "$status" -eq 0 ] || { echo "镜像下载流程失败：$output"; return 1; }
+    [[ "$output" == *"不是 https://"* ]] || { echo "非 https 镜像未告警：$output"; return 1; }
+    grep -qF 'http://mirror.example/https://github.com' "$log" || { echo "镜像前缀未优先请求：$(cat "$log")"; return 1; }
+    grep -qF -- '--proto =https' "$log" || { echo "镜像请求缺协议限制：$(cat "$log")"; return 1; }
+
+    # https 镜像不告警
+    : > "$log"
+    OC_GH_PROXY="https://mirror.example" run dl_fetch "https://github.com/o/r/releases/download/v1/z.bin" "$d/d.bin"
+    [ "$status" -eq 0 ] || { echo "https 镜像下载失败：$output"; return 1; }
+    [[ "$output" != *"不是 https://"* ]] || { echo "https 镜像被误告警：$output"; return 1; }
+
+    # dl_latest_tag 的镜像/直连 curl 同样受限
+    : > "$log"
+    OC_GH_PROXY="http://mirror.example" run dl_latest_tag o/r
+    [ "$(grep -cF -- '--proto =https' "$log")" -ge 2 ] || { echo "dl_latest_tag 未限制协议：$(cat "$log")"; return 1; }
+}
+
+# ---------- OC-21 build.sh 前缀白名单显式化 + .shellcheckrc 分层抑制 ----------
+
+@test "build_prefix_whitelist_and_shellcheckrc_are_explicit" {
+    local root="${BATS_TEST_DIRNAME}/.." line
+    line="$(grep '^SCAN_PREFIXES=(' "$root/build.sh" || true)"
+    [ -n "$line" ] || { echo "build.sh 缺显式前缀白名单 SCAN_PREFIXES"; return 1; }
+    local p
+    line="${line//[()]/ }"
+    for p in oc ocp proto db dl os net cert svc share menu bk cli up reality main; do
+        [[ " $line " == *" $p "* ]] || { echo "SCAN_PREFIXES 缺前缀：$p"; return 1; }
+    done
+    grep -q 'OC_SCAN_PREFIX_RE' "$root/build.sh" || { echo "扫描未使用显式前缀表"; return 1; }
+    grep -q '发现未登记前缀的函数' "$root/build.sh" || { echo "缺未登记前缀守卫"; return 1; }
+    [ -f "$root/.shellcheckrc" ] || { echo "缺 .shellcheckrc"; return 1; }
+    grep -qx 'disable=SC2148' "$root/.shellcheckrc" || { echo "缺 SC2148 分层抑制"; return 1; }
+    grep -qx 'disable=SC2016' "$root/.shellcheckrc" || { echo "缺 SC2016 分层抑制"; return 1; }
+    ! grep -qE '^[[:space:]]*disable=.*SC2034' "$root/.shellcheckrc" || { echo "SC2034 不该全局抑制（应文件/函数级标注）"; return 1; }
+}

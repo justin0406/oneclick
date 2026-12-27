@@ -145,14 +145,14 @@ menu_manage() {
                echo
                svc_logs "$unit" 20
                oc_pause ;;
-            2) svc_start "$unit" && oc_ok "已启动" || oc_err "启动失败"
+            2) if svc_start "$unit"; then oc_ok "已启动"; else oc_err "启动失败"; fi
                oc_wait_active "$unit" || true; oc_call "$k" status; oc_pause ;;
-            3) svc_stop "$unit" && oc_ok "已停止"; oc_pause ;;
-            4) svc_restart "$unit" && oc_ok "已重启" || oc_err "重启失败"
+            3) if svc_stop "$unit"; then oc_ok "已停止"; fi; oc_pause ;;
+            4) if svc_restart "$unit"; then oc_ok "已重启"; else oc_err "重启失败"; fi
                oc_wait_active "$unit" || true; oc_call "$k" status; oc_pause ;;
             5) _menu_change_port "$k"; oc_pause ;;
             6) _menu_change_pw "$k"; oc_pause ;;
-            7) oc_call "$k" regen && oc_ok "配置已重生成并重启" || oc_err "重生成失败"; oc_pause ;;
+            7) if oc_call "$k" regen; then oc_ok "配置已重生成并重启"; else oc_err "重生成失败"; fi; oc_pause ;;
             8) share_print_info "$k"; oc_pause ;;
             9) oc_call "$k" link | head -1 | while read -r l; do share_qr "$l"; done; oc_pause ;;
             10) if [[ "$k" == "snell" ]]; then
@@ -560,7 +560,7 @@ _bk_purge() {
     oc_warn "彻底卸载会删除全部协议、/etc/oneclick、私有内核、脚本入口与 acme 续期任务。"
     ans="$(oc_ask "输入 PURGE 确认（其他任意输入取消）" "")"
     [[ "$ans" == "PURGE" ]] || { oc_info "已取消"; return 0; }
-    local k t ch line
+    local k line
     for k in "${OC_PROTOS[@]}"; do
         if db_has "$k" || db_is_installed "$k"; then
             OC_YES=1 oc_call "$k" uninstall >/dev/null 2>&1 || true
@@ -669,8 +669,11 @@ oc_self_update() {
         [[ -n "$m" && "$m" != "$url" ]] && urls+=("$m")
     fi
     local ok=0
+    # OC-17：自更新下载默认只走 https，防重定向降级（OC_ALLOW_HTTP=1 才放开）
+    local -a cproto=()
+    _dl_curl_proto; cproto=("${OC_DL_CURL_PROTO[@]}")
     for src in "${urls[@]}"; do
-        if curl -fsSL --connect-timeout 3 --max-time 8 -o "$tmp" "$src" 2>/dev/null; then
+        if curl -fsSL "${cproto[@]}" --connect-timeout 3 --max-time 8 -o "$tmp" "$src" 2>/dev/null; then
             ok=1; break
         fi
     done
@@ -685,7 +688,7 @@ oc_self_update() {
     #   1) 仓库若发布了 <url>.sha256 就严格比对（发布流程加上后自动生效）
     #   2) 没有校验文件时做结构哨兵：必须是完整拼装产物且带自更新函数本体
     local want_sha="" got_sha="" sha_body=""
-    sha_body="$(curl -fsSL --connect-timeout 3 --max-time 8 "$url.sha256" 2>/dev/null || true)"
+    sha_body="$(curl -fsSL "${cproto[@]}" --connect-timeout 3 --max-time 8 "$url.sha256" 2>/dev/null || true)"
     want_sha="$(printf '%s\n' "$sha_body" | awk 'NF {print $1; exit}')"
     if [[ -n "$want_sha" ]]; then
         if [[ ! "$want_sha" =~ ^[0-9a-fA-F]{64}$ ]]; then
@@ -953,6 +956,7 @@ OneClick 一键多协议代理安装器
 EOF
 }
 
+# shellcheck disable=SC2034  # OC_ARG_* / OC_YES 等全局参数由 proto 与 lib 模块读取
 oc_parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in

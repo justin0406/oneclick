@@ -840,6 +840,7 @@ cert_ensure() {
     chmod 644 "$CERT_PATH" 2>/dev/null || true
     # 导出最终采用的方式：调用方交互时 mode 是在本函数内部选定的，
     # 不导出的话调用方那边的变量还是空（显示成"证书方式："）。
+    # shellcheck disable=SC2034  # 导出给调用方（install 读 ${CERT_MODE}）
     CERT_MODE="$mode"
     oc_ok "证书就绪：SNI=${SNI}（$CERT_PATH）"
     return 0

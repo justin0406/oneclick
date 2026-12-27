@@ -24,6 +24,14 @@ OUT="dist/oneclick.sh"
 OUT_SHA="dist/oneclick.sh.sha256"
 TMP_OUT=""
 
+# 未定义函数扫描的函数名前缀白名单（OC-21）
+# 扫描器只识别「前缀_名字」形式的调用；新增库文件若使用新前缀，必须登记到这里，
+# 否则构建第 3 步会直接报「未登记的函数前缀」失败（防新前缀函数绕过扫描变假绿）。
+# 约定：函数名 = <前缀>_<名字>；私有函数以下划线开头，去掉下划线后按同一前缀表匹配。
+SCAN_PREFIXES=(oc ocp proto db dl os net cert svc share menu bk cli up reality main)
+# 入口函数特例：裸 main（无前缀，末尾 main "$@" 调用）
+SCAN_EXEMPT_NAMES=(main)
+
 FILES=(
     00-header.sh
     lib/os.sh
@@ -110,25 +118,45 @@ if ! command -v perl >/dev/null 2>&1; then
 fi
 defined="$(grep -oE '^[[:space:]]*[a-zA-Z_][a-zA-Z0-9_]*[[:space:]]*\(\)' "$TMP_OUT" \
     | grep -oE '[a-zA-Z_][a-zA-Z0-9_]*' | sort -u)"
+# 前缀白名单守卫（OC-21）：任何已定义函数（除 SCAN_EXEMPT_NAMES）都必须以登记前缀开头。
+# 用 awk 做精确匹配，避免 grep -E 拼接表被特殊字符破坏。
+prefix_re="$(IFS='|'; printf '%s' "${SCAN_PREFIXES[*]}")"
+exempt_re="$(IFS='|'; printf '%s' "${SCAN_EXEMPT_NAMES[*]}")"
+unk_prefix="$(printf '%s\n' "$defined" | awk -v pre="^(${prefix_re})_" -v ex="^(${exempt_re})\$" '{
+    bare = $0; sub(/^_/, "", bare)
+    if (bare !~ ex && bare !~ pre) print
+}')"
+if [[ -n "$unk_prefix" ]]; then
+    echo "✗ 发现未登记前缀的函数（请在 build.sh 的 SCAN_PREFIXES 登记）："
+    # shellcheck disable=SC2086  # 故意按换行分词输出名称
+    printf '  %s\n' $unk_prefix
+    exit 1
+fi
 # 只扫描"命令位"（行首/管道/&&/||/子shell/控制关键字之后）的 token，
-# 避免把 jq 字段字面量（cert_mode、cert_path 之类）误判成函数名
-called="$(perl -ne '
-    # 前缀清单 = 公共前缀 + 实际存在的私有前缀（_menu/_bk/_cert/_cli/_db/_dl/_net/
-    # _oc/_os/_share/_up）。(?:_)? 让 _net_port_num 这类下划线私有函数也参与扫描，
-    # 它们之间有真实互调，漏扫会让未定义函数检查出现假绿。
-    while (/(?:^|[;&|({]|\$\(|&&|\|\|)\s*(?:(?:if|then|elif|else|do|while|until|!)\s+)?((?:_)?(?:oc|ocp|proto|db|dl|os|net|cert|svc|share|menu|bk|cli|up)_[A-Za-z0-9_]+)/g) {
-        print "$1\n";
+# 避免把 jq 字段字面量（cert_mode、cert_path 之类）误判成函数名。
+# 前缀清单来自 build.sh 顶部的 SCAN_PREFIXES（OC-21 显式化），通过环境变量传给 perl。
+called="$(OC_SCAN_PREFIX_RE="^(${prefix_re})_" perl -ne '
+    # (?:_)? 让 _net_port_num 这类下划线私有函数也参与扫描（去掉前导下划线后
+    # 按同一前缀表匹配）；它们之间有真实互调，漏扫会让未定义函数检查出现假绿。
+    my $pre = $ENV{OC_SCAN_PREFIX_RE};
+    while (/(?:^|[;&|({]|\$\(|&&|\|\|)\s*(?:(?:if|then|elif|else|do|while|until|!)\s+)?((?:_)?(?:[A-Za-z0-9_]+)_[A-Za-z0-9_]+)/g) {
+        my $name = $1;
+        (my $bare = $name) =~ s/^_//;
+        if ($bare =~ /$pre/) { print "$name\n"; }
     }
 ' "$TMP_OUT" | sort -u)"
 # 不再用 <(...) 进程替换：没有 /dev/fd 的环境（busybox、部分容器）会静默拿到空集合并通过
 scan_tmp="$(mktemp -d)" || exit 1
 trap 'rm -rf "$scan_tmp"; cleanup_tmp' EXIT INT TERM
+# shellcheck disable=SC2086  # 故意按换行分词写入列表文件
 printf '%s\n' $called > "$scan_tmp/called"
+# shellcheck disable=SC2086  # 故意按换行分词写入列表文件
 printf '%s\n' $defined > "$scan_tmp/defined"
 undefined="$(comm -23 "$scan_tmp/called" "$scan_tmp/defined")"
 rm -rf "$scan_tmp"
 if [[ -n "$undefined" ]]; then
     echo "✗ 发现未定义函数："
+    # shellcheck disable=SC2086  # 故意按换行分词输出名称
     printf '  %s\n' $undefined
     exit 1
 fi
@@ -139,6 +167,7 @@ dups="$(grep -oE '^[[:space:]]*[a-zA-Z_][a-zA-Z0-9_]*[[:space:]]*\(\)' "$TMP_OUT
     | grep -oE '[a-zA-Z_][a-zA-Z0-9_]*' | sort | uniq -d)"
 if [[ -n "$dups" ]]; then
     echo "✗ 函数重复定义："
+    # shellcheck disable=SC2086  # 故意按换行分词输出名称
     printf '  %s\n' $dups
     exit 1
 fi

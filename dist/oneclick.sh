@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034  # 全局常量/参数表由后续拼接模块使用，单独检查本文件时看不到引用
 # =============================================================================
 # OneClick —— 一键多协议代理安装器
 # 支持：VLESS-Reality（TCP/XHTTP）/ Hysteria2 / Snell v6 / SS-Rust(+ShadowTLS v3)
@@ -88,6 +89,7 @@ oc_proto_dir() { printf '%s/%s' "$OC_ROOT" "$1"; }
 # ===== src/lib/os.sh =====
 # lib/os.sh —— 系统识别、包管理、随机数、通用小工具
 
+# shellcheck disable=SC2034  # OC_OS_ID/OC_OS_VER/OC_ARCH 等为跨模块全局（status/各 proto 读取）
 os_detect() {
     if [[ -f /etc/os-release ]]; then
         # shellcheck disable=SC1091
@@ -150,7 +152,7 @@ _os_pkg_name() {
 }
 
 os_pkg_install() {
-    local -a pkgs=() need=() p
+    local -a need=() p
     for p in "$@"; do
         p="$(_os_pkg_name "$p")"
         os_pkg_has "$p" && continue
@@ -244,10 +246,10 @@ oc_require_root() {
 # lib/ui.sh —— 颜色、日志、交互、菜单
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
-    C_R=$'\033[31m'; C_G=$'\033[32m'; C_Y=$'\033[33m'; C_B=$'\033[34m'
-    C_C=$'\033[36m'; C_M=$'\033[35m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'; C_N=$'\033[0m'
+    C_R=$'\033[31m'; C_G=$'\033[32m'; C_Y=$'\033[33m'
+    C_C=$'\033[36m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'; C_N=$'\033[0m'
 else
-    C_R=""; C_G=""; C_Y=""; C_B=""; C_C=""; C_M=""; C_BOLD=""; C_DIM=""; C_N=""
+    C_R=""; C_G=""; C_Y=""; C_C=""; C_BOLD=""; C_DIM=""; C_N=""
 fi
 
 oc_info() { printf '%b[*]%b %s\n' "$C_C" "$C_N" "$*"; }
@@ -779,12 +781,38 @@ _dl_is_gh() {
     esac
 }
 
+# _dl_mirror_prefix —— 取当前生效的 GitHub 镜像前缀（OC_GH_PROXY > settings.gh_proxy）
+_dl_mirror_prefix() {
+    local prefix="${OC_GH_PROXY:-}"
+    [[ -n "$prefix" ]] || prefix="$(db_get settings gh_proxy "")"
+    printf '%s' "$prefix"
+}
+
+# _dl_warn_insecure_mirror <prefix> —— 非 https 镜像前缀告警（OC-17）
+# 只告警不阻断解析：真正的下载默认被 --proto '=https' 拦下，用户显式
+# OC_ALLOW_HTTP=1 才放行明文源。提示走 stderr，不污染 $() 返回值。
+_dl_warn_insecure_mirror() {
+    local prefix="$1"
+    [[ -n "$prefix" ]] || return 0
+    [[ "$prefix" == https://* ]] && return 0
+    oc_warn "GitHub 镜像前缀不是 https://（${prefix%/}）：明文镜像可被篡改，默认拒绝下载；确认可信可设 OC_ALLOW_HTTP=1 放行" >&2
+    return 0
+}
+
+# _dl_curl_proto —— 设置全局数组 OC_DL_CURL_PROTO 为下载/查询用 curl 的协议限制参数（OC-17）
+# 默认只允许 https（含重定向），防降级到 http；OC_ALLOW_HTTP=1 时只放开 http/https。
+# 用法：_dl_curl_proto; local -a cproto=("${OC_DL_CURL_PROTO[@]}"); curl "${cproto[@]}" ...
+_dl_curl_proto() {
+    if [[ "${OC_ALLOW_HTTP:-0}" == "1" ]]; then
+        OC_DL_CURL_PROTO=(--proto '=http,https' --proto-redir '=http,https')
+    else
+        OC_DL_CURL_PROTO=(--proto '=https' --proto-redir '=https')
+    fi
+}
+
 dl_mirror_url() {
     local url="$1" prefix=""
-    prefix="${OC_GH_PROXY:-}"
-    if [[ -z "$prefix" ]]; then
-        prefix="$(db_get settings gh_proxy "")"
-    fi
+    prefix="$(_dl_mirror_prefix)"
     [[ -z "$prefix" ]] && { printf '%s' "$url"; return 0; }
     _dl_is_gh "$url" || { printf '%s' "$url"; return 0; }
     printf '%s/%s' "${prefix%/}" "$url"
@@ -795,8 +823,8 @@ dl_mirror_url() {
 #   也能替换同名 .dgst/.sha256，两边都走镜像等于没校验。
 dl_fetch() {
     local url="$1" out="$2" sha="${3:-}" direct="${4:-0}"
-    local -a urls=()
-    local m tmp src attempt ok=0
+    local -a urls=() cproto=()
+    local m tmp src ok=0
     if [[ "$direct" == "1" ]]; then
         urls=("$url")
     else
@@ -804,17 +832,19 @@ dl_fetch() {
         # 配了镜像就优先走镜像：国内用户设镜像正是因为直连不通，
         # 先试直连要白耗 3×10s 连接超时才轮到镜像。镜像失败再回退直连。
         if [[ "$m" != "$url" ]]; then
+            _dl_warn_insecure_mirror "$(_dl_mirror_prefix)"
             urls=("$m" "$url")
         else
             urls=("$url")
         fi
     fi
+    _dl_curl_proto; cproto=("${OC_DL_CURL_PROTO[@]}")
     mkdir -p "$(dirname "$out")" 2>/dev/null || true
     tmp="${out}.part.$$"
     for src in "${urls[@]}"; do
-        for attempt in 1 2 3; do
+        for _ in 1 2 3; do
             # no-cache：get.hy2.sh 同款，防止镜像/CDN 缓存返回旧版本二进制
-            if curl -fL -H 'Cache-Control: no-cache' --connect-timeout 10 --max-time 900 --retry 1 -o "$tmp" "$src" >/dev/null 2>&1; then
+            if curl -fL "${cproto[@]}" -H 'Cache-Control: no-cache' --connect-timeout 10 --max-time 900 --retry 1 -o "$tmp" "$src" >/dev/null 2>&1; then
                 ok=1; break 2
             fi
             rm -f "$tmp"; sleep 1
@@ -841,20 +871,23 @@ dl_fetch() {
 # 需要不带 v 的纯版本号用 dl_latest_ver
 dl_latest_tag() {
     local repo="$1" api tag prefix
+    local -a cproto=()
     api="https://api.github.com/repos/$repo/releases/latest"
-    prefix="${OC_GH_PROXY:-$(db_get settings gh_proxy "")}"
+    prefix="$(_dl_mirror_prefix)"
+    _dl_curl_proto; cproto=("${OC_DL_CURL_PROTO[@]}")
     # 与 dl_fetch 同一顺序：配了镜像就镜像优先，镜像失败（空 tag）再直连兜底。
     # 先试直连时，被墙用户每次都要白等 --connect-timeout 10 才轮到镜像。
     tag=""
     if [[ -n "$prefix" ]]; then
-        tag="$(curl -fsSL --connect-timeout 10 --max-time 30 "${prefix%/}/$api" 2>/dev/null \
+        _dl_warn_insecure_mirror "$prefix"
+        tag="$(curl -fsSL "${cproto[@]}" --connect-timeout 10 --max-time 30 "${prefix%/}/$api" 2>/dev/null \
             | jq -r '.tag_name // empty' 2>/dev/null)"
         # 版本号来自镜像：二进制仍会被直连的官方哈希校验，但"哪个是最新的"由镜像说了算，
         # 它可以把版本钉回一个已知有漏洞的旧版。提示必须走 stderr（stdout 是返回值，会被 $() 吃掉）。
         [[ -n "$tag" ]] && oc_warn "版本号来自镜像（${prefix%/}）：$repo → $tag" >&2
     fi
     if [[ -z "$tag" ]]; then
-        tag="$(curl -fsSL --connect-timeout 10 --max-time 30 "$api" 2>/dev/null \
+        tag="$(curl -fsSL "${cproto[@]}" --connect-timeout 10 --max-time 30 "$api" 2>/dev/null \
             | jq -r '.tag_name // empty' 2>/dev/null)"
     fi
     printf '%s' "$tag"
@@ -872,7 +905,9 @@ dl_latest_ver() {
 # 更近——get.hy2.sh 就是用它查版本的。作为 dl_latest_tag 失败时的备用源。
 dl_hy2_latest_tag() {
     local out
-    out="$(curl -fsS --connect-timeout 10 --max-time 30 \
+    local -a cproto=()
+    _dl_curl_proto; cproto=("${OC_DL_CURL_PROTO[@]}")
+    out="$(curl -fsS "${cproto[@]}" --connect-timeout 10 --max-time 30 \
         "https://api.hy2.io/v1/update?cver=installscript&plat=linux&arch=${OC_ARCH:-amd64}&chan=release&side=server" 2>/dev/null \
         | jq -r '.lver // empty' 2>/dev/null)"
     printf '%s' "$out"
@@ -885,12 +920,14 @@ dl_hy2_latest_tag() {
 # tag 传 latest 时先解析成真实 tag。取不到（老资产无 digest / API 限流）输出空。
 dl_asset_digest() {
     local repo="$1" tag="$2" asset="$3" api json
+    local -a cproto=()
     [[ "$tag" == "latest" ]] && tag="$(dl_latest_tag "$repo")"
     [[ -n "$tag" ]] || return 0
     api="https://api.github.com/repos/$repo/releases/tags/$tag"
+    _dl_curl_proto; cproto=("${OC_DL_CURL_PROTO[@]}")
     # 只走直连 api.github.com：镜像返回的 digest 可以和它自己替换过的二进制配套，
     # 等于让镜像给自己发合格证。取不到就输出空，由调用方降级到静态表 / 结构校验。
-    json="$(curl -fsSL --connect-timeout 10 --max-time 30 "$api" 2>/dev/null)"
+    json="$(curl -fsSL "${cproto[@]}" --connect-timeout 10 --max-time 30 "$api" 2>/dev/null)"
     [[ -n "$json" ]] || return 0
     printf '%s' "$json" | jq -r --arg a "$asset" '
         (.assets[]? | select(.name == $a) | .digest // empty)
@@ -2265,6 +2302,7 @@ cert_ensure() {
     chmod 644 "$CERT_PATH" 2>/dev/null || true
     # 导出最终采用的方式：调用方交互时 mode 是在本函数内部选定的，
     # 不导出的话调用方那边的变量还是空（显示成"证书方式："）。
+    # shellcheck disable=SC2034  # 导出给调用方（install 读 ${CERT_MODE}）
     CERT_MODE="$mode"
     oc_ok "证书就绪：SNI=${SNI}（$CERT_PATH）"
     return 0
@@ -5305,7 +5343,7 @@ proto_snell_meta() {
 }
 
 proto_snell_install() {
-    local unit bin cfg port psk ver arch asset url tmp cur old_port ip major release dns
+    local unit bin cfg port psk ver arch asset url tmp cur ip major release dns
     local prev_major=""
     local -a kv=()
 
@@ -5414,7 +5452,6 @@ proto_snell_install() {
         dns="$(ocp_snell_dns)"
     fi
     cfg="$(ocp_snell_cfg)"
-    old_port="$(ocp_snell_cfg_port "$cfg")"
     ocp_snell_write_config "$port" "$psk" "$major" \
         "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$dns" || oc_die "写入 Snell 配置失败"
     oc_ok "配置已写入：$cfg"
@@ -5614,7 +5651,7 @@ proto_snell_link() {
 }
 
 proto_snell_regen() {
-    local unit bin cfg port psk old_port major
+    local unit bin cfg port psk major
     oc_require_root
     if ! db_has snell; then
         oc_err "Snell 未安装，无法重生成配置"
@@ -5637,7 +5674,6 @@ proto_snell_regen() {
     }
 
     cfg="$(ocp_snell_cfg)"
-    old_port="$(ocp_snell_cfg_port "$cfg")"
     major="$(ocp_snell_db_major)"
     ocp_snell_write_config "$port" "$psk" "$major" \
         "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$(ocp_snell_dns)" || {
@@ -6319,7 +6355,7 @@ proto_ss_rust_meta() {
 proto_ss_rust_install() {
     local unit stl_unit bin stbin dir cfg stcfg ver stver
     local port method password timeout mode stls stls_port stls_pw stls_sni
-    local old_port old_stls_port ip
+    local ip
     local -a kv=()
 
     oc_require_root
@@ -6441,8 +6477,6 @@ proto_ss_rust_install() {
     cfg="$(ocp_ssrust_cfg)"
     stcfg="$(ocp_ssrust_stls_cfg)"
     mkdir -p "$dir" || oc_die "创建目录失败：$dir"
-    old_port="$(ocp_ssrust_cfg_port "$cfg")"
-    old_stls_port="$(ocp_ssrust_cfg_stls_port "$stcfg")"
     ocp_ssrust_write_config "$port" "$password" "$method" "$timeout" "$mode" ||
         oc_die "写入 SS-Rust 配置失败"
     oc_ok "配置已写入：$cfg"
@@ -6682,7 +6716,7 @@ proto_ss_rust_link() {
 proto_ss_rust_regen() {
     local unit stl_unit bin stbin dir cfg stcfg
     local port method password timeout mode shadowtls
-    local stls_port stls_pw stls_sni old_port old_stls_port
+    local stls_port stls_pw stls_sni
     oc_require_root
     if ! db_has ss_rust; then
         oc_err "SS-Rust 未安装，无法重生成配置"
@@ -6739,8 +6773,6 @@ proto_ss_rust_regen() {
         oc_err "创建目录失败：$dir"
         return 1
     }
-    old_port="$(ocp_ssrust_cfg_port "$cfg")"
-    old_stls_port="$(ocp_ssrust_cfg_stls_port "$stcfg")"
     ocp_ssrust_write_config "$port" "$password" "$method" "$timeout" "$mode" || {
         oc_err "写入 SS-Rust 配置失败"
         return 1
@@ -6922,7 +6954,7 @@ proto_ss_rust_singbox() {
 # Loon 片段：SS 行是 `名称=shadowsocks,主机,端口,加密方式,"密码"`；开 ShadowTLS 时
 # 连 ShadowTLS 入口端口，UDP 用 udp-port 指回 SS 自己的端口（Sub-Store 的 loon producer 同款写法）。
 proto_ss_rust_loon() {
-    local port method password host name shadowtls stls_port stls_pw stls_sni line
+    local port method password host name shadowtls stls_port stls_pw stls_sni
     if ! db_has ss_rust; then
         oc_err "SS-Rust 未安装"
         return 1
@@ -8375,14 +8407,14 @@ menu_manage() {
                echo
                svc_logs "$unit" 20
                oc_pause ;;
-            2) svc_start "$unit" && oc_ok "已启动" || oc_err "启动失败"
+            2) if svc_start "$unit"; then oc_ok "已启动"; else oc_err "启动失败"; fi
                oc_wait_active "$unit" || true; oc_call "$k" status; oc_pause ;;
-            3) svc_stop "$unit" && oc_ok "已停止"; oc_pause ;;
-            4) svc_restart "$unit" && oc_ok "已重启" || oc_err "重启失败"
+            3) if svc_stop "$unit"; then oc_ok "已停止"; fi; oc_pause ;;
+            4) if svc_restart "$unit"; then oc_ok "已重启"; else oc_err "重启失败"; fi
                oc_wait_active "$unit" || true; oc_call "$k" status; oc_pause ;;
             5) _menu_change_port "$k"; oc_pause ;;
             6) _menu_change_pw "$k"; oc_pause ;;
-            7) oc_call "$k" regen && oc_ok "配置已重生成并重启" || oc_err "重生成失败"; oc_pause ;;
+            7) if oc_call "$k" regen; then oc_ok "配置已重生成并重启"; else oc_err "重生成失败"; fi; oc_pause ;;
             8) share_print_info "$k"; oc_pause ;;
             9) oc_call "$k" link | head -1 | while read -r l; do share_qr "$l"; done; oc_pause ;;
             10) if [[ "$k" == "snell" ]]; then
@@ -8790,7 +8822,7 @@ _bk_purge() {
     oc_warn "彻底卸载会删除全部协议、/etc/oneclick、私有内核、脚本入口与 acme 续期任务。"
     ans="$(oc_ask "输入 PURGE 确认（其他任意输入取消）" "")"
     [[ "$ans" == "PURGE" ]] || { oc_info "已取消"; return 0; }
-    local k t ch line
+    local k line
     for k in "${OC_PROTOS[@]}"; do
         if db_has "$k" || db_is_installed "$k"; then
             OC_YES=1 oc_call "$k" uninstall >/dev/null 2>&1 || true
@@ -8899,8 +8931,11 @@ oc_self_update() {
         [[ -n "$m" && "$m" != "$url" ]] && urls+=("$m")
     fi
     local ok=0
+    # OC-17：自更新下载默认只走 https，防重定向降级（OC_ALLOW_HTTP=1 才放开）
+    local -a cproto=()
+    _dl_curl_proto; cproto=("${OC_DL_CURL_PROTO[@]}")
     for src in "${urls[@]}"; do
-        if curl -fsSL --connect-timeout 3 --max-time 8 -o "$tmp" "$src" 2>/dev/null; then
+        if curl -fsSL "${cproto[@]}" --connect-timeout 3 --max-time 8 -o "$tmp" "$src" 2>/dev/null; then
             ok=1; break
         fi
     done
@@ -8915,7 +8950,7 @@ oc_self_update() {
     #   1) 仓库若发布了 <url>.sha256 就严格比对（发布流程加上后自动生效）
     #   2) 没有校验文件时做结构哨兵：必须是完整拼装产物且带自更新函数本体
     local want_sha="" got_sha="" sha_body=""
-    sha_body="$(curl -fsSL --connect-timeout 3 --max-time 8 "$url.sha256" 2>/dev/null || true)"
+    sha_body="$(curl -fsSL "${cproto[@]}" --connect-timeout 3 --max-time 8 "$url.sha256" 2>/dev/null || true)"
     want_sha="$(printf '%s\n' "$sha_body" | awk 'NF {print $1; exit}')"
     if [[ -n "$want_sha" ]]; then
         if [[ ! "$want_sha" =~ ^[0-9a-fA-F]{64}$ ]]; then
@@ -9183,6 +9218,7 @@ OneClick 一键多协议代理安装器
 EOF
 }
 
+# shellcheck disable=SC2034  # OC_ARG_* / OC_YES 等全局参数由 proto 与 lib 模块读取
 oc_parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in

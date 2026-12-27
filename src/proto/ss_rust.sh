@@ -498,7 +498,7 @@ proto_ss_rust_meta() {
 proto_ss_rust_install() {
     local unit stl_unit bin stbin dir cfg stcfg ver stver
     local port method password timeout mode stls stls_port stls_pw stls_sni
-    local old_port old_stls_port ip
+    local ip
     local -a kv=()
 
     oc_require_root
@@ -620,8 +620,6 @@ proto_ss_rust_install() {
     cfg="$(ocp_ssrust_cfg)"
     stcfg="$(ocp_ssrust_stls_cfg)"
     mkdir -p "$dir" || oc_die "创建目录失败：$dir"
-    old_port="$(ocp_ssrust_cfg_port "$cfg")"
-    old_stls_port="$(ocp_ssrust_cfg_stls_port "$stcfg")"
     ocp_ssrust_write_config "$port" "$password" "$method" "$timeout" "$mode" ||
         oc_die "写入 SS-Rust 配置失败"
     oc_ok "配置已写入：$cfg"
@@ -861,7 +859,7 @@ proto_ss_rust_link() {
 proto_ss_rust_regen() {
     local unit stl_unit bin stbin dir cfg stcfg
     local port method password timeout mode shadowtls
-    local stls_port stls_pw stls_sni old_port old_stls_port
+    local stls_port stls_pw stls_sni
     oc_require_root
     if ! db_has ss_rust; then
         oc_err "SS-Rust 未安装，无法重生成配置"
@@ -918,8 +916,6 @@ proto_ss_rust_regen() {
         oc_err "创建目录失败：$dir"
         return 1
     }
-    old_port="$(ocp_ssrust_cfg_port "$cfg")"
-    old_stls_port="$(ocp_ssrust_cfg_stls_port "$stcfg")"
     ocp_ssrust_write_config "$port" "$password" "$method" "$timeout" "$mode" || {
         oc_err "写入 SS-Rust 配置失败"
         return 1
@@ -1101,7 +1097,7 @@ proto_ss_rust_singbox() {
 # Loon 片段：SS 行是 `名称=shadowsocks,主机,端口,加密方式,"密码"`；开 ShadowTLS 时
 # 连 ShadowTLS 入口端口，UDP 用 udp-port 指回 SS 自己的端口（Sub-Store 的 loon producer 同款写法）。
 proto_ss_rust_loon() {
-    local port method password host name shadowtls stls_port stls_pw stls_sni line
+    local port method password host name shadowtls stls_port stls_pw stls_sni
     if ! db_has ss_rust; then
         oc_err "SS-Rust 未安装"
         return 1

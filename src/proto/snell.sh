@@ -364,7 +364,7 @@ proto_snell_meta() {
 }
 
 proto_snell_install() {
-    local unit bin cfg port psk ver arch asset url tmp cur old_port ip major release dns
+    local unit bin cfg port psk ver arch asset url tmp cur ip major release dns
     local prev_major=""
     local -a kv=()
 
@@ -473,7 +473,6 @@ proto_snell_install() {
         dns="$(ocp_snell_dns)"
     fi
     cfg="$(ocp_snell_cfg)"
-    old_port="$(ocp_snell_cfg_port "$cfg")"
     ocp_snell_write_config "$port" "$psk" "$major" \
         "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$dns" || oc_die "写入 Snell 配置失败"
     oc_ok "配置已写入：$cfg"
@@ -673,7 +672,7 @@ proto_snell_link() {
 }
 
 proto_snell_regen() {
-    local unit bin cfg port psk old_port major
+    local unit bin cfg port psk major
     oc_require_root
     if ! db_has snell; then
         oc_err "Snell 未安装，无法重生成配置"
@@ -696,7 +695,6 @@ proto_snell_regen() {
     }
 
     cfg="$(ocp_snell_cfg)"
-    old_port="$(ocp_snell_cfg_port "$cfg")"
     major="$(ocp_snell_db_major)"
     ocp_snell_write_config "$port" "$psk" "$major" \
         "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$(ocp_snell_dns)" || {
