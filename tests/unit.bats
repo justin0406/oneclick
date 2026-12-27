@@ -3276,3 +3276,22 @@ EOS
     local lines; lines="$(cat "$src"/proto/*.sh | wc -l | tr -d ' ')"
     [ "$lines" -le 3500 ] || { echo "proto 目录仍有 ${lines} 行（目标 ≤3500）"; return 1; }
 }
+
+@test "ci_pins_toolchain_and_runs_container_smoke" {
+    local root="${BATS_TEST_DIRNAME}/.." wf="$root/.github/workflows/build.yml"
+    grep -q 'SHELLCHECK_VERSION: "v0.12.0"' "$wf" || { echo "workflow 未钉 shellcheck 版本"; return 1; }
+    grep -q 'SHELLCHECK_SHA256: "' "$wf" || { echo "workflow 缺 shellcheck 校验和"; return 1; }
+    grep -q 'BATS_VERSION: "1.14.0"' "$wf" || { echo "workflow 未钉 bats 版本"; return 1; }
+    grep -q 'BATS_SHA256: "' "$wf" || { echo "workflow 缺 bats 校验和"; return 1; }
+    # action 必须钉 commit SHA（40 位十六进制），不能用可移动 tag
+    grep -qE 'uses: actions/checkout@[0-9a-f]{40}' "$wf" || { echo "actions/checkout 未钉 SHA"; return 1; }
+    ! grep -qE 'uses: actions/[a-z-]+@v[0-9]' "$wf" || { echo "仍有 action 按 tag 引用"; return 1; }
+    # 容器冒烟矩阵：Debian 12/13 + Ubuntu 22.04，跑 --version/--help/--status json + bats
+    grep -q 'debian:12' "$wf" && grep -q 'debian:13' "$wf" && grep -q 'ubuntu:22.04' "$wf" || { echo "缺容器冒烟镜像矩阵"; return 1; }
+    grep -q 'container-smoke.sh' "$wf" || { echo "workflow 未调用 container-smoke.sh"; return 1; }
+    [ -f "$root/tools/container-smoke.sh" ] || { echo "缺 tools/container-smoke.sh"; return 1; }
+    grep -q 'status --format json' "$root/tools/container-smoke.sh" || { echo "容器冒烟缺 --status --format json"; return 1; }
+    # oc_self_install 的提示走 stderr，避免污染 --status --format json 的 stdout
+    local body; body="$(declare -f oc_self_install)"
+    grep -q '已安装命令.*>&2' <<< "$body" || { echo "oc_self_install 提示未走 stderr"; return 1; }
+}

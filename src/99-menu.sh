@@ -598,7 +598,8 @@ oc_self_install() {
     mkdir -p "$(dirname "$OC_ENTRY")" 2>/dev/null || return 0
     if install -m 755 "$src" "$OC_ENTRY" 2>/dev/null; then
         ln -sf oneclick "$(dirname "$OC_ENTRY")/oc" 2>/dev/null || true
-        oc_ok "已安装命令：$OC_ENTRY（简写 oc）"
+        # 提示走 stderr：--status --format json 等 CLI 的 stdout 必须保持纯数据（OC-19 容器冒烟发现）
+        oc_ok "已安装命令：$OC_ENTRY（简写 oc）" >&2
     fi
 }
 
