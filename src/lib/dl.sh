@@ -246,19 +246,24 @@ _dl_unverified_blocked() {
     [[ "$m" != "$url" ]]
 }
 
-# dl_verify_fetch <url> <out> <style> <asset-name> [static-sha256]
+# dl_verify_fetch <url> <out> <style> <asset-name> [static-sha256] [known-digest]
 #   下载资产并校验。哈希来源按可靠性递降：
 #     1) 上游 sidecar 校验文件（dgst / hashes.txt / .sha256）——只走直连
-#     2) GitHub release API 的 per-asset digest——只走直连
-#     3) 调用方传入的代码内静态哈希表（钉死版本的官方哈希，与镜像无关）
-#     4) 都拿不到：直连时退化为结构校验；走了镜像则默认阻断（可被
+#     2) 调用方已取到的 release digest（known-digest，来自直连 dl_asset_digest）——不再重复请求 API
+#     3) GitHub release API 的 per-asset digest——只走直连
+#     4) 调用方传入的代码内静态哈希表（钉死版本的官方哈希，与镜像无关）
+#     5) 都拿不到：直连时退化为结构校验；走了镜像则默认阻断（可被
 #        OC_ALLOW_UNVERIFIED=1 显式放行），避免镜像静默替换二进制。
 #   style: dgst | hashlist | plain（有上游校验文件）| none（该上游不发布校验文件）
 #   static-sha256：可选，proto 文件里钉死版本的官方哈希。sidecar 与 API 都拿不到时
 #     用它兜底，这样"配了镜像 + GitHub API 限流"仍能装上被钉死版本的资产，
 #     不必靠 OC_ALLOW_UNVERIFIED=1 永久关掉守卫。
+#   known-digest：可选，升级/安装路径先用 dl_asset_digest（只走直连）取到的 digest。
+#     传进来后这里就不再打第二次 releases/tags API（匿名限流 60 次/小时，省一半）；
+#     只复用外部已取到的值，不会经镜像获取 digest——安全属性不变。
 dl_verify_fetch() {
-    local url="$1" out="$2" style="$3" asset="$4" static_sha="${5:-}" dir sha="" rt=""
+    local url="$1" out="$2" style="$3" asset="$4" static_sha="${5:-}" known_digest="${6:-}"
+    local dir sha="" rt=""
     local static_used=0
     dir="$(dirname -- "$out")"
     mkdir -p "$dir" 2>/dev/null || true
@@ -267,6 +272,10 @@ dl_verify_fetch() {
     fi
     if [[ "$style" != "none" ]]; then
         sha="$(dl_sidecar_sha "$url" "$asset" "$style" "$dir")"
+    fi
+    # 调用方已经直连取过 digest：直接复用，跳过第二次 GitHub API 调用
+    if [[ -z "$sha" && -n "$known_digest" ]]; then
+        sha="$known_digest"
     fi
     # sidecar 缺失/解析失败时回退 release API digest（sing-box、shadow-tls
     # 这类不发校验文件的资产也能拿到官方哈希，不必只靠魔数）

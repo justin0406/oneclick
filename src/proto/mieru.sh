@@ -63,6 +63,11 @@ ocp_mieru_port_ok() {
     _net_port_num "${1:-}" >/dev/null
 }
 
+# 渲染/重生成前统一校验密码字符集（OC-05）：Clash/Loon 里裸插进双引号字段
+ocp_mieru_creds_ok() {
+    oc_cred_ok mieru password "$(db_get mieru password "")"
+}
+
 # mita 资产架构别名：只有 amd64 / arm64
 ocp_mieru_arch() {
     case "${OC_ARCH:-}" in
@@ -85,15 +90,11 @@ ocp_mieru_fetch() {
     arch="$(ocp_mieru_arch)" || return 1
     asset="mita_${ver}_linux_${arch}.tar.gz"
     tmpdir="$(mktemp -d)" || return 1
-    # 校验顺序：release API 的 digest → 代码内静态表 → 结构校验（仅挡镜像错误页）
-    if ! dl_verify_fetch "https://github.com/enfein/mieru/releases/download/v${ver}/${asset}" \
-            "$tmpdir/mita.tar.gz" none "$asset" "${OC_MIERU_SHA256[$asset]:-}"; then
-        rm -rf -- "$tmpdir"
-        return 1
-    fi
+    # 校验顺序：release API 的 digest（只取一次并传进去复用）→ 代码内静态表 →
+    # 结构校验（仅挡镜像错误页）
     known_sha="$(dl_asset_digest enfein/mieru "v${ver}" "$asset")"
-    [[ -n "$known_sha" ]] || known_sha="${OC_MIERU_SHA256[$asset]:-}"
-    if [[ -n "$known_sha" ]] && ! dl_verify_sha "$tmpdir/mita.tar.gz" "$known_sha"; then
+    if ! dl_verify_fetch "https://github.com/enfein/mieru/releases/download/v${ver}/${asset}" \
+            "$tmpdir/mita.tar.gz" none "$asset" "${OC_MIERU_SHA256[$asset]:-}" "$known_sha"; then
         rm -rf -- "$tmpdir"
         return 1
     fi
@@ -356,6 +357,8 @@ ocp_mieru_ip() {
         printf '%s' "$OC_IP_OVERRIDE"
         return 0
     fi
+    # share 层已解析过地址列表且结果为空：这里不再各自重新探测（OC-07）
+    [[ "${OC_IPS_RESOLVED:-0}" == "1" ]] && return 0
     ip="$(db_setting ip)"
     if [[ -z "$ip" ]]; then
         ip="$(net_primary_ip)"
@@ -396,7 +399,7 @@ proto_mieru_meta() {
 }
 
 proto_mieru_install() {
-    local unit port pw user have arch dir ip host old
+    local unit port pw user have arch dir ip host
     user="oneclick"
 
     oc_require_root
@@ -413,17 +416,9 @@ proto_mieru_install() {
         fi
     fi
 
-    # 1. 端口（先判占用再下载）
-    port="${OC_ARG_PORT:-}"
-    if [[ -z "$port" ]]; then
-        port="$(oc_ask "Mieru 监听端口" "$(ocp_mieru_default_port)")"
-    fi
-    ocp_mieru_port_ok "$port" || oc_die "端口无效：${port:-空}（需 1-65535）"
-    port=$((10#$port))
-    # 重装且端口等于旧端口时跳过占用检查：那是我们自己的监听，稍后会 stop。
-    old="$(db_get mieru port "")"
-    if [[ "$port" != "$old" ]] && net_port_in_use "$port" tcp; then
-        oc_die "TCP 端口 ${port} 已被占用；建议改用空闲端口：$(net_port_pick "$port" tcp)"
+    # 1. 端口（先判占用再下载）：统一走 oc_port_negotiate（OC-11）
+    if ! port="$(oc_port_negotiate mieru tcp --prompt "Mieru 监听端口")"; then
+        oc_die "Mieru 端口协商失败，安装已中止"
     fi
 
     # 2. 架构（mita 只有 amd64 / arm64 两套 linux 构建）
@@ -462,14 +457,8 @@ proto_mieru_install() {
 
     unit="$(oc_unit_name mieru)"
     ocp_mieru_write_unit
-    svc_enable "$unit"
-    # 重装必须先 stop，否则仍在跑旧配置
-    svc_stop "$unit"
-    # 上一次若撞过 StartLimitBurst，不 reset-failed 的话 start 会被 systemd 直接拒
-    ocp_mieru_reset_failed
-    svc_start "$unit"
-    sleep 1
-    if ! svc_is_active "$unit"; then
+    # 重装必须先 stop；上一次若撞过 StartLimitBurst，--reset-failed 先清计数再 start
+    if ! oc_service_cycle "$unit" start --reset-failed; then
         oc_err "Mieru 守护进程未启动，最近日志："
         svc_logs "$unit" 30
         oc_die "服务未能启动；请检查端口 ${port} 是否被占用、$(ocp_mieru_cfg) 是否可读"
@@ -481,13 +470,9 @@ proto_mieru_install() {
     fi
     oc_ok "服务已启动：${unit}（代理 RUNNING）"
 
-    # 6. 落库
-    db_set mieru port "$port"
-    db_set mieru password "$pw"
-    db_set mieru username "$user"
-    db_set mieru mtu 1400
-    db_set mieru ver "$OC_MIERU_VER"
-    db_set mieru created "$(os_now)"
+    # 6. 落库（一次批量写）
+    db_set_many mieru port "$port" password "$pw" username "$user" \
+        mtu 1400 ver "$OC_MIERU_VER" created "$(os_now)"
     db_mark_installed mieru
     ip="$(net_primary_ip)"
     [[ -n "$ip" ]] && db_setting ip "$ip"
@@ -517,65 +502,16 @@ proto_mieru_install() {
 }
 
 proto_mieru_uninstall() {
-    local unit dir bin
-    oc_require_root
-    unit="$(oc_unit_name mieru)"
-    # 状态库没了但 unit 还在（恢复备份/手工删库）也允许卸载，否则残留服务永远清不掉
-    if ! db_has mieru && [[ "$(svc_status "$unit")" == "not-found" ]]; then
-        oc_warn "Mieru 未安装"
-        return 0
-    fi
-    # 默认 n（回车取消）。OC_YES=1 必须跳过询问：oc_confirm 在 def=n 下会返回"否"，
-    # 不跳过的话无人值守卸载会被自己的确认框拒掉。
-    if [[ "${OC_YES:-0}" != "1" ]]; then
-        oc_confirm "确认卸载 Mieru（停止服务并删除配置）？" n || {
-            oc_info "已取消"
-            return 0
-        }
-    fi
-    svc_remove "$unit"
-    dir="$(ocp_mieru_dir)"
-    if [[ -n "$dir" && "$dir" == "${OC_ROOT}/"* && -d "$dir" ]]; then
-        rm -rf -- "$dir"
-    fi
-    # mita 只有本协议用，不留垃圾；卸载后想再用直接重装即可
-    bin="$(ocp_mieru_bin)"
-    if svc_bin_referenced "$bin"; then
-        oc_warn "检测到其他 systemd 服务仍在引用 $bin，保留不删"
-    else
-        rm -f -- "$bin"
-    fi
-    db_unmark_installed mieru
-    db_del mieru
-    oc_ok "Mieru 已卸载"
+    # mita 只有本协议用，不留垃圾（无 --bin-prompt → 未被其它 unit 引用时直接删）
+    proto_uninstall_std mieru Mieru \
+        --bins "$(ocp_mieru_bin)" \
+        --bin-warn "检测到其他 systemd 服务仍在引用 $(ocp_mieru_bin)，保留不删" \
+        --done "Mieru 已卸载"
 }
 
 proto_mieru_status() {
-    local unit port pid st
-    unit="$(oc_unit_name mieru)"
-    # 状态库没了但 unit 还在（恢复备份/手工删库）时也要给出真实状态，
-    # 否则残留服务在菜单里永远显示"未安装"、永远清不掉。
-    if ! db_has mieru && [[ "$(svc_status "$unit")" == "not-found" ]]; then
-        printf '未安装\n'
-        return 0
-    fi
-    port="$(db_get mieru port '-')"
-    st="$(svc_status "$unit")"
-    if [[ "$st" == "active" ]]; then
-        pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
-        if ocp_mieru_running; then
-            printf '运行中 pid=%s port=%s\n' "${pid:-0}" "$port"
-        else
-            # 守护进程在但代理 IDLE：最常见是配置文件被改坏或端口被抢
-            printf '已停止（守护进程在但代理未启动）pid=%s port=%s\n' "${pid:-0}" "$port"
-        fi
-    elif [[ "$st" == "failed" ]]; then
-        printf '已停止（failed）\n'
-    elif [[ "$st" == "not-found" ]]; then
-        printf '已停止（unit 缺失）\n'
-    else
-        printf '已停止\n'
-    fi
+    # 守护进程在但代理 IDLE 时输出"已停止（守护进程在但代理未启动）"
+    proto_status_std mieru ocp_mieru_running
 }
 
 # 分享链接：官方 mierus:// 人类可读格式。
@@ -587,6 +523,7 @@ proto_mieru_link() {
     pw="$(db_get mieru password "")"
     port="$(db_get mieru port "")"
     [[ -n "$pw" && -n "$port" ]] || return 1
+    ocp_mieru_creds_ok || return 1
     host="$(ocp_mieru_host)" || return 1
     # URI 的 authority 里 IPv6 必须加方括号（Clash/Loon 字段里则保持裸地址）
     [[ "$host" == *:* ]] && host="[${host}]"
@@ -611,7 +548,7 @@ proto_mieru_regen() {
     # regen 是可恢复操作：预期失败一律 oc_err + return 1，让菜单/CLI 拿到退出码
     ocp_mieru_port_ok "$port" || { oc_err "数据库中的端口无效：${port:-空}"; return 1; }
     port=$((10#$port))
-    [[ -n "$pw" ]] || { oc_err "数据库中的密码为空，请重新安装"; return 1; }
+    ocp_mieru_creds_ok || { oc_err "数据库中的密码不合法，请重新安装或换凭据"; return 1; }
     [[ ${#pw} -le 64 ]] || { oc_err "密码超过 64 字节上限，请换一个更短的凭据"; return 1; }
 
     ocp_mieru_write_config "$port" "$pw" "$user" || {
@@ -621,13 +558,9 @@ proto_mieru_regen() {
     unit="$(oc_unit_name mieru)"
     ocp_mieru_write_start_script || { oc_err "写入启动脚本失败"; return 1; }
     ocp_mieru_write_unit
-    svc_enable "$unit"
     # 配置变了必须重启：mita 只在 start 时读配置，restart 会重新跑 ExecStartPost，
-    # 由它把代理拉回 RUNNING。
-    ocp_mieru_reset_failed
-    svc_restart "$unit"
-    sleep 1
-    if ! svc_is_active "$unit"; then
+    # 由它把代理拉回 RUNNING；--reset-failed 先清启动限流计数。
+    if ! oc_service_cycle "$unit" restart --reset-failed; then
         oc_err "重启后 mita 守护进程未运行，最近日志："
         svc_logs "$unit" 30
         return 1
@@ -652,6 +585,7 @@ proto_mieru_clash() {
     pw="$(db_get mieru password "")"
     port="$(db_get mieru port "")"
     [[ -n "$pw" && -n "$port" ]] || return 1
+    ocp_mieru_creds_ok || return 1
     ip="$(ocp_mieru_ip)"
     [[ -n "$ip" ]] || return 1
 
@@ -687,6 +621,7 @@ proto_mieru_loon() {
     pw="$(db_get mieru password "")"
     port="$(db_get mieru port "")"
     [[ -n "$pw" && -n "$port" ]] || return 1
+    ocp_mieru_creds_ok || return 1
     host="$(ocp_mieru_ip)"
     [[ -n "$host" ]] || return 1
     line="$(oc_loon_name mieru) = mieru,${host},${port},\"${user}\",\"${pw}\""
@@ -727,10 +662,9 @@ proto_mieru_upgrade() {
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-mita-up.XXXXXX")" || return 1
     digest="$(dl_asset_digest enfein/mieru "$tag" "$asset")"
     if ! dl_verify_fetch "https://github.com/enfein/mieru/releases/download/$tag/$asset" \
-            "$tmp/mita.tar.gz" none "$asset" "${OC_MIERU_SHA256[$asset]:-}"; then
+            "$tmp/mita.tar.gz" none "$asset" "${OC_MIERU_SHA256[$asset]:-}" "$digest"; then
         rm -rf "$tmp"; return 1
     fi
-    [[ -n "$digest" ]] && { dl_verify_sha "$tmp/mita.tar.gz" "$digest" || { rm -rf "$tmp"; return 1; }; }
     if ! dl_untar "$tmp/mita.tar.gz" "$tmp/x"; then
         rm -rf "$tmp"; oc_err "mita 解压失败"; return 1
     fi

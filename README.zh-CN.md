@@ -115,6 +115,7 @@ SS-Rust 固定使用 SS2022（`2022-blake3-aes-128-gcm`），安装时不再询�
 **证书按域名共用。** 证书在 `certs/<域名>/` 下只存一份，使用同一域名的协议都指向同一组文件——
 第二个 TLS 协议直接复用第一张证书，不再重复申请，也避开了 Let's Encrypt 的重复证书限额
 （同一张证书一周内申请超过 5 次会被拒绝）。
+acme.sh 本身从钉死版本的源码包（v3.1.8）安装：先与代码内置 SHA-256 比对，通过后才会执行其中内容，绝不运行 `get.acme.sh` 动态引导脚本。
 acme.sh 续期时会 `systemctl restart` 所有登记过的服务，续期后的证书能真正落到运行中的服务上；
 没有这个钩子，证书续期成功但服务还在用旧证书，到期就断。
 
@@ -134,11 +135,15 @@ shadowsocks-rust `.sha256`）→ GitHub release API 的逐资产 `digest`（不�
 能挡镜像错误页）；一旦本次下载经第三方镜像，则默认**拒绝安装**——镜像可以替换二进制，
 没有哈希就没有依据。确认镜像可信时用 `OC_ALLOW_UNVERIFIED=1` 显式放行。
 
-**自动更新。** 每次运行都会从本仓库读取 `dist/oneclick.sh`，比较内嵌的 `OC_VERSION`，
-有新版本就原子替换自身并立即重启为新版本。任何失败（断网、镜像不可用、内容异常）都静默跳过，绝不阻塞菜单。
-下载的脚本会以 root 执行，所以自更新**默认只走官方直连**——不套用 `OC_GH_PROXY`。
-确实要让更新走镜像时设 `OC_UPDATE_MIRROR=1`，用 `OC_NO_UPDATE=1` 关闭检查，
-或用 `OC_UPDATE_URL` 指向自己的副本。没有菜单项，也不写 cron。
+**自动更新。** 只在交互终端（菜单）里检查：从本仓库读取 `dist/oneclick.sh`，比较内嵌的 `OC_VERSION`，
+有新版本就原子替换自身并立即重启为新版本。`--status`、`--sub`、`--link` 等非交互 CLI 调用不做检查，
+交互检查按 TTL（默认 24 小时，`OC_UPDATE_TTL`）限频，时间戳记在 `$OC_ROOT/.update_check`。
+任何失败（断网、镜像不可用、内容异常）都静默跳过，绝不阻塞菜单。
+下载的脚本会以 root 执行，所以自更新**默认只走官方直连**——不套用 `OC_GH_PROXY`——并且先比对随仓库发布的
+`dist/oneclick.sh.sha256`（由 `build.sh` 生成），取不到校验文件才退回结构哨兵。
+确实要让更新走镜像时设 `OC_UPDATE_MIRROR=1`，用 `--no-update` / `OC_NO_UPDATE=1` 关闭检查，
+或用 `OC_UPDATE_URL` 指向自己的副本。没有菜单项，也不写 cron。发布流水线如需独立信任锚，
+还应把 sha256 作为 GitHub Release 附件单独发布并签名（与仓库树分离）。
 
 **卸载即卸载。** 停止服务、取消开机自启、删除 unit 并 `daemon-reload`。
 卸载单个协议时内核二进制**默认保留**——它们可能被面板或其他脚本共用，悄悄删掉会让别人的服务起不来
@@ -252,7 +257,7 @@ oneclick --version | --help
 ./build.sh
 ```
 
-按 17 个模块拼成 `dist/oneclick.sh`，并执行四项校验：`bash -n`、`shellcheck -S warning`、
+按 18 个模块拼成 `dist/oneclick.sh`，并生成配套的 `dist/oneclick.sh.sha256`，随后执行四项校验：`bash -n`、`shellcheck -S warning`、
 未定义函数扫描（只扫命令位，避免 jq 字段误报）、重复函数定义。产物先写入临时文件，四项检查
 全部通过后才原子替换 `dist/oneclick.sh`——构建失败不会留下半截或损坏的发布产物。
 改代码只改 `src/`，不要改 `dist/`。
@@ -274,7 +279,7 @@ bats tests/
 
 ```
 src/00-header.sh            常量、协议注册表
-src/lib/{os,ui,store,dl,net,cert,svc,share,upgrade}.sh
+src/lib/{os,ui,store,dl,net,cert,svc,share,upgrade,proto_common}.sh
 src/proto/{vless_reality,hysteria2,snell,ss_rust,anytls,mieru}.sh
 src/99-menu.sh              菜单、CLI、main
 ```

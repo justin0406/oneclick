@@ -25,7 +25,10 @@ svc_create() {
         "ExecStart=$exec"
         "Restart=on-failure"
         "RestartSec=3"
-        "LimitNOFILE=32767"
+        # 32767 对高并发代理（Hysteria2/ShadowTLS 双进程 + 大量 UDP 会话）偏低，
+        # 容易过早 EMFILE；systemd 默认 HardLimit 是 524288，这里取 1048576（需 systemd 放宽
+        # 上限时由 systemd 自行截断），调用方仍可用额外参数覆盖本键。
+        "LimitNOFILE=1048576"
     )
     for line in "${tmpl[@]}"; do
         keep=1
@@ -85,6 +88,21 @@ svc_disable() { systemctl disable "$1" >/dev/null 2>&1; }
 svc_reset_failed() { systemctl reset-failed "$1" >/dev/null 2>&1 || true; }
 
 svc_is_active() { systemctl is-active --quiet "$1" 2>/dev/null; }
+
+# oc_wait_active <unit> [tries] —— 等待服务进入 active（OC-22）。
+# 先立即查一次，随后每 100ms 轮询一次（最多 tries 次，默认 20 → 约 2 秒上限）。
+# 替代安装/重生成里的固定 sleep 1 + 一次判活：守护进程通常 50–150ms 就 active，
+# 固定等 1 秒在 6 个协议 × (install + regen) 里线性累积。个别环境的 sleep 不认小数
+# （busybox 等）时退回 1 秒粒度；慢启动内核在升级路径仍由 0.5/1/2/4 秒退避覆盖。
+oc_wait_active() {
+    local unit="$1" tries="${2:-20}" i
+    svc_is_active "$unit" && return 0
+    for ((i = 1; i <= tries; i++)); do
+        sleep 0.1 2>/dev/null || sleep 1
+        svc_is_active "$unit" && return 0
+    done
+    return 1
+}
 
 svc_status() {
     local unit="$1"

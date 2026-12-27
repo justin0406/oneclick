@@ -73,18 +73,14 @@ ocp_anytls_fetch_singbox() {
     arch="$(ocp_anytls_arch)" || return 1
     asset="sing-box-${ver}-linux-${arch}.tar.gz"
     tmpdir="$(mktemp -d)" || return 1
-    # 校验顺序：GitHub release API 的 digest（任意版本都能取）
+    # 校验顺序：GitHub release API 的 digest（任意版本都能取，先取一次传进去复用，
+    # 避免 dl_verify_fetch 内部再打一次 API）
     #   → 代码内静态表（API 不可用时的离线兜底）
     #   → 结构校验（魔数，仅挡镜像错误页）
-    if ! dl_verify_fetch "https://github.com/SagerNet/sing-box/releases/download/v${ver}/${asset}" \
-            "$tmpdir/sing-box.tar.gz" none "$asset" "${OC_SINGBOX_SHA256[$asset]:-}"; then
-        rm -rf -- "$tmpdir"
-        return 1
-    fi
     local known_sha
     known_sha="$(dl_asset_digest SagerNet/sing-box "v${ver}" "$asset")"
-    [[ -n "$known_sha" ]] || known_sha="${OC_SINGBOX_SHA256[$asset]:-}"
-    if [[ -n "$known_sha" ]] && ! dl_verify_sha "$tmpdir/sing-box.tar.gz" "$known_sha"; then
+    if ! dl_verify_fetch "https://github.com/SagerNet/sing-box/releases/download/v${ver}/${asset}" \
+            "$tmpdir/sing-box.tar.gz" none "$asset" "${OC_SINGBOX_SHA256[$asset]:-}" "$known_sha"; then
         rm -rf -- "$tmpdir"
         return 1
     fi
@@ -177,6 +173,8 @@ ocp_anytls_ip() {
         printf '%s' "$OC_IP_OVERRIDE"
         return 0
     fi
+    # share 层已解析过地址列表且结果为空：这里不再各自重新探测（OC-07）
+    [[ "${OC_IPS_RESOLVED:-0}" == "1" ]] && return 0
     ip="$(db_setting ip)"
     if [[ -z "$ip" ]]; then
         ip="$(net_primary_ip)"
@@ -203,6 +201,11 @@ ocp_anytls_insecure() {
     fi
 }
 
+# 渲染/重生成前统一校验凭据字符集（OC-05）：坏密码拒绝渲染而不是吐坏节点
+ocp_anytls_creds_ok() {
+    oc_cred_ok anytls password "$(db_get anytls password "")"
+}
+
 # ---------- SPEC §10 契约函数 ----------
 
 proto_anytls_meta() {
@@ -214,7 +217,7 @@ proto_anytls_meta() {
 }
 
 proto_anytls_install() {
-    local unit port mode sni_hint crt_file key_file sni pw have arch old
+    local unit port mode sni_hint crt_file key_file sni pw have arch
 
     oc_require_root
     [[ -n "${OC_ARCH:-}" ]] || os_detect
@@ -231,17 +234,9 @@ proto_anytls_install() {
         fi
     fi
 
-    # 2. 端口（TCP，先判占用再下载）
-    port="${OC_ARG_PORT:-}"
-    if [[ -z "$port" ]]; then
-        port="$(oc_ask "AnyTLS 监听端口" "$(ocp_anytls_default_port)")"
-    fi
-    ocp_anytls_port_ok "$port" || oc_die "端口无效：${port:-空}（需 1-65535）"
-    port=$((10#$port))
-    # 重装且端口等于旧端口时跳过占用检查：那是我们自己的监听，稍后会 stop。
-    old="$(db_get anytls port "")"
-    if [[ "$port" != "$old" ]] && net_port_in_use "$port" tcp; then
-        oc_die "TCP 端口 ${port} 已被占用；建议改用空闲端口：$(net_port_pick "$port" tcp)"
+    # 2. 端口（TCP，先判占用再下载）：统一走 oc_port_negotiate（OC-11）
+    if ! port="$(oc_port_negotiate anytls tcp --prompt "AnyTLS 监听端口")"; then
+        oc_die "AnyTLS 端口协商失败，安装已中止"
     fi
 
     # 3. 依赖与二进制（sing-box 复用，版本不一致才重下）
@@ -298,15 +293,10 @@ proto_anytls_install() {
     ocp_anytls_check_config || oc_die "配置校验未通过，安装已中止：$(ocp_anytls_cfg)"
     oc_ok "配置已写入：$(ocp_anytls_cfg)"
 
-    # 7. 服务
+    # 7. 服务（enable → stop → start → 轮询判活）
     unit="$(oc_unit_name anytls)"
     ocp_anytls_write_unit
-    svc_enable "$unit"
-    # 重装必须先 stop，否则 svc_start 空操作、继续跑旧配置
-    svc_stop "$unit"
-    svc_start "$unit"
-    sleep 1
-    if ! svc_is_active "$unit"; then
+    if ! oc_service_cycle "$unit" start; then
         oc_err "AnyTLS 启动失败，最近日志："
         svc_logs "$unit" 30
         oc_die "服务未能启动；请检查证书路径、TCP ${port} 是否被占用后重试"
@@ -317,15 +307,11 @@ proto_anytls_install() {
     cert_unregister_user "$unit" 2>/dev/null || true
     cert_register_user "$sni" "$unit" 2>/dev/null || true
 
-    # 9. 落库（sing-box 二进制共享，卸载时保留）
-    db_set anytls port "$port"
-    db_set anytls password "$pw"
-    db_set anytls sni "$sni"
-    db_set anytls tls_mode "$mode"
-    db_set anytls tls_cert "$crt_file"
-    db_set anytls tls_key "$key_file"
-    db_set anytls singbox_ver "$OC_SINGBOX_VER"
-    db_set anytls created "$(os_now)"
+    # 9. 落库（一次批量写；sing-box 二进制共享，卸载时保留）
+    db_set_many anytls \
+        port "$port" password "$pw" sni "$sni" tls_mode "$mode" \
+        tls_cert "$crt_file" tls_key "$key_file" \
+        singbox_ver "$OC_SINGBOX_VER" created "$(os_now)"
     db_mark_installed anytls
     local pubip
     pubip="$(net_primary_ip)"
@@ -350,32 +336,10 @@ proto_anytls_install() {
 }
 
 proto_anytls_uninstall() {
-    local unit dir
-    oc_require_root
-    unit="$(oc_unit_name anytls)"
-    # 状态库没了但 unit 还在（恢复备份/手工删库）也允许卸载，否则残留服务永远清不掉
-    if ! db_has anytls && [[ "$(svc_status "$unit")" == "not-found" ]]; then
-        oc_warn "AnyTLS 未安装"
-        return 0
-    fi
-    # 默认 n（回车取消）。OC_YES=1 必须跳过询问：oc_confirm 在 def=n 下会返回"否"，
-    # 不跳过的话无人值守卸载会被自己的确认框拒掉。
-    if [[ "${OC_YES:-0}" != "1" ]]; then
-        oc_confirm "确认卸载 AnyTLS（停止服务并删除配置）？" n || {
-            oc_info "已取消"
-            return 0
-        }
-    fi
-    svc_remove "$unit"
-    dir="$(ocp_anytls_dir)"
-    if [[ -n "$dir" && "$dir" == "${OC_ROOT}/"* && -d "$dir" ]]; then
-        rm -rf -- "$dir"
-    fi
-    # 注销证书使用登记：卸载后不该再被 reloadcmd 重启
-    cert_unregister_user "$unit" 2>/dev/null || true
-    db_unmark_installed anytls
-    db_del anytls
-    oc_ok "AnyTLS 已卸载（sing-box 二进制与证书保留，其它协议可复用）"
+    # singleton 服务：公共卸载骨架 + 注销证书登记；sing-box 二进制与证书保留（其它协议可复用）
+    proto_uninstall_std anytls AnyTLS \
+        --cert-unregister \
+        --done "AnyTLS 已卸载（sing-box 二进制与证书保留，其它协议可复用）"
 }
 
 # 升级 sing-box 内核（AnyTLS 的服务端）。sing-box 有 `check` 子命令，
@@ -412,14 +376,8 @@ proto_anytls_upgrade() {
     asset="sing-box-${newver}-linux-${arch}.tar.gz"
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-sb-up.XXXXXX")" || return 1
     digest="$(dl_asset_digest SagerNet/sing-box "$tag" "$asset")"
-    if [[ -n "$digest" ]]; then
-        dl_verify_fetch "https://github.com/SagerNet/sing-box/releases/download/$tag/$asset" \
-            "$tmp/sb.tar.gz" none "$asset" "${OC_SINGBOX_SHA256[$asset]:-}" || { rm -rf "$tmp"; return 1; }
-        dl_verify_sha "$tmp/sb.tar.gz" "$digest" || { rm -rf "$tmp"; return 1; }
-    else
-        dl_verify_fetch "https://github.com/SagerNet/sing-box/releases/download/$tag/$asset" \
-            "$tmp/sb.tar.gz" none "$asset" "${OC_SINGBOX_SHA256[$asset]:-}" || { rm -rf "$tmp"; return 1; }
-    fi
+    dl_verify_fetch "https://github.com/SagerNet/sing-box/releases/download/$tag/$asset" \
+        "$tmp/sb.tar.gz" none "$asset" "${OC_SINGBOX_SHA256[$asset]:-}" "$digest" || { rm -rf "$tmp"; return 1; }
     if ! dl_untar "$tmp/sb.tar.gz" "$tmp/x"; then
         rm -rf "$tmp"; oc_err "sing-box 解压失败"; return 1
     fi
@@ -461,26 +419,7 @@ proto_anytls_upgrade() {
 }
 
 proto_anytls_status() {
-    local unit port pid st
-    unit="$(oc_unit_name anytls)"
-    # 状态库没了但 unit 还在（恢复备份/手工删库）时也要给出真实状态，
-    # 否则残留服务在菜单里永远显示"未安装"、永远清不掉。
-    if ! db_has anytls && [[ "$(svc_status "$unit")" == "not-found" ]]; then
-        printf '未安装\n'
-        return 0
-    fi
-    port="$(db_get anytls port '-')"
-    st="$(svc_status "$unit")"
-    if [[ "$st" == "active" ]]; then
-        pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
-        printf '运行中 pid=%s port=%s\n' "${pid:-0}" "$port"
-    elif [[ "$st" == "failed" ]]; then
-        printf '已停止（failed）\n'
-    elif [[ "$st" == "not-found" ]]; then
-        printf '已停止（unit 缺失）\n'
-    else
-        printf '已停止\n'
-    fi
+    proto_status_std anytls
 }
 
 proto_anytls_link() {
@@ -488,6 +427,7 @@ proto_anytls_link() {
     pw="$(db_get anytls password "")"
     port="$(db_get anytls port "")"
     [[ -n "$pw" && -n "$port" ]] || return 1
+    ocp_anytls_creds_ok || return 1
     sni="$(db_get anytls sni bing.com)"
     host="$(ocp_anytls_host)" || return 1
     q="sni=${sni}"
@@ -513,7 +453,7 @@ proto_anytls_regen() {
     # regen 是可恢复操作：预期失败一律 oc_err + return 1，让菜单/CLI 拿到退出码
     # 并走回滚（oc_die 会 exit 整个进程，菜单里的失败提示与回滚都执行不到）
     ocp_anytls_port_ok "$port" || { oc_err "数据库中的端口无效：${port:-空}"; return 1; }
-    [[ -n "$pw" ]] || { oc_err "数据库中的密码为空，请重新安装"; return 1; }
+    ocp_anytls_creds_ok || { oc_err "数据库中的密码不合法，请重新安装或先换凭据"; return 1; }
     if [[ -z "$crt_file" || -z "$key_file" || ! -f "$crt_file" || ! -f "$key_file" ]]; then
         oc_err "数据库记录的证书不存在（cert=${crt_file:-空} key=${key_file:-空}），请重新安装以重新签发"
         return 1
@@ -526,10 +466,7 @@ proto_anytls_regen() {
     ocp_anytls_check_config || { oc_err "配置校验未通过：$(ocp_anytls_cfg)"; return 1; }
     ocp_anytls_write_unit
     unit="$(oc_unit_name anytls)"
-    svc_enable "$unit"
-    svc_restart "$unit"
-    sleep 1
-    if ! svc_is_active "$unit"; then
+    if ! oc_service_cycle "$unit" restart; then
         oc_err "重启后服务未运行，最近日志："
         svc_logs "$unit" 30
         return 1
@@ -542,6 +479,7 @@ proto_anytls_clash() {
     pw="$(db_get anytls password "")"
     port="$(db_get anytls port "")"
     [[ -n "$pw" && -n "$port" ]] || return 1
+    ocp_anytls_creds_ok || return 1
     sni="$(db_get anytls sni bing.com)"
     ip="$(ocp_anytls_ip)"
     [[ -n "$ip" ]] || return 1
@@ -563,6 +501,7 @@ proto_anytls_surge() {
     pw="$(db_get anytls password "")"
     port="$(db_get anytls port "")"
     [[ -n "$pw" && -n "$port" ]] || return 1
+    ocp_anytls_creds_ok || return 1
     sni="$(db_get anytls sni bing.com)"
     host="$(ocp_anytls_ip)"
     [[ -n "$host" ]] || return 1
@@ -578,6 +517,7 @@ proto_anytls_singbox() {
     pw="$(db_get anytls password "")"
     port="$(db_get anytls port "")"
     [[ -n "$pw" && -n "$port" ]] || return 1
+    ocp_anytls_creds_ok || return 1
     sni="$(db_get anytls sni bing.com)"
     ins="$(ocp_anytls_insecure)"
     host="$(ocp_anytls_ip)"
@@ -608,6 +548,7 @@ proto_anytls_loon() {
     pw="$(db_get anytls password "")"
     port="$(db_get anytls port "")"
     [[ -n "$pw" && -n "$port" ]] || return 1
+    ocp_anytls_creds_ok || return 1
     sni="$(db_get anytls sni bing.com)"
     host="$(ocp_anytls_ip)"
     [[ -n "$host" ]] || return 1

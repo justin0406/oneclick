@@ -1318,7 +1318,13 @@ EOS
 @test "acme_install_does_not_pipe_to_sh" {
     local body; body="$(declare -f cert_acme)"
     [[ "$body" != *'| sh -s'* ]] || { echo "仍在用 curl | sh"; return 1; }
-    [[ "$body" == *'bash -n "$ascript"'* ]] || { echo "缺下载后语法校验"; return 1; }
+    # OC-01：下载/校验/语法检查/安装都收敛到 _cert_install_acme，cert_acme 不再直接跑动态脚本
+    [[ "$body" == *'_cert_install_acme'* ]] || { echo "cert_acme 未走固定版本安装器"; return 1; }
+    [[ "$body" != *'get.acme.sh'* ]] || { echo "cert_acme 仍引用 get.acme.sh：$body"; return 1; }
+    local ins; ins="$(declare -f _cert_install_acme)"
+    [[ "$ins" == *'bash -n "$script"'* ]] || { echo "缺下载后语法校验"; return 1; }
+    [[ "$ins" == *'dl_verify_sha'* ]] || { echo "缺 SHA256 闸门"; return 1; }
+    [[ "$ins" != *'| sh -s'* ]] || { echo "仍在用 curl | sh"; return 1; }
 }
 
 # ---------- REALITY ML-KEM：Xray >= 26.9.9 服务端强制要求 ----------
@@ -1543,15 +1549,15 @@ write_db_vless() {
 @test "snell_loon_renders_v5_and_rejects_v6" {
     # Loon 自 3.5.4(1017) 起支持 Snell v4/v5；本脚本只装 v5/v6
     write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4"},
-      "snell":{"port":"6160","psk":"psk123","version":"5.0.1","major":"5","obfs":"off"}}'
+      "snell":{"port":"6160","psk":"testpsk1234567890","version":"5.0.1","major":"5","obfs":"off"}}'
     run proto_snell_loon
     [ "$status" -eq 0 ] || { echo "v5 应能渲染：$output"; return 1; }
-    [[ "$output" == 'Snell = Snell,1.2.3.4,6160,"psk123",version=5,udp=true' ]] || {
+    [[ "$output" == 'Snell = Snell,1.2.3.4,6160,"testpsk1234567890",version=5,udp=true' ]] || {
         echo "v5 节点行不符合官方语法：$output"; return 1; }
 
     # obfs=http 要带上 obfs-host
     write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4"},
-      "snell":{"port":"6160","psk":"psk123","version":"5.0.1","major":"5","obfs":"http","obfs_host":"www.example.com"}}'
+      "snell":{"port":"6160","psk":"testpsk1234567890","version":"5.0.1","major":"5","obfs":"http","obfs_host":"www.example.com"}}'
     run proto_snell_loon
     [ "$status" -eq 0 ] || { echo "v5+http 混淆应能渲染：$output"; return 1; }
     [[ "$output" == *',obfs=http,obfs-host=www.example.com'* ]] || {
@@ -1559,13 +1565,13 @@ write_db_vless() {
 
     # tls 混淆 Loon 没实现
     write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4"},
-      "snell":{"port":"6160","psk":"psk123","version":"5.0.1","major":"5","obfs":"tls"}}'
+      "snell":{"port":"6160","psk":"testpsk1234567890","version":"5.0.1","major":"5","obfs":"tls"}}'
     run proto_snell_loon
     [ "$status" -ne 0 ] || { echo "tls 混淆应报不支持"; return 1; }
 
     # v6 不能渲染
     write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4"},
-      "snell":{"port":"6160","psk":"psk123","version":"6.0.1","major":"6","obfs":"off"}}'
+      "snell":{"port":"6160","psk":"testpsk1234567890","version":"6.0.1","major":"6","obfs":"off"}}'
     run proto_snell_loon
     [ "$status" -ne 0 ] || { echo "v6 应报不支持（Loon 只到 v5）"; return 1; }
     [[ "$output" == *"v6"* ]] || { echo "报错没点明版本：$output"; return 1; }
@@ -1810,12 +1816,12 @@ EOF
 
 @test "snell_v4_renders_across_clients" {
     write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4"},
-      "snell":{"port":"6160","psk":"psk123","version":"4.1.1","major":"4","obfs":"off"}}'
+      "snell":{"port":"6160","psk":"testpsk1234567890","version":"4.1.1","major":"4","obfs":"off"}}'
     export OC_ARCH=amd64
 
     run proto_snell_loon
     [ "$status" -eq 0 ] || { echo "Loon v4 应能渲染：$output"; return 1; }
-    [ "$output" = 'Snell = Snell,1.2.3.4,6160,"psk123",version=4' ] || {
+    [ "$output" = 'Snell = Snell,1.2.3.4,6160,"testpsk1234567890",version=4' ] || {
         echo "Loon v4 行不对（v4 不该带 udp）：$output"; return 1; }
 
     run proto_snell_surge
@@ -1847,7 +1853,7 @@ EOF
 @test "snell_v4_does_not_render_ipv6_node" {
     # v4 只监听 0.0.0.0，双栈渲染会给一个连不上的 v6 地址
     write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4","ip6":"2a0e:1::9b2"},
-      "snell":{"port":"6160","psk":"psk123","version":"4.1.1","major":"4","obfs":"off"}}'
+      "snell":{"port":"6160","psk":"testpsk1234567890","version":"4.1.1","major":"4","obfs":"off"}}'
     export OC_ARCH=amd64
     net_ipv6() { printf '%s' "2a0e:1::9b2"; }
     run proto_snell_loon
@@ -1856,14 +1862,14 @@ EOF
 
     # v5 同样只绑 0.0.0.0
     write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4","ip6":"2a0e:1::9b2"},
-      "snell":{"port":"6160","psk":"psk123","version":"5.0.1","major":"5","obfs":"off"}}'
+      "snell":{"port":"6160","psk":"testpsk1234567890","version":"5.0.1","major":"5","obfs":"off"}}'
     run share_dual snell clash
     [ "$status" -eq 0 ] || return 1
     [[ "$output" != *"2a0e"* ]] || { echo "v5 不该出现 IPv6 地址：$output"; return 1; }
 
     # v6 仍然双栈
     write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4","ip6":"2a0e:1::9b2"},
-      "snell":{"port":"6160","psk":"psk123","version":"6.0.1","major":"6","obfs":"off"}}'
+      "snell":{"port":"6160","psk":"testpsk1234567890","version":"6.0.1","major":"6","obfs":"off"}}'
     run share_dual snell clash
     [ "$status" -eq 0 ] || return 1
     [[ "$output" == *"2a0e:1::9b2"* ]] || { echo "v6 应保留 IPv6 节点：$output"; return 1; }
@@ -2115,4 +2121,812 @@ EOF
     grep -qF 'OC_GH_PROXY' "$src/proto/vless_reality.sh" || { echo "Xray 失败提示未给出真实镜像设置方式"; return 1; }
     local body; body="$(declare -f proto_snell_install)"
     [[ "$body" == *'Snell v${major} 安装完成'* ]] || { echo "Snell 安装完成文案仍硬编码 v6"; return 1; }
+}
+
+# ===========================================================================
+# 2026-12-27 一周修复回归（OC-01/03/04/05/07/08/10/11/18/22）
+# ===========================================================================
+
+# ---------- OC-05 统一凭据字符集 ----------
+
+@test "cred_ok_enforces_per_protocol_charsets" {
+    for good in "Abc-123._~" "token_XYZ-9"; do
+        run oc_cred_ok hysteria2 password "$good"
+        [ "$status" -eq 0 ] || { echo "合法 hy2 密码被拒：$good"; return 1; }
+        run oc_cred_ok anytls password "$good"
+        [ "$status" -eq 0 ] || { echo "合法 anytls 密码被拒：$good"; return 1; }
+        run oc_cred_ok mieru password "$good"
+        [ "$status" -eq 0 ] || { echo "合法 mieru 密码被拒：$good"; return 1; }
+    done
+    local bad
+    for bad in 'a,b' 'a"b' "a'b" 'a b' 'a@b' 'a#b' 'a?b' 'a#b' 'a/b'; do
+        run oc_cred_ok hysteria2 password "$bad"
+        [ "$status" -ne 0 ] || { echo "hy2 接受了坏字符：$bad"; return 1; }
+        run oc_cred_ok anytls password "$bad"
+        [ "$status" -ne 0 ] || { echo "anytls 接受了坏字符：$bad"; return 1; }
+        run oc_cred_ok mieru password "$bad"
+        [ "$status" -ne 0 ] || { echo "mieru 接受了坏字符：$bad"; return 1; }
+    done
+    run oc_cred_ok vless_reality uuid "11111111-2222-3333-4444-555555555555"
+    [ "$status" -eq 0 ]
+    run oc_cred_ok vless_reality uuid "not-a-uuid"
+    [ "$status" -ne 0 ]
+    run oc_cred_ok snell psk "abcdefghijklmnop"
+    [ "$status" -eq 0 ] || { echo "合法 snell psk 被拒"; return 1; }
+    run oc_cred_ok snell psk "base64+Style=PSK!-ok_1"
+    [ "$status" -eq 0 ] || { echo "base64 风格 psk 被拒"; return 1; }
+    for bad in "short" "has space in it 12345" 'abcdefghijklmn"op' "abcdefghijklmn'op" \
+               'abcdefghijkl,mnop' 'abcdefghijkl#mnop' 'abcdefghijkl@mnop' 'abcdefghijkl/mnop'; do
+        run oc_cred_ok snell psk "$bad"
+        [ "$status" -ne 0 ] || { echo "snell 接受了坏 PSK：$bad"; return 1; }
+    done
+}
+
+@test "cred_ok_ss_rust_follows_method_shape_and_charset" {
+    write_db '{"installed":[],"settings":{},"ss_rust":{"method":"2022-blake3-aes-128-gcm"}}'
+    local k16; k16="$(printf '%016d' 0 | base64)"
+    run oc_cred_ok ss_rust password "$k16"
+    [ "$status" -eq 0 ] || { echo "合法 SS2022 密钥被拒"; return 1; }
+    run oc_cred_ok ss_rust password "plainToken1234567890"
+    [ "$status" -ne 0 ] || { echo "SS2022 接受了普通随机串（渲染会吐坏节点）"; return 1; }
+    # 安装路径在写库前用第 4 参指定新方法
+    run oc_cred_ok ss_rust password "plainToken1234567890" chacha20-ietf-poly1305
+    [ "$status" -eq 0 ] || { echo "AEAD 合法密码被拒"; return 1; }
+    write_db '{"installed":[],"settings":{},"ss_rust":{"method":"chacha20-ietf-poly1305"}}'
+    run oc_cred_ok ss_rust password 'ok-pass_123+/='
+    [ "$status" -eq 0 ] || { echo "AEAD base64 字符被拒"; return 1; }
+    run oc_cred_ok ss_rust password 'bad,pass'
+    [ "$status" -ne 0 ] || { echo "AEAD 接受了逗号"; return 1; }
+    run oc_cred_ok ss_rust password 'bad"pass'
+    [ "$status" -ne 0 ] || { echo "AEAD 接受了引号"; return 1; }
+    run oc_cred_ok ss_rust stls_password "abcdefgh12345678"
+    [ "$status" -eq 0 ]
+    run oc_cred_ok ss_rust stls_password "short"
+    [ "$status" -ne 0 ]
+    run oc_cred_ok ss_rust stls_password 'abc,defgh12345'
+    [ "$status" -ne 0 ]
+}
+
+@test "renderers_refuse_bad_credentials_instead_of_emitting_broken_nodes" {
+    local fn
+    # anytls：坏密码 → 五种渲染全部拒绝
+    write_db '{"installed":["anytls"],"settings":{"ip":"1.2.3.4"},
+      "anytls":{"port":"8443","password":"bad,pw","sni":"bing.com","tls_mode":"self"}}'
+    for fn in proto_anytls_link proto_anytls_clash proto_anytls_surge proto_anytls_loon proto_anytls_singbox; do
+        run "$fn"
+        [ "$status" -ne 0 ] || { echo "$fn 接受了坏密码并输出节点：$output"; return 1; }
+        [[ "$output" != *"bad,pw"* ]] || { echo "$fn 把坏密码写进了输出"; return 1; }
+    done
+    # mieru
+    write_db '{"installed":["mieru"],"settings":{"ip":"1.2.3.4"},
+      "mieru":{"port":"2090","password":"bad\"pw","username":"oneclick"}}'
+    for fn in proto_mieru_link proto_mieru_clash proto_mieru_loon; do
+        run "$fn"
+        [ "$status" -ne 0 ] || { echo "$fn 接受了坏 mieru 密码"; return 1; }
+    done
+    # snell v5：坏 PSK → link/clash/surge/singbox/loon 全部拒绝
+    write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4"},
+      "snell":{"port":"6160","psk":"bad,psk\"with#chars!!","version":"5.0.1","major":"5","obfs":"off"}}'
+    for fn in proto_snell_link proto_snell_clash proto_snell_surge proto_snell_singbox proto_snell_loon; do
+        run "$fn"
+        [ "$status" -ne 0 ] || { echo "$fn 接受了坏 PSK"; return 1; }
+        [[ "$output" != *"bad,psk"* ]] || { echo "$fn 把坏 PSK 写进了输出"; return 1; }
+    done
+    # ss_rust AEAD 逗号密码
+    write_db '{"installed":["ss_rust"],"settings":{"ip":"1.2.3.4"},
+      "ss_rust":{"port":"8388","method":"chacha20-ietf-poly1305","password":"bad,pw","shadowtls":"no"}}'
+    for fn in proto_ss_rust_link proto_ss_rust_clash proto_ss_rust_surge proto_ss_rust_singbox proto_ss_rust_loon; do
+        run "$fn"
+        [ "$status" -ne 0 ] || { echo "$fn 接受了坏 SS 密码"; return 1; }
+    done
+    # vless 坏 UUID
+    write_db '{"installed":["vless_reality"],"settings":{"ip":"1.2.3.4"},
+      "vless_reality":{"port":"443","uuid":"not-a-uuid","server_name":"www.debian.org","short_id":"5ae06551",
+      "public_key":"qxnmPvI1Ku9BIZhNhZZS14F-jfrdz_URYf80AoruNEA"}}'
+    for fn in proto_vless_reality_link proto_vless_reality_clash proto_vless_reality_surge proto_vless_reality_singbox proto_vless_reality_loon; do
+        run "$fn"
+        [ "$status" -ne 0 ] || { echo "$fn 接受了坏 UUID"; return 1; }
+    done
+    # 合法凭据仍能正常渲染（没有误杀）
+    write_db '{"installed":["anytls"],"settings":{"ip":"1.2.3.4"},
+      "anytls":{"port":"8443","password":"Good-pw_1.~","sni":"bing.com","tls_mode":"self"}}'
+    run proto_anytls_link
+    [ "$status" -eq 0 ] || { echo "合法 anytls 凭据被误杀：$output"; return 1; }
+}
+
+@test "menu_change_pw_validates_with_oc_cred_ok_before_db_write" {
+    write_db '{"installed":["anytls","vless_reality","snell","ss_rust","hysteria2"],"settings":{},
+      "anytls":{"port":"8443","password":"old-safe","sni":"b.com","tls_mode":"self"},
+      "vless_reality":{"port":"443","uuid":"11111111-2222-3333-4444-555555555555"},
+      "snell":{"port":"6160","psk":"oldpsk1234567890","major":"6"},
+      "ss_rust":{"port":"8388","method":"2022-blake3-aes-128-gcm","password":"AAAAAAAAAAAAAAAAAAAAAA=="},
+      "hysteria2":{"port":"24443","password":"oldpw"}}'
+    local clog="$BATS_TEST_TMPDIR/regen.log"; : > "$clog"
+    export CALL_LOG="$clog"
+    oc_call() { printf '%s %s\n' "$1" "$2" >> "$CALL_LOG"; return 0; }
+    oc_ask() { printf '%s' "$MENU_NEW"; }
+
+    # 非法输入：拒绝、不写库、不触发 regen
+    MENU_NEW='bad,pw' run _menu_change_pw anytls
+    [ "$status" -ne 0 ] || { echo "anytls 坏密码未拒绝"; return 1; }
+    [ "$(db_get anytls password "")" = "old-safe" ] || { echo "坏密码被写进库"; return 1; }
+    [ ! -s "$clog" ] || { echo "坏密码仍触发了 regen：$(cat "$clog")"; return 1; }
+    MENU_NEW='has space' run _menu_change_pw hysteria2
+    [ "$status" -ne 0 ] || { echo "hy2 坏密码未拒绝"; return 1; }
+    MENU_NEW='short' run _menu_change_pw snell
+    [ "$status" -ne 0 ] || { echo "snell 短 PSK 未拒绝"; return 1; }
+    MENU_NEW='abcdefghij,klmno' run _menu_change_pw snell
+    [ "$status" -ne 0 ] || { echo "snell 带逗号 PSK 未拒绝"; return 1; }
+    MENU_NEW='plainToken1234567890' run _menu_change_pw ss_rust
+    [ "$status" -ne 0 ] || { echo "SS2022 普通随机串未拒绝"; return 1; }
+    MENU_NEW='not-a-uuid' run _menu_change_pw vless_reality
+    [ "$status" -ne 0 ] || { echo "vless 坏 UUID 未拒绝"; return 1; }
+    [ ! -s "$clog" ] || { echo "被拒输入触发了 regen"; return 1; }
+    [ "$(db_get vless_reality uuid)" = "11111111-2222-3333-4444-555555555555" ] || { echo "坏 UUID 写库了"; return 1; }
+
+    # 合法输入：写库 + regen
+    MENU_NEW='Good-pw_1.~' run _menu_change_pw anytls
+    [ "$status" -eq 0 ] || { echo "合法 anytls 凭据被拒：$output"; return 1; }
+    [ "$(db_get anytls password "")" = "Good-pw_1.~" ] || { echo "合法凭据未写库"; return 1; }
+    grep -q '^anytls regen$' "$clog" || { echo "合法凭据未触发 regen：$(cat "$clog")"; return 1; }
+
+    # 回车自动生成：vless 生成合法 UUID、SS2022 生成合法 base64 密钥
+    : > "$clog"
+    MENU_NEW='' run _menu_change_pw vless_reality
+    [ "$status" -eq 0 ] || { echo "vless 回车自动生成失败：$output"; return 1; }
+    [[ "$(db_get vless_reality uuid "")" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || {
+        echo "自动生成的 UUID 不合法：$(db_get vless_reality uuid "")"; return 1; }
+    command -v openssl >/dev/null 2>&1 || skip "无 openssl，跳过 SS2022 自动生成断言"
+    MENU_NEW='' run _menu_change_pw ss_rust
+    [ "$status" -eq 0 ] || { echo "ss_rust 回车自动生成失败：$output"; return 1; }
+    run ocp_ssrust_pw_ok "2022-blake3-aes-128-gcm" "$(db_get ss_rust password "")"
+    [ "$status" -eq 0 ] || { echo "自动生成的 SS2022 密钥不合法"; return 1; }
+}
+
+# ---------- OC-08 dl_verify_fetch 复用已知 digest ----------
+
+@test "dl_verify_fetch_reuses_known_digest_without_api_call" {
+    local dir="$BATS_TEST_TMPDIR/dl08"
+    local payload="$dir/payload.bin"
+    mkdir -p "$dir"
+    local secret='payload-for-digest'; printf '%s' "$secret" > "$payload"
+    local hex
+    hex="$( (sha256sum "$payload" 2>/dev/null || shasum -a 256 "$payload") | awk '{print $1}')"
+    local apilog="$dir/api.log"; : > "$apilog"
+    dl_fetch() { cp -f "$payload" "$2"; }
+    dl_asset_digest() { printf 'API\n' >> "$apilog"; printf '%s' "${FAKE_DIGEST:-}"; }
+    local url="https://github.com/o/r/releases/download/v1/x.bin"
+
+    # 已带 known digest：直接用它校验，不再调 dl_asset_digest
+    FAKE_DIGEST="deadbeef" run dl_verify_fetch "$url" "$dir/out1.bin" none x.bin "" "$hex"
+    [ "$status" -eq 0 ] || { echo "known digest 校验失败：$output"; return 1; }
+    [ ! -s "$apilog" ] || { echo "复用 known digest 时仍打了 API：$(cat "$apilog")"; return 1; }
+    [ -f "$dir/out1.bin" ] || { echo "校验通过的文件未落盘"; return 1; }
+
+    # known digest 不符：拒绝并删除文件，同样不打 API 兜底
+    FAKE_DIGEST="$hex" run dl_verify_fetch "$url" "$dir/out2.bin" none x.bin "" "$(printf '%064d' 0)"
+    [ "$status" -ne 0 ] || { echo "错误 digest 却通过"; return 1; }
+    [ ! -e "$dir/out2.bin" ] || { echo "校验失败仍留下文件"; return 1; }
+    [ ! -s "$apilog" ] || { echo "错误 digest 触发了 API 二次查询"; return 1; }
+
+    # 未带 known digest：保持原行为，查一次 API 并用它的值校验
+    FAKE_DIGEST="$hex" run dl_verify_fetch "$url" "$dir/out3.bin" none x.bin ""
+    [ "$status" -eq 0 ] || { echo "无 known digest 时回退 API 失败：$output"; return 1; }
+    [ "$(wc -l < "$apilog" | tr -d ' ')" -eq 1 ] || { echo "API 调用次数异常：$(cat "$apilog")"; return 1; }
+}
+
+@test "proto_upgrade_paths_do_not_verify_digest_twice" {
+    local src="${BATS_TEST_DIRNAME}/../src"
+    # 升级/安装路径已把 digest 作为第 6 参传进 dl_verify_fetch，不再下载后 dl_verify_sha 二次校验
+    local f
+    for f in vless_reality hysteria2 ss_rust anytls mieru; do
+        ! grep -q 'dl_verify_sha "\$tmp' "$src/proto/$f.sh" || { echo "$f.sh 仍有重复的 dl_verify_sha"; return 1; }
+        grep -q 'dl_verify_fetch' "$src/proto/$f.sh" || { echo "$f.sh 缺 dl_verify_fetch"; return 1; }
+    done
+    local body; body="$(declare -f dl_verify_fetch)"
+    [[ "$body" == *'known_digest'* ]] || { echo "dl_verify_fetch 缺 known-digest 参数"; return 1; }
+}
+
+# ---------- OC-07 IP 解析一次注入 + ip6 负缓存 ----------
+
+@test "share_layer_resolves_ips_once_across_all_renderers" {
+    write_db '{"installed":["anytls"],"settings":{},
+      "anytls":{"port":"58316","password":"pw123456789012","sni":"bing.com","tls_mode":"self"}}'
+    local v4log="$BATS_TEST_TMPDIR/v4.log" v6log="$BATS_TEST_TMPDIR/v6.log"
+    : > "$v4log"; : > "$v6log"
+    net_primary_ip() { printf 'x\n' >> "$v4log"; printf '1.2.3.4'; }
+    net_ipv6() { printf 'x\n' >> "$v6log"; printf '2a0e:97c0:3f6::1ab'; }
+    local fmt
+    for fmt in clash surge loon singbox uri; do
+        case "$fmt" in
+            clash)   share_render_clash stdout >/dev/null || { echo "clash 渲染失败"; return 1; } ;;
+            surge)   share_render_surge stdout >/dev/null || { echo "surge 渲染失败"; return 1; } ;;
+            loon)    share_render_loon stdout >/dev/null || { echo "loon 渲染失败"; return 1; } ;;
+            singbox) share_render_singbox stdout >/dev/null || { echo "singbox 渲染失败"; return 1; } ;;
+            uri)     share_render_uri_list stdout >/dev/null || { echo "uri 渲染失败"; return 1; } ;;
+        esac
+    done
+    share_print_info anytls "uri" >/dev/null || { echo "share_print_info 失败"; return 1; }
+    [ "$(wc -l < "$v4log" | tr -d ' ')" -eq 1 ] || { echo "IPv4 探测跑了 $(wc -l < "$v4log") 次（应 1 次）"; return 1; }
+    [ "$(wc -l < "$v6log" | tr -d ' ')" -eq 1 ] || { echo "IPv6 探测跑了 $(wc -l < "$v6log") 次（应 1 次）"; return 1; }
+    # 共享缓存使后续 share_ip_list 直接命中，不再探测
+    local out; out="$(share_ip_list)"
+    [ "$out" = $'1.2.3.4\n2a0e:97c0:3f6::1ab' ] || { echo "缓存地址列表不对：$out"; return 1; }
+    [ "$(wc -l < "$v4log" | tr -d ' ')" -eq 1 ] && [ "$(wc -l < "$v6log" | tr -d ' ')" -eq 1 ] || { echo "缓存命中后仍探测"; return 1; }
+}
+
+@test "share_layer_does_not_reprobe_per_protocol_when_resolution_empty" {
+    write_db '{"installed":["anytls","hysteria2"],"settings":{},
+      "anytls":{"port":"8443","password":"pw123456789012","sni":"bing.com","tls_mode":"self"},
+      "hysteria2":{"port":"8444","password":"pw123456789012","sni":"bing.com","tls_mode":"self","obfs":"off"}}'
+    local v4log="$BATS_TEST_TMPDIR/v4e.log" v6log="$BATS_TEST_TMPDIR/v6e.log"
+    : > "$v4log"; : > "$v6log"
+    net_primary_ip() { printf 'x\n' >> "$v4log"; return 0; }
+    net_ipv6() { printf 'x\n' >> "$v6log"; return 0; }
+    # 没有任何地址：渲染整体失败，但探测各只跑一次（不能每个协议/格式再各自探测）
+    run share_render_clash stdout
+    [ "$status" -ne 0 ] || { echo "无地址时不该产出订阅"; return 1; }
+    [ "$(wc -l < "$v4log" | tr -d ' ')" -eq 1 ] || { echo "IPv4 探测跑了 $(wc -l < "$v4log") 次（应 1 次）"; return 1; }
+    [ "$(wc -l < "$v6log" | tr -d ' ')" -eq 1 ] || { echo "IPv6 探测跑了 $(wc -l < "$v6log") 次（应 1 次）"; return 1; }
+}
+
+@test "net_ipv6_negative_cache_skips_probe_within_ttl" {
+    write_db '{"installed":[],"settings":{}}'
+    local clog="$BATS_TEST_TMPDIR/curl6.log"; : > "$clog"
+    curl() { printf '%s\n' "$*" >> "$clog"; return 7; }
+    local now; now="$(date +%s)"
+    # 首次失败：探测 3 个源，并记录探测时间
+    run net_ipv6
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    [ "$(wc -l < "$clog" | tr -d ' ')" -eq 3 ] || { echo "首次应探测 3 个源：$(wc -l < "$clog")"; return 1; }
+    local stamp; stamp="$(db_get settings ip6_probed_at "")"
+    [[ "$stamp" =~ ^[0-9]+$ ]] || { echo "失败未记录 ip6_probed_at：[$stamp]"; return 1; }
+    (( stamp >= now && stamp <= now + 5 )) || { echo "探测时间异常：$stamp"; return 1; }
+
+    # TTL 内再次调用：不探测
+    : > "$clog"
+    run net_ipv6
+    [ "$status" -eq 0 ]
+    [ ! -s "$clog" ] || { echo "负缓存 TTL 内仍发起了探测：$(cat "$clog")"; return 1; }
+
+    # 过期时间戳：重新探测
+    write_db "{\"installed\":[],\"settings\":{\"ip6_probed_at\":\"$((now - 90000))\"}}"
+    : > "$clog"
+    run net_ipv6
+    [ "$(wc -l < "$clog" | tr -d ' ')" -eq 3 ] || { echo "TTL 过期后应重新探测：$(wc -l < "$clog")"; return 1; }
+
+    # OC_IP6_FORCE=1：即使刚探测过也强制重探
+    write_db "{\"installed\":[],\"settings\":{\"ip6_probed_at\":\"$now\"}}"
+    : > "$clog"
+    OC_IP6_FORCE=1 run net_ipv6
+    [ "$(wc -l < "$clog" | tr -d ' ')" -eq 3 ] || { echo "OC_IP6_FORCE 未强制重探"; return 1; }
+
+    # 已有合法缓存地址：直接返回，不探测
+    write_db '{"installed":[],"settings":{"ip6":"2a0e:97c0:3f6::1ab"}}'
+    : > "$clog"
+    run net_ipv6
+    [ "$output" = "2a0e:97c0:3f6::1ab" ]
+    [ ! -s "$clog" ] || { echo "已有缓存仍探测"; return 1; }
+
+    # --check-ip 必须同时清掉负缓存时间戳
+    local body; body="$(declare -f cli_check_ip)"
+    [[ "$body" == *'db_del settings ip6_probed_at'* ]] || { echo "cli_check_ip 未清 ip6_probed_at 负缓存"; return 1; }
+}
+
+# ---------- OC-10 db 读放大收敛 + 批量写 + banner 快照 ----------
+
+@test "db_reads_use_one_jq_per_call" {
+    local log="$BATS_TEST_TMPDIR/jq-count.log"; : > "$log"
+    jq() { printf 'jq\n' >> "$log"; command jq "$@"; }
+    write_db '{"installed":["snell"],"settings":{"ip":"1.2.3.4"},"snell":{"port":"6160"}}'
+    [ "$(db_get snell port '-')" = "6160" ] || { echo "db_get 值错"; return 1; }
+    [ "$(wc -l < "$log" | tr -d ' ')" -eq 1 ] || { echo "db_get 起了 $(wc -l < "$log") 个 jq"; return 1; }
+    : > "$log"; db_has snell port; [ "$(wc -l < "$log" | tr -d ' ')" -eq 1 ] || { echo "db_has(sec,key) 起了 $(wc -l < "$log") 个 jq"; return 1; }
+    : > "$log"; db_has snell; [ "$(wc -l < "$log" | tr -d ' ')" -eq 1 ] || { echo "db_has(sec) 起了 $(wc -l < "$log") 个 jq"; return 1; }
+    : > "$log"; db_is_installed snell; [ "$(wc -l < "$log" | tr -d ' ')" -eq 1 ] || { echo "db_is_installed 起了 $(wc -l < "$log") 个 jq"; return 1; }
+}
+
+@test "db_reads_preserve_missing_and_corrupt_semantics" {
+    rm -f "$OC_DB"
+    run db_get settings ip "fallback"
+    [ "$status" -eq 0 ] && [ "$output" = "fallback" ] || { echo "无库时 db_get 应给默认值：$output"; return 1; }
+    run db_has settings
+    [ "$status" -eq 1 ] || { echo "无库时 db_has 应返回 1"; return 1; }
+    run db_is_installed snell
+    [ "$status" -eq 1 ] || { echo "无库时 db_is_installed 应返回 1"; return 1; }
+
+    : > "$OC_DB"
+    run db_get settings ip "fallback"
+    [ "$status" -ne 0 ] || { echo "空库 db_get 应失败"; return 1; }
+    [[ "$output" == *"空文件"* ]] || { echo "空库 db_get 未报空文件：$output"; return 1; }
+    run db_has settings
+    [ "$status" -ne 0 ] || { echo "空库 db_has 应失败"; return 1; }
+    run db_is_installed snell
+    [ "$status" -ne 0 ] || { echo "空库 db_is_installed 应失败"; return 1; }
+
+    printf '{broken' > "$OC_DB"
+    run db_get settings ip "fallback"
+    [ "$status" -ne 0 ] || { echo "坏 JSON db_get 应失败"; return 1; }
+    [[ "$output" == *"状态库损坏"* ]] || { echo "坏 JSON db_get 未报损坏：$output"; return 1; }
+    run db_has settings
+    [ "$status" -ne 0 ] || { echo "坏 JSON db_has 应失败"; return 1; }
+    [[ "$output" == *"状态库损坏"* ]] || { echo "坏 JSON db_has 未报损坏：$output"; return 1; }
+    run db_is_installed snell
+    [ "$status" -ne 0 ] || { echo "坏 JSON db_is_installed 应失败"; return 1; }
+    [[ "$output" == *"状态库损坏"* ]] || { echo "坏 JSON db_is_installed 未报损坏：$output"; return 1; }
+
+    printf '[]' > "$OC_DB"
+    for fn in "db_get settings ip def" "db_has settings" "db_is_installed snell"; do
+        # shellcheck disable=SC2086
+        run $fn
+        [ "$status" -ne 0 ] || { echo "非对象库 $fn 应失败"; return 1; }
+        [[ "$output" == *"状态库损坏"* ]] || { echo "非对象库 $fn 未报损坏：$output"; return 1; }
+    done
+
+    write_db '{"installed":["snell"],"settings":{},"snell":{"port":6160,"empty":""}}'
+    [ "$(db_get snell port '-')" = "6160" ] || { echo "数字值未 tostring"; return 1; }
+    [ "$(db_get snell empty 'defval')" = "defval" ] || { echo "空串应回落默认值"; return 1; }
+    [ "$(db_get snell missing 'defval')" = "defval" ] || { echo "缺键应回落默认值"; return 1; }
+    db_has snell port && db_has snell || { echo "db_has 误判"; return 1; }
+    ! db_has snell nope || { echo "db_has 不存在的键应为假"; return 1; }
+}
+
+@test "db_set_many_writes_in_one_jq_and_keeps_values_out_of_argv" {
+    local log="$BATS_TEST_TMPDIR/jq-many.log"; : > "$log"
+    jq() { printf '%s ' "$@" >> "$log"; printf '\n' >> "$log"; command jq "$@"; }
+    write_db '{"installed":[],"settings":{}}'
+    local secret='S3cr3t-V@lue,With"Chars'
+    db_set_many hysteria2 port 24443 password "$secret" obfs "" created "2026-01-01T00:00:00Z" || { echo "db_set_many 失败"; return 1; }
+    [ "$(wc -l < "$log" | tr -d ' ')" -eq 1 ] || { echo "批量写起了 $(wc -l < "$log") 个 jq"; return 1; }
+    ! grep -qF -- "$secret" "$log" || { echo "凭据出现在 jq argv：$(cat "$log")"; return 1; }
+    ! grep -q -- '--arg v' "$log" || { echo "仍在用 --arg v 传值"; return 1; }
+    [ "$(db_get hysteria2 port)" = "24443" ] || { echo "port 未写入"; return 1; }
+    [ "$(db_get hysteria2 password)" = "$secret" ] || { echo "secret 未正确落库"; return 1; }
+    [ "$(command jq -r '.hysteria2.obfs | type' "$OC_DB")" = "string" ] || { echo "空串被写成非字符串"; return 1; }
+    [ "$(command jq -r '.hysteria2.obfs' "$OC_DB")" = "" ] || { echo "空串值不对"; return 1; }
+    # 后续批量写只改指定键，不清掉其它键/其它 section
+    db_set other k v || true
+    db_set_many hysteria2 password newpw || { echo "第二次批量写失败"; return 1; }
+    [ "$(db_get hysteria2 port)" = "24443" ] || { echo "第二次批量写丢了 port"; return 1; }
+    [ "$(db_get hysteria2 password)" = "newpw" ] || { echo "第二次批量写未更新 password"; return 1; }
+    [ "$(db_get other k)" = "v" ] || { echo "其它 section 被破坏"; return 1; }
+    run db_set_many hysteria2 onlykey
+    [ "$status" -ne 0 ] || { echo "奇数参数应报错"; return 1; }
+}
+
+@test "oc_banner_uses_single_snapshot" {
+    local log="$BATS_TEST_TMPDIR/jq-banner.log"; : > "$log"
+    jq() { printf 'jq\n' >> "$log"; command jq "$@"; }
+    write_db '{"installed":["snell","anytls"],"settings":{"ip":"1.2.3.4"},"snell":{"port":"6160"},"anytls":{}}'
+    oc_clear() { :; }
+    oc_panel() { :; }
+    oc_sysline() { printf 'SYS:%s\n' "$1"; }
+    oc_dots() { printf 'DOTS:%s\n' "$*"; }
+    oc_call() { printf '运行中 pid=1 port=1\n'; }
+    run oc_banner
+    [ "$status" -eq 0 ] || { echo "oc_banner 失败：$output"; return 1; }
+    [[ "$output" == *"SYS:1.2.3.4"* ]] || { echo "banner 未取到 IP：$output"; return 1; }
+    [[ "$output" == *"Snell:6160"* ]] || { echo "banner 缺 Snell 端口：$output"; return 1; }
+    [[ "$output" == *"AnyTLS:-"* ]] || { echo "banner 缺 AnyTLS 占位：$output"; return 1; }
+    [ "$(wc -l < "$log" | tr -d ' ')" -eq 1 ] || { echo "banner 起了 $(wc -l < "$log") 个 jq（应 1 次快照）"; return 1; }
+}
+
+# ---------- OC-04 自更新 TTL + 仅交互检查 + sha256 发布 ----------
+
+@test "self_update_ttl_cache_gates_frequency" {
+    rm -f "$OC_ROOT/.update_check"
+    run oc_update_check_due "$(date +%s)"
+    [ "$status" -eq 0 ] || { echo "无时间戳时应到期检查"; return 1; }
+    local now; now=2000000000
+    oc_update_stamp "$now"
+    [ "$(cat "$OC_ROOT/.update_check")" = "$now" ] || { echo "时间戳未写入"; return 1; }
+    run oc_update_check_due "$now"
+    [ "$status" -eq 1 ] || { echo "刚检查过应为 TTL 内跳过"; return 1; }
+    run oc_update_check_due "$((now + 86399))"
+    [ "$status" -eq 1 ] || { echo "TTL 内应跳过"; return 1; }
+    run oc_update_check_due "$((now + 86400))"
+    [ "$status" -eq 0 ] || { echo "满 TTL 应再次检查"; return 1; }
+    OC_UPDATE_TTL=60 run oc_update_check_due "$((now + 61))"
+    [ "$status" -eq 0 ] || { echo "自定义 TTL 未生效"; return 1; }
+    OC_UPDATE_TTL=60 run oc_update_check_due "$((now + 30))"
+    [ "$status" -eq 1 ] || { echo "自定义 TTL 内应跳过"; return 1; }
+    OC_UPDATE_FORCE=1 run oc_update_check_due "$now"
+    [ "$status" -eq 0 ] || { echo "OC_UPDATE_FORCE 应绕过 TTL"; return 1; }
+    # 时钟回拨（时间戳在未来）：按到期处理，不能把检查永久卡死
+    oc_update_stamp "$((now + 99999))"
+    run oc_update_check_due "$now"
+    [ "$status" -eq 0 ] || { echo "时间戳在未来时应视为到期"; return 1; }
+}
+
+@test "self_update_only_checks_interactively_and_respects_no_update" {
+    local marker="$BATS_TEST_TMPDIR/curl.called"
+    rm -f "$marker" "$OC_ROOT/.update_check"
+    curl() { : > "$marker"; return 7; }
+    # bats 的 stdin/stdout 不是 TTY：默认跳过，不发请求、不写时间戳
+    run oc_self_update
+    [ "$status" -eq 0 ]
+    [ ! -e "$marker" ] || { echo "非交互调用仍打外网自更新"; return 1; }
+    [ ! -e "$OC_ROOT/.update_check" ] || { echo "跳过时不该写检查时间戳"; return 1; }
+    # 强制模式才会真正检查（同时绕过交互门与 TTL）
+    OC_UPDATE_FORCE=1 run oc_self_update
+    [ "$status" -eq 0 ]
+    [ -e "$marker" ] || { echo "OC_UPDATE_FORCE 未触发检查"; return 1; }
+    # --no-update 优先于强制
+    rm -f "$marker"
+    OC_NO_UPDATE=1 OC_UPDATE_FORCE=1 run oc_self_update
+    [ "$status" -eq 0 ]
+    [ ! -e "$marker" ] || { echo "--no-update 仍检查了自更新"; return 1; }
+    # 参数解析
+    OC_NO_UPDATE=0
+    oc_parse_args --no-update --status
+    [ "$OC_NO_UPDATE" = "1" ] || { echo "--no-update 未设置 OC_NO_UPDATE"; return 1; }
+    local body; body="$(declare -f oc_self_update)"
+    [[ "$body" == *'-t 0'* && "$body" == *'-t 1'* ]] || { echo "缺交互终端门"; return 1; }
+    [[ "$body" == *'oc_update_check_due'* ]] || { echo "缺 TTL 门"; return 1; }
+    grep -qF '[0-9a-fA-F]{64}' <<< "$body" || { echo "缺校验文件格式校验"; return 1; }
+}
+
+@test "dist_sha256_sidecar_matches_built_script" {
+    local dist="${BATS_TEST_DIRNAME}/../dist"
+    [ -s "$dist/oneclick.sh.sha256" ] || { echo "缺少 dist/oneclick.sh.sha256（build.sh 应生成）"; return 1; }
+    local want got fname
+    want="$(awk 'NF {print $1; exit}' "$dist/oneclick.sh.sha256")"
+    fname="$(awk 'NF {print $2; exit}' "$dist/oneclick.sh.sha256")"
+    got="$( (sha256sum "$dist/oneclick.sh" 2>/dev/null || shasum -a 256 "$dist/oneclick.sh") | awk '{print $1}')"
+    [[ "$want" =~ ^[0-9a-f]{64}$ ]] || { echo "校验文件第一列不是 sha256：$want"; return 1; }
+    [ "$want" = "$got" ] || { echo "sidecar 哈希与 dist/oneclick.sh 不符：$want vs $got"; return 1; }
+    [ "$fname" = "oneclick.sh" ] || { echo "校验文件名应为 oneclick.sh：$fname"; return 1; }
+    grep -q 'oneclick.sh.sha256' "${BATS_TEST_DIRNAME}/../build.sh" || { echo "build.sh 未生成 sidecar"; return 1; }
+}
+
+# ---------- OC-01 acme.sh 固定版本 + SHA256 ----------
+
+@test "acme_pins_version_and_sha256_constants" {
+    [[ "$OC_ACME_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "OC_ACME_VER 未固定：$OC_ACME_VER"; return 1; }
+    [[ "$OC_ACME_TARBALL_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "OC_ACME_TARBALL_SHA256 不是 64 位十六进制：$OC_ACME_TARBALL_SHA256"; return 1; }
+    local src="${BATS_TEST_DIRNAME}/../src/lib/cert.sh"
+    ! grep -q 'https://get\.acme\.sh' "$src" || { echo "cert.sh 仍引用 get.acme.sh"; return 1; }
+    ! grep -q 'sh "\$ascript"' "$src" || { echo "cert.sh 仍执行下载的引导脚本"; return 1; }
+    grep -qF 'archive/refs/tags/${OC_ACME_VER}.tar.gz' "$src" || { echo "源码包地址未钉版本 tag"; return 1; }
+}
+
+@test "cert_install_acme_rejects_checksum_mismatch_without_executing" {
+    local root="$BATS_TEST_TMPDIR/acme01-bad"
+    mkdir -p "$root/src/acme.sh-${OC_ACME_VER}" "$root/home"
+    cat > "$root/src/acme.sh-${OC_ACME_VER}/acme.sh" <<'EOS'
+#!/bin/sh
+echo pwned > "$HOME/pwned"
+EOS
+    tar -czf "$root/fake.tar.gz" -C "$root/src" "acme.sh-${OC_ACME_VER}"
+    export ACME_FAKE_TGZ="$root/fake.tar.gz"
+    dl_fetch() { cp -f "$ACME_FAKE_TGZ" "$2"; }
+    local saved_home="$HOME"
+    export HOME="$root/home"
+    OC_ACME_TARBALL_SHA256="$(printf '%064d' 0)" run _cert_install_acme "admin@example.com"
+    local rc="$status" out="$output"
+    export HOME="$saved_home"
+    [ "$rc" -ne 0 ] || { echo "哈希不符却安装成功：$out"; return 1; }
+    [[ "$out" == *"SHA256"* && "$out" == *"拒绝安装"* ]] || { echo "未明确报哈希拒绝：$out"; return 1; }
+    [ ! -e "$root/home/pwned" ] || { echo "哈希不符仍执行了包内脚本"; return 1; }
+}
+
+@test "cert_install_acme_accepts_matching_checksum_and_installs_tarball" {
+    local root="$BATS_TEST_TMPDIR/acme01-ok"
+    mkdir -p "$root/src/acme.sh-${OC_ACME_VER}" "$root/home"
+    cat > "$root/src/acme.sh-${OC_ACME_VER}/acme.sh" <<'EOS'
+#!/bin/sh
+# 假 acme.sh：只记录安装参数与落盘标记
+echo "$*" > "$HOME/install-args"
+mkdir -p "$HOME/.acme.sh"
+cp "$0" "$HOME/.acme.sh/acme.sh"
+chmod +x "$HOME/.acme.sh/acme.sh"
+printf 'ok\n' > "$HOME/installed-marker"
+EOS
+    tar -czf "$root/fake.tar.gz" -C "$root/src" "acme.sh-${OC_ACME_VER}"
+    local hex
+    hex="$( (sha256sum "$root/fake.tar.gz" 2>/dev/null || shasum -a 256 "$root/fake.tar.gz") | awk '{print $1}')"
+    export ACME_FAKE_TGZ="$root/fake.tar.gz"
+    dl_fetch() { cp -f "$ACME_FAKE_TGZ" "$2"; }
+    local saved_home="$HOME" saved_sha="$OC_ACME_TARBALL_SHA256"
+    export HOME="$root/home"
+    OC_ACME_TARBALL_SHA256="$hex" run _cert_install_acme "admin@example.com"
+    local rc="$status" out="$output"
+    export HOME="$saved_home"
+    OC_ACME_TARBALL_SHA256="$saved_sha"
+    [ "$rc" -eq 0 ] || { echo "哈希正确却安装失败：$out"; return 1; }
+    [ -f "$root/home/installed-marker" ] || { echo "未执行校验通过的 acme.sh --install"; return 1; }
+    [ -x "$root/home/.acme.sh/acme.sh" ] || { echo "acme.sh 未安装到 ~/.acme.sh"; return 1; }
+    grep -q -- '--install' "$root/home/install-args" || { echo "--install 参数缺失：$(cat "$root/home/install-args")"; return 1; }
+    grep -qF -- "--home $root/home/.acme.sh" "$root/home/install-args" || { echo "--home 未指向 ~/.acme.sh"; return 1; }
+    grep -qF -- '--accountemail admin@example.com' "$root/home/install-args" || { echo "email 未传给 --install"; return 1; }
+}
+
+# ---------- OC-03 备份恢复权限位 ----------
+
+@test "backup_restore_rejects_setuid_and_sticky_members" {
+    local base="$BATS_TEST_TMPDIR/bk-setuid" evil="$BATS_TEST_TMPDIR/evil-setuid.tar.gz"
+    mkdir -p "$base/etc/oneclick"
+    printf 'x' > "$base/etc/oneclick/x"
+    chmod 4755 "$base/etc/oneclick/x" 2>/dev/null || skip "无法设置 setuid 位"
+    tar -czf "$evil" -C "$base" etc/oneclick
+    tar -tvzf "$evil" 2>/dev/null | awk '{ if (substr($0,1,1)=="-" && substr($0,4,1) ~ /[sS]/) f=1 } END { exit !f }' \
+        || skip "当前 tar 未保留 setuid 位（无法构造用例）"
+    export EVIL_TGZ="$evil" CONFIRM_FLAG="$BATS_TEST_TMPDIR/confirm-setuid.flag"
+    rm -f "$CONFIRM_FLAG"
+    oc_ask() { printf '%s' "$EVIL_TGZ"; }
+    oc_confirm() { : > "$CONFIRM_FLAG"; return 1; }
+    run _bk_restore
+    [ "$status" -ne 0 ] || { echo "setuid 备份被放行：$output"; return 1; }
+    [[ "$output" == *"setuid/setgid"* ]] || { echo "未明确报权限位拒绝：$output"; return 1; }
+    [ ! -e "$CONFIRM_FLAG" ] || { echo "校验失败前不应进入确认/解压"; return 1; }
+
+    # sticky 目录（drwxrwxrwt）
+    local base2="$BATS_TEST_TMPDIR/bk-sticky" evil2="$BATS_TEST_TMPDIR/evil-sticky.tar.gz"
+    mkdir -p "$base2/etc/oneclick/cache"
+    printf 'x' > "$base2/etc/oneclick/cache/f"
+    chmod 1777 "$base2/etc/oneclick/cache"
+    tar -czf "$evil2" -C "$base2" etc/oneclick
+    tar -tvzf "$evil2" 2>/dev/null | awk '{ if (substr($0,1,1)=="d" && substr($0,10,1) ~ /[tT]/) f=1 } END { exit !f }' \
+        || skip "当前 tar 未保留 sticky 位（无法构造用例）"
+    export EVIL_TGZ="$evil2"
+    rm -f "$CONFIRM_FLAG"
+    run _bk_restore
+    [ "$status" -ne 0 ] || { echo "sticky 目录备份被放行：$output"; return 1; }
+    [[ "$output" == *"setuid/setgid/sticky"* ]] || { echo "未明确报 sticky 拒绝：$output"; return 1; }
+    [ ! -e "$CONFIRM_FLAG" ] || { echo "sticky 校验失败前仍进入确认"; return 1; }
+}
+
+@test "backup_restore_accepts_normal_members_and_uses_safe_extract_flags" {
+    local base="$BATS_TEST_TMPDIR/bk-ok" good="$BATS_TEST_TMPDIR/good.tar.gz"
+    mkdir -p "$base/etc/oneclick"
+    printf '{"installed":[],"settings":{}}\n' > "$base/etc/oneclick/db.json"
+    chmod 600 "$base/etc/oneclick/db.json"
+    tar -czf "$good" -C "$base" etc/oneclick
+    export EVIL_TGZ="$good" CONFIRM_FLAG="$BATS_TEST_TMPDIR/confirm-good.flag"
+    rm -f "$CONFIRM_FLAG"
+    oc_ask() { printf '%s' "$EVIL_TGZ"; }
+    oc_confirm() { : > "$CONFIRM_FLAG"; return 1; }
+    run _bk_restore
+    [ "$status" -eq 0 ] || { echo "正常备份在校验阶段失败：$output"; return 1; }
+    [ -e "$CONFIRM_FLAG" ] || { echo "正常备份未进入确认（误拒）"; return 1; }
+    [[ "$output" != *"拒绝"* ]] || { echo "正常备份被误报拒绝：$output"; return 1; }
+    local body; body="$(declare -f _bk_restore)"
+    grep -qF -- '--no-same-owner --no-same-permissions' <<< "$body" || { echo "解压缺安全参数"; return 1; }
+    grep -qF -- '_bk_restore_fix_perms' <<< "$body" || { echo "恢复后未收紧权限"; return 1; }
+}
+
+@test "backup_restore_fix_perms_restores_strict_modes" {
+    local mode_of
+    mode_of() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
+    mkdir -p "$OC_ROOT/certs/example.com" "$OC_SUB_DIR"
+    printf '{}\n' > "$OC_DB"
+    printf 'KEY\n' > "$OC_ROOT/certs/example.com/key.pem"
+    printf 'CRT\n' > "$OC_ROOT/certs/example.com/cert.pem"
+    printf 'SECRET\n' > "$OC_ROOT/certs/example.com/reality.json"
+    chmod 755 "$OC_ROOT" "$OC_ROOT/certs" "$OC_ROOT/certs/example.com" "$OC_SUB_DIR"
+    chmod 644 "$OC_DB" "$OC_ROOT/certs/example.com/key.pem" "$OC_ROOT/certs/example.com/reality.json"
+    chmod 600 "$OC_ROOT/certs/example.com/cert.pem"
+    _bk_restore_fix_perms
+    [ "$(mode_of "$OC_ROOT")" = "700" ] || { echo "OC_ROOT 权限：$(mode_of "$OC_ROOT")"; return 1; }
+    [ "$(mode_of "$OC_DB")" = "600" ] || { echo "db.json 权限：$(mode_of "$OC_DB")"; return 1; }
+    [ "$(mode_of "$OC_ROOT/certs")" = "700" ] || { echo "certs 权限：$(mode_of "$OC_ROOT/certs")"; return 1; }
+    [ "$(mode_of "$OC_ROOT/certs/example.com")" = "700" ] || { echo "证书目录权限：$(mode_of "$OC_ROOT/certs/example.com")"; return 1; }
+    [ "$(mode_of "$OC_ROOT/certs/example.com/key.pem")" = "600" ] || { echo "key.pem 权限：$(mode_of "$OC_ROOT/certs/example.com/key.pem")"; return 1; }
+    [ "$(mode_of "$OC_ROOT/certs/example.com/cert.pem")" = "644" ] || { echo "cert.pem 权限：$(mode_of "$OC_ROOT/certs/example.com/cert.pem")"; return 1; }
+    [ "$(mode_of "$OC_ROOT/certs/example.com/reality.json")" = "600" ] || { echo "reality.json 权限：$(mode_of "$OC_ROOT/certs/example.com/reality.json")"; return 1; }
+}
+
+# ---------- OC-22 oc_wait_active / LimitNOFILE ----------
+
+@test "oc_wait_active_polls_instead_of_fixed_sleep" {
+    local slog="$BATS_TEST_TMPDIR/sleep.log" n=0
+    : > "$slog"
+    sleep() { printf '%s\n' "$*" >> "$slog"; }
+    svc_is_active() { n=$((n + 1)); (( n >= 3 )); }
+    oc_wait_active demo
+    [ $? -eq 0 ] || { echo "第 3 次轮询已 active，应返回 0"; return 1; }
+    [ "$n" -eq 3 ] || { echo "轮询次数 $n（应 3）"; return 1; }
+    [ "$(wc -l < "$slog" | tr -d ' ')" -eq 2 ] || { echo "等待次数不对：$(cat "$slog")"; return 1; }
+    [ "$(sort -u "$slog")" = "0.1" ] || { echo "轮询间隔应为 0.1s：$(sort -u "$slog")"; return 1; }
+
+    # 已经 active：立即返回，不 sleep
+    : > "$slog"; n=0
+    svc_is_active() { n=$((n + 1)); return 0; }
+    oc_wait_active demo
+    [ "$n" -eq 1 ] && [ ! -s "$slog" ] || { echo "已 active 仍 sleep"; return 1; }
+
+    # 始终不 active：tries 次后失败
+    : > "$slog"
+    svc_is_active() { return 1; }
+    run oc_wait_active demo 4
+    [ "$status" -ne 0 ] || { echo "始终不 active 却返回成功"; return 1; }
+    [ "$(wc -l < "$slog" | tr -d ' ')" -eq 4 ] || { echo "默认重试次数未用满：$(wc -l < "$slog")"; return 1; }
+
+    # sleep 不认小数时退回 1 秒
+    : > "$slog"
+    sleep() { printf '%s\n' "$*" >> "$slog"; [[ "$1" != "0.1" ]]; }
+    run oc_wait_active demo 2
+    [ "$status" -ne 0 ]
+    [ "$(grep -c '^1$' "$slog")" -eq 2 ] || { echo "小数 sleep 失败未退回 1s：$(cat "$slog")"; return 1; }
+}
+
+@test "svc_create_limit_nofile_raised_and_overridable" {
+    local body; body="$(declare -f svc_create)"
+    [[ "$body" == *'LimitNOFILE=1048576'* ]] || { echo "默认 LimitNOFILE 未提到 1048576"; return 1; }
+    [[ "$body" != *'LimitNOFILE=32767'* ]] || { echo "仍是旧的 32767"; return 1; }
+    local dir="$BATS_TEST_TMPDIR/units-nofile"
+    mkdir -p "$dir"
+    export OC_UNIT_DIR="$dir"
+    os_service_reload() { :; }
+    run svc_create demo "/bin/true" "Demo"
+    grep -qx 'LimitNOFILE=1048576' "$dir/demo.service" || { echo "unit 缺新默认值"; return 1; }
+    run svc_create demo2 "/bin/true" "Demo2" "LimitNOFILE=65535"
+    [ "$(grep -c '^LimitNOFILE=' "$dir/demo2.service")" -eq 1 ] || { echo "覆盖时出现多行 LimitNOFILE"; return 1; }
+    grep -qx 'LimitNOFILE=65535' "$dir/demo2.service" || { echo "调用方覆盖值未生效"; return 1; }
+}
+
+# ---------- OC-11 proto_common 第一阶段 ----------
+
+@test "proto_common_migrated_across_all_six_protocols" {
+    local src="${BATS_TEST_DIRNAME}/../src/proto" k
+    for k in anytls hysteria2 snell ss_rust vless_reality mieru; do
+        grep -q 'proto_uninstall_std' "$src/$k.sh" || { echo "$k 未迁移 uninstall"; return 1; }
+        grep -q 'proto_status_std' "$src/$k.sh" || { echo "$k 未迁移 status"; return 1; }
+        grep -q 'oc_service_cycle' "$src/$k.sh" || { echo "$k 未迁移服务周期"; return 1; }
+        grep -q 'oc_port_negotiate' "$src/$k.sh" || { echo "$k 未迁移端口协商"; return 1; }
+    done
+    # 安装/重生成路径不再有固定 sleep 1（mieru 启动脚本 heredoc 里的运行期轮询除外）
+    for k in anytls hysteria2 snell ss_rust vless_reality; do
+        ! grep -q 'sleep 1' "$src/$k.sh" || { echo "$k.sh 仍有固定 sleep 1"; return 1; }
+    done
+    [ "$(grep -c 'sleep 1' "$src/mieru.sh")" -eq 3 ] || { echo "mieru.sh 的 sleep 1 应只剩启动脚本/等待循环里的 3 处"; return 1; }
+}
+
+@test "proto_status_std_covers_four_states_and_running_hook" {
+    write_db '{"installed":["snell"],"settings":{},"snell":{"port":"6160"}}'
+    svc_status() { printf '%s' "$ST"; }
+    systemctl() { printf '4242\n'; }
+    ST=active run proto_status_std snell
+    [ "$output" = "运行中 pid=4242 port=6160" ] || { echo "active 输出不对：$output"; return 1; }
+    ST=failed run proto_status_std snell
+    [ "$output" = "已停止（failed）" ] || { echo "failed 输出不对：$output"; return 1; }
+    ST=not-found run proto_status_std snell
+    [ "$output" = "已停止（unit 缺失）" ] || { echo "not-found 输出不对：$output"; return 1; }
+    ST=inactive run proto_status_std snell
+    [ "$output" = "已停止" ] || { echo "inactive 输出不对：$output"; return 1; }
+
+    # 库里没记录但 unit 还在：给出真实状态而不是"未安装"
+    write_db '{"installed":[],"settings":{}}'
+    ST=active run proto_status_std snell
+    [ "$output" = "运行中 pid=4242 port=-" ] || { echo "残留服务状态不对：$output"; return 1; }
+    ST=not-found run proto_status_std snell
+    [ "$output" = "未安装" ] || { echo "未安装状态不对：$output"; return 1; }
+
+    # mieru 的 running 钩子：守护进程在但代理 IDLE
+    write_db '{"installed":["mieru"],"settings":{},"mieru":{"port":"2090"}}'
+    ST=active
+    proxy_idle() { return 1; }
+    proxy_up() { return 0; }
+    run proto_status_std mieru proxy_idle
+    [ "$output" = "已停止（守护进程在但代理未启动）pid=4242 port=2090" ] || { echo "mieru IDLE 输出不对：$output"; return 1; }
+    run proto_status_std mieru proxy_up
+    [ "$output" = "运行中 pid=4242 port=2090" ] || { echo "mieru RUNNING 输出不对：$output"; return 1; }
+}
+
+@test "proto_uninstall_std_removes_units_dir_bin_and_db" {
+    write_db '{"installed":["snell"],"settings":{},"snell":{"port":"6160","psk":"x"}}'
+    local log="$BATS_TEST_TMPDIR/uninstall.log"; : > "$log"
+    export UNLOG="$log"
+    oc_require_root() { return 0; }
+    oc_confirm() { echo "confirm $1" >> "$UNLOG"; return 0; }
+    svc_remove() { echo "remove $1" >> "$UNLOG"; }
+    svc_bin_referenced() { return 1; }
+    cert_unregister_user() { echo "cert-unreg $1" >> "$UNLOG"; }
+    pre_hook() { echo "pre" >> "$UNLOG"; }
+    mkdir -p "$OC_ROOT/snell"
+    printf x > "$OC_ROOT/snell/conf"
+    local bin="$OC_ROOT/snell-server"; printf bin > "$bin"
+    run proto_uninstall_std snell "Snell v6" \
+        --extra-unit oneclick-snell-extra --pre-rm pre_hook \
+        --bins "$bin" --bin-prompt "del bin?" --cert-unregister --done "Snell v6 已卸载"
+    [ "$status" -eq 0 ] || { echo "卸载失败：$output"; return 1; }
+    [ "$(cat "$log")" = $'confirm 确认卸载 Snell v6（停止服务并删除配置）？\nremove oneclick-snell-extra\nremove oneclick-snell\npre\nconfirm del bin?\ncert-unreg oneclick-snell' ] || {
+        echo "执行顺序/钩子不对：$(cat "$log")"; return 1; }
+    [ ! -e "$OC_ROOT/snell" ] || { echo "配置目录未删"; return 1; }
+    [ ! -e "$bin" ] || { echo "二进制未删"; return 1; }
+    db_has snell && { echo "db 未清理"; return 1; }
+    db_is_installed snell && { echo "installed 未清理"; return 1; }
+    [[ "$output" == *"Snell v6 已卸载"* ]] || { echo "缺完成提示：$output"; return 1; }
+}
+
+@test "proto_uninstall_std_keeps_bin_when_referenced_and_honors_cancel" {
+    write_db '{"installed":["mieru"],"settings":{},"mieru":{"port":"2090","password":"x"}}'
+    local log="$BATS_TEST_TMPDIR/uninstall2.log"; : > "$log"
+    export UNLOG="$log"
+    oc_require_root() { return 0; }
+    svc_remove() { echo "remove $1" >> "$UNLOG"; }
+    svc_bin_referenced() { return 0; }
+    mkdir -p "$OC_ROOT/mieru"
+    local bin="$OC_ROOT/mita"; printf bin > "$bin"
+    # 无 --bin-prompt：默认自动删，但被其它 unit 引用时保留
+    OC_YES=1 run proto_uninstall_std mieru Mieru --bins "$bin" --bin-warn "被引用，保留"
+    [ "$status" -eq 0 ] || { echo "卸载失败：$output"; return 1; }
+    [ -f "$bin" ] || { echo "被引用的二进制仍被删"; return 1; }
+    [[ "$output" == *"被引用，保留"* ]] || { echo "缺保留提示：$output"; return 1; }
+    db_has mieru && { echo "db 未清理"; return 1; }
+
+    # 取消（oc_confirm 默认 n 返回 1）：什么都不动
+    write_db '{"installed":["mieru"],"settings":{},"mieru":{"port":"2090","password":"x"}}'
+    mkdir -p "$OC_ROOT/mieru"
+    oc_confirm() { return 1; }
+    : > "$log"
+    run proto_uninstall_std mieru Mieru --bins "$bin"
+    [ "$status" -eq 0 ] || { echo "取消应正常返回"; return 1; }
+    [ ! -s "$log" ] || { echo "取消后仍执行了动作：$(cat "$log")"; return 1; }
+    [ -d "$OC_ROOT/mieru" ] && db_has mieru || { echo "取消后状态被改动"; return 1; }
+
+    # 库/unit 都不存在：提示未安装并返回 0
+    write_db '{"installed":[],"settings":{}}'
+    svc_status() { printf 'not-found'; }
+    run proto_uninstall_std mieru Mieru
+    [ "$status" -eq 0 ] && [[ "$output" == *"未安装"* ]] || { echo "未安装提示不对：$output"; return 1; }
+}
+
+@test "oc_port_negotiate_normalizes_validates_and_checks_occupancy" {
+    write_db '{"installed":[],"settings":{}}'
+    net_port_random() { printf '34567'; }
+    oc_ask() { printf '%s' "$ASK_REPLY"; }
+    net_port_in_use() { return 1; }
+    ASK_REPLY=08080 run oc_port_negotiate demo tcp --prompt "port"
+    [ "$status" -eq 0 ] && [ "$output" = "8080" ] || { echo "前导零未规范化：$output"; return 1; }
+    ASK_REPLY=0 run oc_port_negotiate demo tcp --prompt "port"
+    [ "$status" -ne 0 ] || { echo "0 端口被接受"; return 1; }
+    ASK_REPLY=abc run oc_port_negotiate demo tcp --prompt "port"
+    [ "$status" -ne 0 ] || { echo "非数字端口被接受"; return 1; }
+    # 双协议：tcp 空闲、udp 占用 → 拒绝并说明 udp
+    net_port_in_use() { [[ "$2" == "udp" ]]; }
+    ASK_REPLY=8080 run oc_port_negotiate demo tcp,udp --prompt "port"
+    [ "$status" -ne 0 ] || { echo "udp 占用未拒绝"; return 1; }
+    [[ "$output" == *"8080/udp"* ]] || { echo "未指明 udp 占用：$output"; return 1; }
+    # --prefer：--yes 时新装直接用推荐端口；有旧端口时沿用旧端口
+    net_port_in_use() { return 1; }
+    OC_YES=1 run oc_port_negotiate demo2 tcp --prefer 443 --prompt "443?"
+    [ "$status" -eq 0 ] && [ "$output" = "443" ] || { echo "prefer/--yes 未生效：$output"; return 1; }
+    write_db '{"installed":[],"settings":{},"snell":{"port":"8080"}}'
+    local ilog="$BATS_TEST_TMPDIR/inuse.log"; : > "$ilog"
+    net_port_in_use() { printf 'hit\n' >> "$ilog"; return 0; }
+    ASK_REPLY=8080 run oc_port_negotiate snell tcp --prompt "port"
+    [ "$status" -eq 0 ] && [ "$output" = "8080" ] || { echo "沿用旧端口失败：$output"; return 1; }
+    [ ! -s "$ilog" ] || { echo "端口等于旧端口时仍查了占用"; return 1; }
+    # --port 指定且被占用：报错（含候选）并返回非零
+    net_port_pick() { printf '9091'; }
+    OC_ARG_PORT=9090 run oc_port_negotiate snell tcp --prompt "port"
+    [ "$status" -ne 0 ] || { echo "--port 占用未拒绝"; return 1; }
+    [[ "$output" == *"9091"* ]] || { echo "未给候选端口：$output"; return 1; }
+}
+
+@test "oc_service_cycle_orders_start_and_restart_variants" {
+    local log="$BATS_TEST_TMPDIR/cycle.log"; : > "$log"
+    export CYCLE_LOG="$log"
+    svc_enable() { echo "enable $1" >> "$CYCLE_LOG"; }
+    svc_stop() { echo "stop $1" >> "$CYCLE_LOG"; }
+    svc_start() { echo "start $1" >> "$CYCLE_LOG"; }
+    svc_restart() { echo "restart $1" >> "$CYCLE_LOG"; }
+    svc_reset_failed() { echo "reset $1" >> "$CYCLE_LOG"; }
+    svc_is_active() { echo "active $1" >> "$CYCLE_LOG"; return 0; }
+    oc_service_cycle demo start
+    [ "$(cat "$log")" = $'enable demo\nstop demo\nstart demo\nactive demo' ] || { echo "install 顺序不对：$(cat "$log")"; return 1; }
+    : > "$log"
+    oc_service_cycle demo start --reset-failed
+    [ "$(cat "$log")" = $'enable demo\nstop demo\nreset demo\nstart demo\nactive demo' ] || { echo "install+reset 顺序不对：$(cat "$log")"; return 1; }
+    : > "$log"
+    oc_service_cycle demo restart --reset-failed
+    [ "$(cat "$log")" = $'enable demo\nreset demo\nrestart demo\nactive demo' ] || { echo "regen 顺序不对：$(cat "$log")"; return 1; }
+    # 判活失败时返回非零（调用方据此报错/回滚）
+    : > "$log"
+    svc_is_active() { return 1; }
+    sleep() { :; }
+    run oc_service_cycle demo restart
+    [ "$status" -ne 0 ] || { echo "判活失败却返回成功"; return 1; }
 }

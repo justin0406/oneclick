@@ -3,6 +3,8 @@
 #
 # 产物写入策略：先拼到同目录临时文件，四项检查全部通过后才 mv 覆盖
 # dist/oneclick.sh。任何一步失败都保留上一版产物，不会留下半截脚本。
+# 同时生成 dist/oneclick.sh.sha256（`<sha256>  oneclick.sh`，sha256sum -c 兼容），
+# 让自更新能从 <OC_UPDATE_URL>.sha256 取到严格的 SHA256 比对值（OC-04）。
 #
 # 选项：
 #   --strict    未安装 shellcheck 时视为失败（CI 用；本地缺工具时默认跳过）
@@ -19,6 +21,7 @@ done
 
 SRC="src"
 OUT="dist/oneclick.sh"
+OUT_SHA="dist/oneclick.sh.sha256"
 TMP_OUT=""
 
 FILES=(
@@ -32,6 +35,7 @@ FILES=(
     lib/svc.sh
     lib/share.sh
     lib/upgrade.sh
+    lib/proto_common.sh
     proto/vless_reality.sh
     proto/hysteria2.sh
     proto/snell.sh
@@ -53,7 +57,11 @@ done
 mkdir -p dist
 # 拼到临时文件，检查全过再原子替换；中途 exit 不会破坏 dist/oneclick.sh
 TMP_OUT="$(mktemp "dist/.oneclick.build.XXXXXX")" || { echo "✗ 无法创建临时文件"; exit 1; }
-cleanup_tmp() { [[ -n "$TMP_OUT" && -f "$TMP_OUT" ]] && rm -f -- "$TMP_OUT"; }
+TMP_SHA=""
+cleanup_tmp() {
+    [[ -n "$TMP_OUT" && -f "$TMP_OUT" ]] && rm -f -- "$TMP_OUT"
+    [[ -n "$TMP_SHA" && -f "$TMP_SHA" ]] && rm -f -- "$TMP_SHA"
+}
 trap cleanup_tmp EXIT INT TERM
 
 for f in "${FILES[@]}"; do
@@ -167,3 +175,12 @@ chmod 755 "$OUT"
 echo "✓ $OUT"
 echo "  行数: $lines  字节: $size"
 echo "  sha256: $sha"
+# 校验文件与产物一起原子替换：sha 就是刚写进 $OUT 的内容哈希，文件名相对 dist/ 目录
+TMP_SHA="$(mktemp "dist/.oneclick.sha.XXXXXX")" || { echo "✗ 无法创建校验文件临时文件"; exit 1; }
+if ! printf '%s  oneclick.sh\n' "$sha" > "$TMP_SHA" || ! mv -f -- "$TMP_SHA" "$OUT_SHA"; then
+    echo "✗ 写入 $OUT_SHA 失败"
+    exit 1
+fi
+TMP_SHA=""
+chmod 644 "$OUT_SHA"
+echo "✓ $OUT_SHA"

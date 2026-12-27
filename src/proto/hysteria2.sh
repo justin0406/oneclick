@@ -59,14 +59,8 @@ ocp_hy2_pw_ok() {
 ocp_hy2_creds_ok() {
     local pw="${1:-}" obfs_pw
     obfs_pw="$(db_get hysteria2 obfs_password "")"
-    ocp_hy2_pw_ok "$pw" || {
-        oc_err "Hysteria2 密码含非法字符（只允许 A-Z a-z 0-9 . _ ~），已跳过该节点；请用「换凭据」重设"
-        return 1
-    }
-    [[ -z "$obfs_pw" ]] || ocp_hy2_pw_ok "$obfs_pw" || {
-        oc_err "Hysteria2 混淆密码含非法字符（只允许 A-Z a-z 0-9 . _ ~），已跳过该节点；请重新安装"
-        return 1
-    }
+    oc_cred_ok hysteria2 password "$pw" || return 1
+    [[ -z "$obfs_pw" ]] || oc_cred_ok hysteria2 obfs_password "$obfs_pw" || return 1
     return 0
 }
 
@@ -203,6 +197,8 @@ ocp_hy2_ip() {
         printf '%s' "$OC_IP_OVERRIDE"
         return 0
     fi
+    # share 层已解析过地址列表且结果为空：这里不再各自重新探测（OC-07）
+    [[ "${OC_IPS_RESOLVED:-0}" == "1" ]] && return 0
     ip="$(db_setting ip)"
     if [[ -z "$ip" ]]; then
         ip="$(net_primary_ip)"
@@ -244,8 +240,8 @@ proto_hysteria2_meta() {
 }
 
 proto_hysteria2_install() {
-    local unit port defport mode sni_hint crt_file key_file sni pw obfs obfs_pw
-    local hop pubip tmpbin arch oldport
+    local unit port mode sni_hint crt_file key_file sni pw obfs obfs_pw
+    local hop pubip tmpbin arch
 
     oc_require_root
     [[ -n "${OC_ARCH:-}" ]] || os_detect
@@ -262,18 +258,9 @@ proto_hysteria2_install() {
         fi
     fi
 
-    # 2. 端口（UDP，先判占用再下载，避免白下几十 MB）
-    defport="$(ocp_hy2_default_port)"
-    port="${OC_ARG_PORT:-}"
-    if [[ -z "$port" ]]; then
-        port="$(oc_ask "Hysteria2 监听端口（UDP）" "$defport")"
-    fi
-    ocp_hy2_port_ok "$port" || oc_die "端口无效：${port:-空}（需 1-65535）"
-    port=$((10#$port))
-    # 重装且端口等于旧端口时跳过占用检查：那是我们自己的监听，稍后会 stop。
-    oldport="$(db_get hysteria2 port "")"
-    if [[ "$port" != "$oldport" ]] && net_port_in_use "$port" udp; then
-        oc_die "UDP 端口 ${port} 已被占用；建议改用空闲端口：$(net_port_pick "$defport" udp)"
+    # 2. 端口（UDP，先判占用再下载，避免白下几十 MB）：统一走 oc_port_negotiate
+    if ! port="$(oc_port_negotiate hysteria2 udp --prompt "Hysteria2 监听端口（UDP）")"; then
+        oc_die "Hysteria2 端口协商失败，安装已中止"
     fi
 
     # 3. 依赖与二进制
@@ -372,15 +359,10 @@ proto_hysteria2_install() {
         oc_die "写入配置失败：$(ocp_hy2_cfg)"
     oc_ok "配置已写入：$(ocp_hy2_cfg)"
 
-    # 7. 服务
+    # 7. 服务（enable → stop → start → 轮询判活）
     unit="$(oc_unit_name hysteria2)"
     ocp_hy2_write_unit
-    svc_enable "$unit"
-    # 重装必须先 stop，否则 svc_start 空操作、继续跑旧配置
-    svc_stop "$unit"
-    svc_start "$unit"
-    sleep 1
-    if ! svc_is_active "$unit"; then
+    if ! oc_service_cycle "$unit" start; then
         oc_err "Hysteria2 启动失败，最近日志："
         svc_logs "$unit" 30 >&2
         oc_die "服务未能启动；请检查证书路径、UDP ${port} 是否被占用后重试"
@@ -393,17 +375,11 @@ proto_hysteria2_install() {
 
     [[ -n "$hop" ]] && oc_ok "端口跳跃已启用：UDP ${hop}（转发规则由 hysteria 管理）"
 
-    # 9. 落库
-    db_set hysteria2 port "$port"
-    db_set hysteria2 password "$pw"
-    db_set hysteria2 sni "$sni"
-    db_set hysteria2 tls_mode "$mode"
-    db_set hysteria2 tls_cert "$crt_file"
-    db_set hysteria2 tls_key "$key_file"
-    db_set hysteria2 obfs "$obfs"
-    db_set hysteria2 obfs_password "$obfs_pw"
-    db_set hysteria2 hop "$hop"
-    db_set hysteria2 created "$(os_now)"
+    # 9. 落库（一次批量写）
+    db_set_many hysteria2 \
+        port "$port" password "$pw" sni "$sni" tls_mode "$mode" \
+        tls_cert "$crt_file" tls_key "$key_file" \
+        obfs "$obfs" obfs_password "$obfs_pw" hop "$hop" created "$(os_now)"
     db_mark_installed hysteria2
     pubip="$(net_primary_ip)"
     [[ -n "$pubip" ]] && db_setting ip "$pubip"
@@ -437,40 +413,14 @@ proto_hysteria2_install() {
 }
 
 proto_hysteria2_uninstall() {
-    local unit dir
-    oc_require_root
-    unit="$(oc_unit_name hysteria2)"
-    # 状态库没了但 unit 还在（恢复备份/手工删库）也允许卸载，否则残留服务永远清不掉
-    if ! db_has hysteria2 && [[ "$(svc_status "$unit")" == "not-found" ]]; then
-        oc_warn "Hysteria2 未安装"
-        return 0
-    fi
-    # 默认 n（回车取消）。OC_YES=1 必须跳过询问：oc_confirm 在 def=n 下会返回"否"，
-    # 不跳过的话无人值守卸载会被自己的确认框拒掉。
-    if [[ "${OC_YES:-0}" != "1" ]]; then
-        oc_confirm "确认卸载 Hysteria2（停止服务并删除配置）？" n || {
-            oc_info "已取消"
-            return 0
-        }
-    fi
-    svc_remove "$unit"
-    # 端口跳跃的转发规则本应由 hysteria 退出时自清，实测 stop 后仍会残留
-    # （常见于 IPv6 表），这里按表名兜底清理，避免规则越积越多。
-    ocp_hy2_clean_hop_rules
-    dir="$(ocp_hy2_dir)"
-    if [[ -n "$dir" && "$dir" == "${OC_ROOT}/"* && -d "$dir" ]]; then
-        rm -rf -- "$dir"
-    fi
-    if svc_bin_referenced "${OC_BIN_DIR}/hysteria"; then
-        oc_warn "检测到其他 systemd 服务仍在引用 ${OC_BIN_DIR}/hysteria，保留不删"
-    elif oc_confirm "同时删除二进制 ${OC_BIN_DIR}/hysteria？" n; then
-        rm -f -- "${OC_BIN_DIR}/hysteria"
-    fi
-    # 注销证书使用登记：卸载后不该再被 reloadcmd 重启
-    cert_unregister_user "$unit" 2>/dev/null || true
-    db_unmark_installed hysteria2
-    db_del hysteria2
-    oc_ok "Hysteria2 已卸载（证书保留在 ${OC_CERT_DIR}，可复用）"
+    # 公共卸载骨架 + 清 nft 端口跳跃规则（stop 后实测 IPv6 表仍残留）+ 注销证书登记
+    proto_uninstall_std hysteria2 Hysteria2 \
+        --pre-rm ocp_hy2_clean_hop_rules \
+        --bins "${OC_BIN_DIR}/hysteria" \
+        --bin-prompt "同时删除二进制 ${OC_BIN_DIR}/hysteria？" \
+        --bin-warn "检测到其他 systemd 服务仍在引用 ${OC_BIN_DIR}/hysteria，保留不删" \
+        --cert-unregister \
+        --done "Hysteria2 已卸载（证书保留在 ${OC_CERT_DIR}，可复用）"
 }
 
 # 升级 hysteria 内核。hysteria 没有配置自检命令，唯一的不兼容信号就是
@@ -507,8 +457,7 @@ proto_hysteria2_upgrade() {
     digest="$(dl_asset_digest apernet/hysteria "$tag" "$asset")"
     if [[ -n "$digest" ]]; then
         dl_verify_fetch "https://github.com/apernet/hysteria/releases/download/$tag/$asset" \
-            "$tmp/hysteria" none "$asset" || { rm -rf "$tmp"; return 1; }
-        dl_verify_sha "$tmp/hysteria" "$digest" || { rm -rf "$tmp"; return 1; }
+            "$tmp/hysteria" none "$asset" "" "$digest" || { rm -rf "$tmp"; return 1; }
     else
         dl_verify_fetch "https://github.com/apernet/hysteria/releases/download/$tag/$asset" \
             "$tmp/hysteria" hashlist "$asset" || { rm -rf "$tmp"; return 1; }
@@ -535,26 +484,7 @@ proto_hysteria2_upgrade() {
 }
 
 proto_hysteria2_status() {
-    local unit port pid st
-    unit="$(oc_unit_name hysteria2)"
-    # 状态库没了但 unit 还在（恢复备份/手工删库）时也要给出真实状态，
-    # 否则残留服务在菜单里永远显示"未安装"、永远清不掉。
-    if ! db_has hysteria2 && [[ "$(svc_status "$unit")" == "not-found" ]]; then
-        printf '未安装\n'
-        return 0
-    fi
-    port="$(db_get hysteria2 port '-')"
-    st="$(svc_status "$unit")"
-    if [[ "$st" == "active" ]]; then
-        pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
-        printf '运行中 pid=%s port=%s\n' "${pid:-0}" "$port"
-    elif [[ "$st" == "failed" ]]; then
-        printf '已停止（failed）\n'
-    elif [[ "$st" == "not-found" ]]; then
-        printf '已停止（unit 缺失）\n'
-    else
-        printf '已停止\n'
-    fi
+    proto_status_std hysteria2
 }
 
 proto_hysteria2_link() {
@@ -605,13 +535,13 @@ proto_hysteria2_regen() {
     [[ -n "$pw" ]] || { oc_err "数据库中的密码为空，请重新安装"; return 1; }
     # 密码来自菜单「换凭据」的手输值，会被裸插进 URI / Clash YAML / Surge 行 / Loon 行，
     # 非法字符直接产出坏节点；这里拒绝（不改写），让菜单回滚到原凭据。
-    ocp_hy2_pw_ok "$pw" || {
-        oc_err "密码含非法字符（只允许 A-Z a-z 0-9 . _ ~ -），会破坏订阅与节点输出，请用「换凭据」重设"
+    oc_cred_ok hysteria2 password "$pw" || {
+        oc_err "密码不合法，会破坏订阅与节点输出，请用「换凭据」重设"
         return 1
     }
     if [[ -n "$obfs_pw" ]]; then
-        ocp_hy2_pw_ok "$obfs_pw" || {
-            oc_err "混淆密码含非法字符（只允许 A-Z a-z 0-9 . _ ~ -），会破坏订阅与节点输出，请重新安装"
+        oc_cred_ok hysteria2 obfs_password "$obfs_pw" || {
+            oc_err "混淆密码不合法，会破坏订阅与节点输出，请重新安装"
             return 1
         }
     fi
@@ -641,10 +571,7 @@ proto_hysteria2_regen() {
     }
     ocp_hy2_write_unit
     unit="$(oc_unit_name hysteria2)"
-    svc_enable "$unit"
-    svc_restart "$unit"
-    sleep 1
-    if ! svc_is_active "$unit"; then
+    if ! oc_service_cycle "$unit" restart; then
         oc_err "重启后服务未运行，最近日志："
         svc_logs "$unit" 30 >&2
         return 1
@@ -720,6 +647,7 @@ proto_hysteria2_singbox() {
     pw="$(db_get hysteria2 password "")"
     port="$(db_get hysteria2 port "")"
     [[ -n "$pw" && -n "$port" ]] || return 1
+    ocp_hy2_creds_ok "$pw" || return 1
     sni="$(db_get hysteria2 sni bing.com)"
     obfs="$(db_get hysteria2 obfs off)"
     obfs_pw="$(db_get hysteria2 obfs_password "")"
