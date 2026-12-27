@@ -31,57 +31,11 @@ ocp_vless_reality_keys() {
     printf '%s\n%s\n' "$priv" "$pub"
 }
 
-# 端口协商：OC_ARG_PORT > 交互（默认随机高位端口）；占用时提示换端口。
+# 端口协商：统一走 oc_port_negotiate（OC-11）。
+# 契约顺序：OC_ARG_PORT -> 已装端口（重装沿用）-> 交互（Y=443，N=随机高位）
 ocp_vless_reality_port() {
-    local port="${OC_ARG_PORT:-}" alt def old
-    # 契约顺序：OC_ARG_PORT -> 已装端口 -> 交互（Y=443，N=随机高位）
-    def="$(proto_vless_reality_meta | sed -n 's/^port=//p')"
-    # 重装且端口等于旧端口时跳过占用检查：那是我们自己的监听，稍后会 stop。
-    old="$(db_get vless_reality port "")"
-    if [[ -z "$port" ]]; then
-        if [[ -n "$def" ]]; then
-            port="$def"
-        elif [[ "$OC_YES" == "1" ]]; then
-            port=443
-        elif oc_confirm "VLESS-Reality 使用 443 端口（伪装最优，推荐）？选 N 则用随机高位端口" y; then
-            port=443
-        else
-            port="$(net_port_random)"
-            # 本函数的返回值就是端口（通过 stdout 传出），提示必须走 stderr，
-            # 否则会拼进返回值，校验时被判成"端口必须是数字"，安装直接静默结束。
-            oc_info "已选随机高位端口：$port" >&2
-        fi
-    fi
-    port="$(printf '%s' "$port" | tr -d '[:space:]')"
-    if [[ -z "$port" ]]; then
-        oc_err "没有找到可用端口（可指定 --port N）"
-        return 1
-    fi
-    # 唯一权威校验器：与其他协议共用 _net_port_num（含位数上限与前导零处理），
-    # 并用它返回的规范化值（--port 08080 入库为 8080）继续后续判断与落库。
-    local norm
-    norm="$(_net_port_num "$port")" || { oc_err "端口不合法（需 1-65535）：$port"; return 1; }
-    port="$norm"
-    if [[ "$port" != "$old" ]] && net_port_in_use "$port" tcp; then
-        if [[ -n "$OC_ARG_PORT" ]]; then
-            alt="$(net_port_pick "$port" tcp)"
-            oc_err "端口 $port 已被占用（--port 指定）；可换空闲端口，例如 --port ${alt:-$def}"
-            return 1
-        fi
-        oc_warn "端口 $port 已被占用；VLESS-Reality 需要一个独占端口"
-        alt="$(net_port_random)"
-        if [[ -z "$alt" ]]; then
-            oc_err "找不到可用端口，已取消安装"
-            return 1
-        fi
-        if ! oc_confirm "改用随机高位端口 $alt ？" y; then
-            oc_err "已取消安装"
-            return 1
-        fi
-        port="$alt"
-        oc_info "改用端口：$port" >&2
-    fi
-    printf '%s' "$port"
+    oc_port_negotiate vless_reality tcp --prefer 443 \
+        --prompt "VLESS-Reality 使用 443 端口（伪装最优，推荐）？选 N 则用随机高位端口"
 }
 
 # 询问 dest / SNI，结果写入全局 VLR_SNI、VLR_DEST（dest 缺省补 :443）。
@@ -228,6 +182,8 @@ ocp_vless_reality_ip() {
         printf '%s' "$OC_IP_OVERRIDE"
         return 0
     fi
+    # share 层已解析过地址列表且结果为空：这里不再各自重新探测（OC-07）
+    [[ "${OC_IPS_RESOLVED:-0}" == "1" ]] && return 0
     ip="$(db_get settings ip "")"
     [[ -z "$ip" ]] && ip="$(net_primary_ip)"
     printf '%s' "$ip"
@@ -241,6 +197,11 @@ ocp_vless_reality_host() {
     [[ -z "$ip" ]] && return 1
     [[ "$ip" == *:* ]] && ip="[${ip}]"
     printf '%s' "$ip"
+}
+
+# 渲染/重生成前统一校验 UUID（OC-05）：必须是标准 8-4-4-4-12 十六进制
+ocp_vless_reality_creds_ok() {
+    oc_cred_ok vless_reality uuid "$(db_get vless_reality uuid "")"
 }
 
 # 传输方式：tcp（TCP + xtls-rprx-vision，默认）或 xhttp（Xray ≥24.10.31）。
@@ -297,6 +258,7 @@ proto_vless_reality_install() {
     local key="vless_reality"
     local dir unit bin cfg port uuid sid sni dest priv pub ip transport path
     local ver="" asset tmp kp
+    local -a kv=()
 
     oc_require_root
     os_detect
@@ -388,11 +350,8 @@ proto_vless_reality_install() {
     pub="$(printf '%s\n' "$kp" | sed -n '2p')"
     [[ -n "$priv" && -n "$pub" ]] || oc_die "REALITY 密钥为空"
 
-    # 私钥第一时间落库，避免安装中断后私钥只剩内存/半截文件
-    db_set "$key" private_key "$priv"
-    db_set "$key" public_key "$pub"
-    db_set "$key" uuid "$uuid"
-    db_set "$key" short_id "$sid"
+    # 私钥第一时间落库（一次批量写），避免安装中断后私钥只剩内存/半截文件
+    db_set_many "$key" private_key "$priv" public_key "$pub" uuid "$uuid" short_id "$sid"
 
     dir="$(oc_proto_dir "$key")"
     if ! cfg="$(ocp_vless_reality_cfg_write "$port" "$uuid" "$priv" "$sni" "$sid" "$dest" "$transport" "$path")"; then
@@ -408,31 +367,22 @@ proto_vless_reality_install() {
 
     unit="$(oc_unit_name "$key")"
     svc_create "$unit" "$bin run -c $cfg" "OneClick VLESS-Reality (Xray-core)"
-    svc_enable "$unit"
-    # 重装时必须先 stop：svc_start 对已运行的服务是空操作，
-    # 不停就会"启动成功"却仍在跑旧配置（旧端口/旧密钥）。
-    svc_stop "$unit"
-    svc_start "$unit"
-    sleep 1
-    if ! svc_is_active "$unit"; then
+    # 重装时先 stop 再 start（oc_service_cycle start），否则 svc_start 空操作、仍跑旧配置
+    if ! oc_service_cycle "$unit" start; then
         oc_err "VLESS-Reality 启动失败，最近日志："
         svc_logs "$unit" 30 >&2
         oc_die "安装中止（配置保留在 $cfg）"
     fi
     oc_ok "服务已启动：$unit"
 
-    db_set "$key" port "$port"
-    db_set "$key" server_name "$sni"
-    db_set "$key" dest "$dest"
-    db_set "$key" transport "$transport"
-    db_set "$key" xhttp_path "$path"
+    kv=(port "$port" server_name "$sni" dest "$dest" transport "$transport" xhttp_path "$path")
     if [[ "$transport" == "xhttp" ]]; then
-        db_set "$key" flow ""
+        kv+=(flow "")
     else
-        db_set "$key" flow "xtls-rprx-vision"
+        kv+=(flow "xtls-rprx-vision")
     fi
-    db_set "$key" version "$ver"
-    db_set "$key" created "$(os_now)"
+    kv+=(version "$ver" created "$(os_now)")
+    db_set_many "$key" "${kv[@]}"
     db_mark_installed "$key"
     ip="$(net_primary_ip)"
     [[ -n "$ip" ]] && db_setting ip "$ip"
@@ -455,43 +405,12 @@ proto_vless_reality_install() {
 }
 
 proto_vless_reality_uninstall() {
-    local key="vless_reality" unit dir bin
-    oc_require_root
-    unit="$(oc_unit_name "$key")"
-    # 状态库没了但 unit 还在（恢复备份/手工删库）也允许卸载，否则残留服务永远清不掉
-    if ! db_has "$key" && [[ "$(svc_status "$unit")" == "not-found" ]]; then
-        oc_warn "VLESS-Reality 未安装"
-        return 0
-    fi
-    # 默认 n（回车取消）。OC_YES=1 必须跳过询问：oc_confirm 在 def=n 下会返回"否"，
-    # 不跳过的话无人值守卸载会被自己的确认框拒掉。
-    if [[ "${OC_YES:-0}" != "1" ]]; then
-        oc_confirm "确认卸载 VLESS-Reality（停止服务并删除配置）？" n || {
-            oc_info "已取消"
-            return 0
-        }
-    fi
-    dir="$(oc_proto_dir "$key")"
-
-    svc_remove "$unit"
-    oc_ok "已停止并移除服务：$unit"
-
-    bin="$OC_BIN_DIR/xray"
-    if svc_bin_referenced "$bin"; then
-        oc_warn "检测到其他 systemd 服务仍在引用 $bin（如 x-ui），保留不删"
-    elif [[ "$OC_YES" != "1" ]] && oc_confirm "同时删除 xray 二进制 $bin ？" n; then
-        rm -f -- "$bin"
-        oc_ok "已删除 $bin"
-    fi
-
-    if [[ -n "$dir" && "$dir" == "${OC_ROOT}/"* && -d "$dir" ]]; then
-        rm -rf -- "$dir"
-        oc_ok "已删除配置目录：$dir"
-    fi
-
-    db_del "$key"
-    db_unmark_installed "$key"
-    oc_ok "VLESS-Reality 已卸载"
+    # xray 二进制可能被 x-ui 等其它服务引用：默认保留（--bin-prompt 默认 n）
+    proto_uninstall_std vless_reality "VLESS-Reality" \
+        --bins "$OC_BIN_DIR/xray" \
+        --bin-prompt "同时删除 xray 二进制 $OC_BIN_DIR/xray ？" \
+        --bin-warn "检测到其他 systemd 服务仍在引用 $OC_BIN_DIR/xray（如 x-ui），保留不删" \
+        --done "VLESS-Reality 已卸载"
 }
 
 # 升级 xray 内核。只换二进制，不动配置。
@@ -526,8 +445,7 @@ proto_vless_reality_upgrade() {
     digest="$(dl_asset_digest XTLS/Xray-core "$tag" "$asset")"
     if [[ -n "$digest" ]]; then
         dl_verify_fetch "https://github.com/XTLS/Xray-core/releases/download/$tag/$asset" \
-            "$tmp/xray.zip" none "$asset" || { rm -rf "$tmp"; return 1; }
-        dl_verify_sha "$tmp/xray.zip" "$digest" || { rm -rf "$tmp"; return 1; }
+            "$tmp/xray.zip" none "$asset" "" "$digest" || { rm -rf "$tmp"; return 1; }
     else
         dl_verify_fetch "https://github.com/XTLS/Xray-core/releases/download/$tag/$asset" \
             "$tmp/xray.zip" dgst "$asset" || { rm -rf "$tmp"; return 1; }
@@ -568,26 +486,7 @@ proto_vless_reality_upgrade() {
 }
 
 proto_vless_reality_status() {
-    local key="vless_reality" unit port pid st
-    unit="$(oc_unit_name "$key")"
-    # 状态库没了但 unit 还在（恢复备份/手工删库）时也要给出真实状态，
-    # 否则残留服务在菜单里永远显示"未安装"、永远清不掉。
-    if ! db_has "$key" && [[ "$(svc_status "$unit")" == "not-found" ]]; then
-        printf '未安装\n'
-        return 0
-    fi
-    port="$(db_get "$key" port '-')"
-    st="$(svc_status "$unit")"
-    if [[ "$st" == "active" ]]; then
-        pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
-        printf '运行中 pid=%s port=%s\n' "${pid:-0}" "$port"
-    elif [[ "$st" == "failed" ]]; then
-        printf '已停止（failed）\n'
-    elif [[ "$st" == "not-found" ]]; then
-        printf '已停止（unit 缺失）\n'
-    else
-        printf '已停止\n'
-    fi
+    proto_status_std vless_reality
 }
 
 proto_vless_reality_link() {
@@ -596,6 +495,7 @@ proto_vless_reality_link() {
         oc_err "VLESS-Reality 未安装"
         return 1
     fi
+    ocp_vless_reality_creds_ok || return 1
     uuid="$(db_get "$key" uuid "")"
     port="$(db_get "$key" port "")"
     sni="$(db_get "$key" server_name "www.debian.org")"
@@ -655,6 +555,7 @@ proto_vless_reality_regen() {
     [[ -z "$sid" ]] && missing+=" short_id"
     [[ -z "$dest" ]] && missing+=" dest"
     [[ -n "$missing" ]] && { oc_err "状态库缺少字段：${missing# }（请重新安装）"; return 1; }
+    oc_cred_ok vless_reality uuid "$uuid" || { oc_err "状态库里的 UUID 不合法，请用「换凭据」重设"; return 1; }
     if [[ "$transport" == "xhttp" && "$path" != /* ]]; then
         oc_err "XHTTP 路径无效：${path}（需以 / 开头，请重新安装）"
         return 1
@@ -693,9 +594,7 @@ proto_vless_reality_regen() {
     chmod 600 "$cfg" 2>/dev/null || true
 
     unit="$(oc_unit_name "$key")"
-    svc_restart "$unit"
-    sleep 1
-    if ! svc_is_active "$unit"; then
+    if ! oc_service_cycle "$unit" restart; then
         oc_err "重启失败，最近日志："
         svc_logs "$unit" 30 >&2
         return 1
@@ -710,6 +609,7 @@ proto_vless_reality_clash() {
         oc_err "VLESS-Reality 未安装"
         return 1
     fi
+    ocp_vless_reality_creds_ok || return 1
     ip="$(ocp_vless_reality_ip)"
     port="$(db_get "$key" port "")"
     uuid="$(db_get "$key" uuid "")"
@@ -760,6 +660,7 @@ proto_vless_reality_surge() {
         oc_err "VLESS-Reality 未安装"
         return 1
     fi
+    ocp_vless_reality_creds_ok || return 1
     ip="$(ocp_vless_reality_ip)"
     [[ -n "$ip" ]] || return 1
     port="$(db_get "$key" port "")"
@@ -791,6 +692,7 @@ proto_vless_reality_singbox() {
         oc_err "VLESS-Reality 未安装"
         return 1
     fi
+    ocp_vless_reality_creds_ok || return 1
     transport="$(ocp_vless_reality_transport)"
     if [[ "$transport" == "xhttp" ]]; then
         # sing-box 的 VLESS outbound 只支持 tcp/ws/http/h2/grpc/quic，文档里没有 xhttp
@@ -844,6 +746,7 @@ proto_vless_reality_loon() {
         oc_err "VLESS-Reality 未安装"
         return 1
     fi
+    ocp_vless_reality_creds_ok || return 1
     ip="$(ocp_vless_reality_ip)"
     port="$(db_get "$key" port "")"
     uuid="$(db_get "$key" uuid "")"

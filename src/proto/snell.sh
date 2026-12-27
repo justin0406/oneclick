@@ -147,6 +147,11 @@ ocp_snell_unit() {
     oc_unit_name snell
 }
 
+# 渲染/重生成前统一校验 PSK（OC-05）：非法字符会破坏 Surge 逗号参数表、Loon 引号、URI 与 YAML
+ocp_snell_creds_ok() {
+    oc_cred_ok snell psk "$(db_get snell psk "")"
+}
+
 # 默认端口：状态库已有值就沿用（重装/改端口后再装都保持同一个入口）
 ocp_snell_default_port() {
     local port
@@ -159,43 +164,18 @@ ocp_snell_port_ok() {
     _net_port_num "${1:-}" >/dev/null
 }
 
-# 端口协商：OC_ARG_PORT > 状态库/meta 默认 > 交互；占用时报错并给候选端口。
-# 重装且端口等于旧端口时跳过占用检查：那个监听是我们自己，稍后会被 stop 掉。
-# 端口协商。占用检测按版本区分：
+# 端口协商：统一走 oc_port_negotiate（OC-11/OC-14）。占用检测按版本区分：
 #   v5 是 QUIC 代理，启动时会明确要求"TCP 与 UDP 入站都要放行"，两个协议都要查；
-#   v6 只走 TCP。少查一侧会导致装完起不来或悄悄不通。
+#   v4/v6 只走 TCP。少查一侧会导致装完起不来或悄悄不通。
 ocp_snell_ask_port() {
-    local def old port alt major="${1:-$OC_SNELL_MAJOR}" proto
-    # v4 只有 TCP；v5 是 QUIC，需要 TCP+UDP 双协议入站；v6 回到纯 TCP
-    local -a protos=(tcp)
-    [[ "$major" == "5" ]] && protos=(tcp udp)
-    def="$(ocp_snell_default_port)"
-    old="$(db_get snell port "")"
-    port="${OC_ARG_PORT:-}"
-    if [[ -z "$port" ]]; then
-        if [[ "$major" == "5" ]]; then
-            port="$(oc_ask "Snell v5 监听端口（TCP+UDP）" "$def")"
-        else
-            port="$(oc_ask "Snell v${major} 监听端口（TCP）" "$def")"
-        fi
+    local major="${1:-$OC_SNELL_MAJOR}" protos="tcp" prompt
+    [[ "$major" == "5" ]] && protos="tcp,udp"
+    if [[ "$major" == "5" ]]; then
+        prompt="Snell v5 监听端口（TCP+UDP）"
+    else
+        prompt="Snell v${major} 监听端口（TCP）"
     fi
-    port="${port//[[:space:]]/}"
-    local norm
-    norm="$(_net_port_num "$port")" || {
-        oc_err "端口不合法：${port:-空}（应为 1-65535 的整数）"
-        return 1
-    }
-    port="$norm"
-    if [[ "$port" != "$old" ]]; then
-        for proto in "${protos[@]}"; do
-            if net_port_in_use "$port" "$proto"; then
-                alt="$(net_port_pick "${def:-20000}" "$proto" || true)"
-                oc_err "端口 $port/$proto 已被占用；可改用空闲端口，例如 --port ${alt:-20000}"
-                return 1
-            fi
-        done
-    fi
-    printf '%s' "$port"
+    oc_port_negotiate snell "$protos" --prompt "$prompt"
 }
 
 # 选择要安装/切换的 Snell 大版本。
@@ -250,7 +230,7 @@ ocp_snell_choose_major() {
 ocp_snell_psk() {
     local psk
     psk="$(db_get snell psk "")"
-    if [[ "$psk" =~ ^[^[:space:]]{16,255}$ ]]; then
+    if oc_cred_ok snell psk "$psk" 2>/dev/null; then
         printf '%s' "$psk"
         return 0
     fi
@@ -348,6 +328,8 @@ ocp_snell_ip() {
         printf '%s' "$OC_IP_OVERRIDE"
         return 0
     fi
+    # share 层已解析过地址列表且结果为空：这里不再各自重新探测（OC-07）
+    [[ "${OC_IPS_RESOLVED:-0}" == "1" ]] && return 0
     ip="$(db_setting ip)"
     if [[ -z "$ip" ]]; then
         ip="$(net_primary_ip)"
@@ -384,6 +366,7 @@ proto_snell_meta() {
 proto_snell_install() {
     local unit bin cfg port psk ver arch asset url tmp cur old_port ip major release dns
     local prev_major=""
+    local -a kv=()
 
     oc_require_root
     [[ -n "${OC_ARCH:-}" ]] || os_detect
@@ -498,29 +481,22 @@ proto_snell_install() {
     # 6. systemd：重装时先 stop。svc_start 对已运行的服务是空操作，
     #    不先停就会"启动成功"但仍在跑旧配置。
     svc_create "$unit" "$bin -c $cfg" "OneClick Snell v${major} (snell-server)"
-    svc_enable "$unit"
-    svc_stop "$unit"
-    svc_start "$unit"
-    sleep 1
-    if ! svc_is_active "$unit"; then
+    if ! oc_service_cycle "$unit" start; then
         oc_err "Snell 启动失败，最近日志："
         svc_logs "$unit" 30 >&2
         oc_die "安装中止（配置保留在 $cfg，修正后可用 oneclick --regen snell 重试）"
     fi
     oc_ok "服务已启动：$unit"
 
-    # 8. 状态库：所有字段一次写全，最后才 mark_installed（失败时不会留下"已安装"假象）
-    db_set snell port "$port"
-    db_set snell psk "$psk"
-    db_set snell major "$major"
+    # 8. 状态库：一次批量写全（单次加锁 + 单次 jq），最后才 mark_installed
+    kv=(port "$port" psk "$psk" major "$major")
     if [[ "$major" == "5" ]]; then
-        db_set snell obfs "$(db_get snell obfs "off")"
+        kv+=(obfs "$(db_get snell obfs "off")")
     else
-        db_set snell mode "default"
+        kv+=(mode "default")
     fi
-    db_set snell dns "$dns"
-    db_set snell version "$ver"
-    db_set snell created "$(os_now)"
+    kv+=(dns "$dns" version "$ver" created "$(os_now)")
+    db_set_many snell "${kv[@]}"
     db_mark_installed snell
     ip="$(net_primary_ip)"
     [[ -n "$ip" ]] && db_setting ip "$ip"
@@ -539,47 +515,19 @@ proto_snell_install() {
 }
 
 proto_snell_uninstall() {
-    local unit dir bin label major
-    oc_require_root
-    unit="$(ocp_snell_unit)"
+    local label="Snell" major=""
     # 文案别写死 v6：v4/v5 也走这里，写死会让人以为装的是 v6
     if db_has snell; then
         major="$(ocp_snell_db_major 2>/dev/null || true)"
     fi
-    label="Snell"
     [[ -n "$major" ]] && label="Snell v$major"
-
-    # 状态库没了但 unit 还在（恢复备份/手工删库）也允许卸载，否则残留服务永远清不掉
-    if ! db_has snell && [[ "$(svc_status "$unit")" == "not-found" ]]; then
-        oc_warn "${label} 未安装"
-        return 0
-    fi
-    if [[ "${OC_YES:-0}" != "1" ]]; then
-        oc_confirm "确认卸载 ${label}（停止服务并删除配置）？" n || {
-            oc_info "已取消"
-            return 0
-        }
-    fi
-
-    dir="$(ocp_snell_dir)"
-    bin="$(ocp_snell_bin)"
-
-    svc_remove "$unit"
-    oc_ok "已停止并移除服务：$unit"
-    # 默认保留二进制：它可能被面板/其它脚本复用，删错代价高；
-    # 需要清理时在交互里选 y，或用 --purge 走彻底卸载。
-    if svc_bin_referenced "$bin"; then
-        oc_warn "检测到其他 systemd 服务仍引用 $bin（可能是你原有的 Snell 服务），保留不删"
-    elif oc_confirm "同时删除 snell-server 二进制 $bin ？" n; then
-        rm -f -- "$bin" && oc_ok "已删除 $bin"
-    fi
-    if [[ -n "$dir" && "$dir" == "${OC_ROOT}/"* && -d "$dir" ]]; then
-        rm -rf -- "$dir"
-        oc_ok "已删除配置目录：$dir"
-    fi
-    db_del snell
-    db_unmark_installed snell
-    oc_ok "${label} 已卸载"
+    # 默认保留二进制：它可能被面板/其它脚本复用（--bin-prompt 默认 n）；
+    # 需要清理时交互里选 y，或用 --purge 走彻底卸载。
+    proto_uninstall_std snell "$label" \
+        --bins "$(ocp_snell_bin)" \
+        --bin-prompt "同时删除 snell-server 二进制 $(ocp_snell_bin) ？" \
+        --bin-warn "检测到其他 systemd 服务仍引用 $(ocp_snell_bin)（可能是你原有的 Snell 服务），保留不删" \
+        --done "${label} 已卸载"
 }
 
 # 升级 / 切换 snell-server 版本。
@@ -589,6 +537,7 @@ proto_snell_uninstall() {
 proto_snell_upgrade() {
     local bin cfg unit cur major prev_major target_ver release asset tmp bak now
     local arg="${1:-}"
+    local -a kv=()
     oc_require_root
     [[ -n "${OC_ARCH:-}" ]] || os_detect
     if ! db_is_installed snell; then
@@ -680,37 +629,16 @@ proto_snell_upgrade() {
     fi
 
     oc_upgrade_commit "$bak"
-    db_set snell version "$target_ver"
-    db_set snell major "$major"
-    [[ "$major" == "6" ]] && db_set snell mode "default"
+    kv=(version "$target_ver" major "$major")
+    [[ "$major" == "6" ]] && kv+=(mode "default")
+    db_set_many snell "${kv[@]}"
     now="$(oc_bin_version "$bin" || true)"
     _oc_upgrade_report "snell-server" "$cur" "$now"
     oc_ok "Snell 内核已升级并重启（v${major}）"
 }
 
 proto_snell_status() {
-    local unit port pid st
-    unit="$(ocp_snell_unit)"
-    # 状态库没了但 unit 还在（恢复备份/手工删库）时也要给出真实状态，
-    # 否则残留服务在菜单里永远显示"未安装"、永远清不掉。
-    if ! db_has snell && [[ "$(svc_status "$unit")" == "not-found" ]]; then
-        printf '未安装\n'
-        return 0
-    fi
-    port="$(db_get snell port '-')"
-    st="$(svc_status "$unit")"
-    # 状态行统一四种形态（六个协议一致）：菜单用 grep 提取"运行中/已停止"，
-    # 括号里的补充说明不影响提取，所以这里可以带上 failed / unit 缺失。
-    if [[ "$st" == "active" ]]; then
-        pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
-        printf '运行中 pid=%s port=%s\n' "${pid:-0}" "$port"
-    elif [[ "$st" == "failed" ]]; then
-        printf '已停止（failed）\n'
-    elif [[ "$st" == "not-found" ]]; then
-        printf '已停止（unit 缺失）\n'
-    else
-        printf '已停止\n'
-    fi
+    proto_status_std snell
 }
 
 proto_snell_link() {
@@ -719,6 +647,7 @@ proto_snell_link() {
         oc_err "Snell 未安装"
         return 1
     fi
+    ocp_snell_creds_ok || return 1
     port="$(db_get snell port "")"
     psk="$(db_get snell psk "")"
     [[ -n "$port" && -n "$psk" ]] || {
@@ -756,8 +685,8 @@ proto_snell_regen() {
         oc_err "状态库里的端口不合法：${port:-空}（请重新安装）"
         return 1
     }
-    [[ "$psk" =~ ^[^[:space:]]{16,255}$ ]] || {
-        oc_err "状态库里的 PSK 不合法（需 16-255 字节且不含空白），请重新安装或先换凭据"
+    oc_cred_ok snell psk "$psk" || {
+        oc_err "状态库里的 PSK 不合法（需 16-255 字节且不含空白/引号/逗号/#/@ 等），请重新安装或先换凭据"
         return 1
     }
     bin="$(ocp_snell_bin)"
@@ -779,10 +708,7 @@ proto_snell_regen() {
     # 这样菜单里的"改端口/换凭据"在任何情况下都能生效。
     unit="$(ocp_snell_unit)"
     svc_create "$unit" "$bin -c $cfg" "OneClick Snell v${major} (snell-server)"
-    svc_enable "$unit"
-    svc_restart "$unit"
-    sleep 1
-    if ! svc_is_active "$unit"; then
+    if ! oc_service_cycle "$unit" restart; then
         oc_err "重启后服务未运行，最近日志："
         svc_logs "$unit" 30 >&2
         return 1
@@ -799,6 +725,7 @@ proto_snell_clash() {
         oc_err "Snell 未安装"
         return 1
     fi
+    ocp_snell_creds_ok || return 1
     port="$(db_get snell port "")"
     psk="$(db_get snell psk "")"
     host="$(ocp_snell_ip)"
@@ -845,6 +772,7 @@ proto_snell_surge() {
         oc_err "Snell 未安装"
         return 1
     fi
+    ocp_snell_creds_ok || return 1
     port="$(db_get snell port "")"
     psk="$(db_get snell psk "")"
     host="$(ocp_snell_ip)"
@@ -873,6 +801,7 @@ proto_snell_singbox() {
         oc_err "Snell 未安装"
         return 1
     fi
+    ocp_snell_creds_ok || return 1
     port="$(db_get snell port "")"
     psk="$(db_get snell psk "")"
     host="$(ocp_snell_ip)"
@@ -890,11 +819,11 @@ proto_snell_singbox() {
         oc_err "sing-box 不支持 Snell v5（仅支持 v4/v6）；请改用 Surge 或 Loon，或把节点切到 v4/v6"
         return 1
     fi
-    jq -c -n \
+    # PSK 走环境变量传给 jq，不进 argv（同 OC-02 约定）
+    OC_JQ_PSK="$psk" jq -c -n \
         --argjson port "$port" \
         --argjson ver "$major" \
         --arg server "$host" \
-        --arg psk "$psk" \
         --arg tag "$name" \
         '{
             type: "snell",
@@ -902,7 +831,7 @@ proto_snell_singbox() {
             server: $server,
             server_port: $port,
             version: $ver,
-            psk: $psk
+            psk: env.OC_JQ_PSK
         }
         + (if $ver == 6 then {mode: "default"} else {} end)'
 }
@@ -917,6 +846,7 @@ proto_snell_loon() {
         oc_err "Snell 未安装"
         return 1
     fi
+    ocp_snell_creds_ok || return 1
     port="$(db_get snell port "")"
     psk="$(db_get snell psk "")"
     host="$(ocp_snell_ip)"

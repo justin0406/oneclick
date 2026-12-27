@@ -49,11 +49,13 @@ jobs:
       # 改了 src 却忘了提交 dist，这一步会失败。
       - name: Check dist is in sync with src
         run: |
-          if ! git diff --quiet -- dist/oneclick.sh; then
-            echo "::error::dist/oneclick.sh 与 src/ 不一致，请运行 ./build.sh 并提交产物"
-            git diff --stat -- dist/oneclick.sh
+          if ! git diff --quiet -- dist/oneclick.sh dist/oneclick.sh.sha256; then
+            echo "::error::dist/oneclick.sh（或 .sha256）与 src/ 不一致，请运行 ./build.sh 并提交产物"
+            git diff --stat -- dist/oneclick.sh dist/oneclick.sh.sha256
             exit 1
           fi
+          # 校验文件必须与产物哈希一致，自更新靠它做完整性比对
+          ( cd dist && sha256sum -c oneclick.sh.sha256 )
           echo "✓ dist 与 src 同步"
 
       - name: Unit tests

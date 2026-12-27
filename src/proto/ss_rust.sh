@@ -36,6 +36,17 @@ ocp_ssrust_name() {
     printf '%s' "${OC_PROTO_TITLE[ss_rust]:-SS-Rust}"
 }
 
+# 渲染/重生成前统一校验凭据（OC-05）：主密码 + 启用 ShadowTLS 时的入口密码
+ocp_ssrust_creds_ok() {
+    oc_cred_ok ss_rust password "$(db_get ss_rust password "")" || return 1
+    if [[ "$(db_get ss_rust shadowtls "no")" == "yes" ]]; then
+        local stls_pw
+        stls_pw="$(db_get ss_rust stls_password "")"
+        [[ -z "$stls_pw" ]] || oc_cred_ok ss_rust stls_password "$stls_pw" || return 1
+    fi
+    return 0
+}
+
 ocp_ssrust_dir() {
     oc_proto_dir ss_rust
 }
@@ -115,34 +126,9 @@ ocp_ssrust_ensure_xz() {
     command -v xz >/dev/null 2>&1
 }
 
-# 端口协商（TCP 与 UDP 都要，协议本身 tcp_and_udp）：
-# OC_ARG_PORT > 状态库/meta 默认 > 交互；占用时报错并给候选端口。
-# 重装且端口等于旧端口时跳过检查：那是我们自己的监听，稍后会 stop。
+# 端口协商（TCP 与 UDP 都要，协议本身 tcp_and_udp）：统一走 oc_port_negotiate（OC-11）
 ocp_ssrust_ask_port() {
-    local def old port alt proto
-    def="$(ocp_ssrust_default_port)"
-    old="$(db_get ss_rust port "")"
-    port="${OC_ARG_PORT:-}"
-    if [[ -z "$port" ]]; then
-        port="$(oc_ask "SS-Rust 监听端口（TCP+UDP）" "$def")"
-    fi
-    port="${port//[[:space:]]/}"
-    local norm
-    norm="$(_net_port_num "$port")" || {
-        oc_err "端口不合法：${port:-空}（应为 1-65535 的整数）"
-        return 1
-    }
-    port="$norm"
-    if [[ "$port" != "$old" ]]; then
-        for proto in tcp udp; do
-            if net_port_in_use "$port" "$proto"; then
-                alt="$(net_port_pick "${def:-20000}" "$proto" || true)"
-                oc_err "端口 $port/$proto 已被占用；可改用空闲端口，例如 --port ${alt:-20000}"
-                return 1
-            fi
-        done
-    fi
-    printf '%s' "$port"
+    oc_port_negotiate ss_rust tcp,udp --prompt "SS-Rust 监听端口（TCP+UDP）"
 }
 
 # ShadowTLS 入口端口：随机高位，重装沿用旧值；必须与 SS 端口不同
@@ -369,6 +355,8 @@ ocp_ssrust_ip() {
         printf '%s' "$OC_IP_OVERRIDE"
         return 0
     fi
+    # share 层已解析过地址列表且结果为空：这里不再各自重新探测（OC-07）
+    [[ "${OC_IPS_RESOLVED:-0}" == "1" ]] && return 0
     ip="$(db_setting ip)"
     if [[ -z "$ip" ]]; then
         ip="$(net_primary_ip)"
@@ -511,6 +499,7 @@ proto_ss_rust_install() {
     local unit stl_unit bin stbin dir cfg stcfg ver stver
     local port method password timeout mode stls stls_port stls_pw stls_sni
     local old_port old_stls_port ip
+    local -a kv=()
 
     oc_require_root
     [[ -n "${OC_ARCH:-}" ]] || os_detect
@@ -578,10 +567,10 @@ proto_ss_rust_install() {
     # 5. 端口与凭据
     method="$(ocp_ssrust_pick_method)" || return 1
     password="$(db_get ss_rust password "")"
-    if ! ocp_ssrust_pw_ok "$method" "$password"; then
+    if ! ocp_ssrust_pw_ok "$method" "$password" || ! oc_cred_ok ss_rust password "$password" "$method" 2>/dev/null; then
         password="$(ocp_ssrust_pw_gen "$method")"
     fi
-    if ! ocp_ssrust_pw_ok "$method" "$password"; then
+    if ! ocp_ssrust_pw_ok "$method" "$password" || ! oc_cred_ok ss_rust password "$password" "$method" 2>/dev/null; then
         oc_die "生成 method=${method} 需要的密码失败（openssl 不可用？）"
     fi
     timeout="$(db_get ss_rust timeout "300")"
@@ -604,10 +593,11 @@ proto_ss_rust_install() {
         stls_port="$(ocp_ssrust_ask_stls_port "$port")" || return 1
         stls_sni="$(ocp_ssrust_ask_sni)" || return 1
         stls_pw="$(db_get ss_rust stls_password "")"
-        if [[ ! "$stls_pw" =~ ^[^[:space:]]{8,64}$ ]]; then
+        if ! oc_cred_ok ss_rust stls_password "$stls_pw" 2>/dev/null; then
             stls_pw="$(os_random_token 16)"
         fi
         [[ -n "$stls_pw" ]] || oc_die "生成 ShadowTLS 密码失败"
+        oc_cred_ok ss_rust stls_password "$stls_pw" || oc_die "生成的 ShadowTLS 密码不合法，请重试"
         stbin="$(ocp_ssrust_stls_bin)"
         if [[ -x "$stbin" ]]; then
             oc_ok "复用已安装的 shadow-tls：$stbin"
@@ -644,11 +634,7 @@ proto_ss_rust_install() {
     # 8. 服务：先后端 ssserver，再入口 shadow-tls（入口把流量转给 127.0.0.1:ss_port）。
     #    重装时先 stop：svc_start 对已运行的服务是空操作，不停就会继续跑旧配置。
     svc_create "$unit" "$bin -c $cfg" "OneClick SS-Rust (Shadowsocks-Rust)"
-    svc_enable "$unit"
-    svc_stop "$unit"
-    svc_start "$unit"
-    sleep 1
-    if ! svc_is_active "$unit"; then
+    if ! oc_service_cycle "$unit" start; then
         oc_err "SS-Rust 启动失败，最近日志："
         svc_logs "$unit" 30 >&2
         oc_die "安装中止（配置保留在 $cfg，修正后可用 oneclick --regen ss_rust 重试）"
@@ -658,11 +644,7 @@ proto_ss_rust_install() {
     if [[ "$stls" == "yes" ]]; then
         svc_create "$stl_unit" "$stbin config --config $stcfg" "OneClick SS-Rust ShadowTLS" \
             "Environment=MONOIO_FORCE_LEGACY_DRIVER=1"
-        svc_enable "$stl_unit"
-        svc_stop "$stl_unit"
-        svc_start "$stl_unit"
-        sleep 1
-        if ! svc_is_active "$stl_unit"; then
+        if ! oc_service_cycle "$stl_unit" start; then
             oc_err "ShadowTLS 启动失败，最近日志："
             svc_logs "$stl_unit" 30 >&2
             # 回滚入口单元，否则它会被 Restart=on-failure 反复拉起刷日志；
@@ -677,21 +659,14 @@ proto_ss_rust_install() {
         oc_ok "已移除旧的 ShadowTLS 服务：$stl_unit"
     fi
 
-    # 9. 状态库：字段一次写全，最后才 mark_installed
-    db_set ss_rust port "$port"
-    db_set ss_rust method "$method"
-    db_set ss_rust password "$password"
-    db_set ss_rust mode "$mode"
-    db_set ss_rust timeout "$timeout"
-    db_set ss_rust version "$ver"
-    db_set ss_rust shadowtls "$stls"
-    db_set ss_rust created "$(os_now)"
+    # 9. 状态库：一次批量写全，最后才 mark_installed
+    kv=(port "$port" method "$method" password "$password" mode "$mode" timeout "$timeout" \
+        version "$ver" shadowtls "$stls" created "$(os_now)")
     if [[ "$stls" == "yes" ]]; then
-        db_set ss_rust stls_port "$stls_port"
-        db_set ss_rust stls_password "$stls_pw"
-        db_set ss_rust stls_sni "$stls_sni"
-        db_set ss_rust stls_version "3"
+        db_set_many ss_rust "${kv[@]}" \
+            stls_port "$stls_port" stls_password "$stls_pw" stls_sni "$stls_sni" stls_version "3"
     else
+        db_set_many ss_rust "${kv[@]}"
         db_del ss_rust stls_port
         db_del ss_rust stls_password
         db_del ss_rust stls_sni
@@ -720,45 +695,18 @@ proto_ss_rust_install() {
 }
 
 proto_ss_rust_uninstall() {
-    local unit stl_unit dir
-    oc_require_root
-    unit="$(ocp_ssrust_unit)"
+    local stl_unit
     stl_unit="$(ocp_ssrust_stls_unit)"
-
-    # 状态库没了但 unit 还在（恢复备份/手工删库）也允许卸载，否则残留服务永远清不掉
-    if ! db_has ss_rust &&
-        [[ "$(svc_status "$unit")" == "not-found" ]] &&
-        [[ "$(svc_status "$stl_unit")" == "not-found" ]]; then
-        oc_warn "SS-Rust 未安装"
-        return 0
-    fi
-    if [[ "${OC_YES:-0}" != "1" ]]; then
-        oc_confirm "确认卸载 SS-Rust（停止服务并删除配置）？" n || {
-            oc_info "已取消"
-            return 0
-        }
-    fi
-
     # 上游 ss-rust.sh 的已知 bug：卸载只 disable 不删 unit。两个单元都必须 svc_remove，
     # 否则下次安装的 svc_start 会对着旧 ExecStart 直接"成功"，改了配置也不生效。
-    svc_remove "$stl_unit"
-    svc_remove "$unit"
-    oc_ok "已停止并移除服务：${unit} ${stl_unit}"
-    # 默认保留二进制（可能被面板复用）；需要清理时交互里选 y，或走 --purge。
-    if svc_bin_referenced "$(ocp_ssrust_bin)" || svc_bin_referenced "$(ocp_ssrust_stls_bin)"; then
-        oc_warn "检测到其他 systemd 服务仍在引用 ssserver/shadow-tls，保留不删"
-    elif oc_confirm "同时删除 ssserver 与 shadow-tls 二进制？" n; then
-        rm -f -- "$(ocp_ssrust_bin)" && oc_ok "已删除 $(ocp_ssrust_bin)"
-        rm -f -- "$(ocp_ssrust_stls_bin)" && oc_ok "已删除 $(ocp_ssrust_stls_bin)"
-    fi
-    dir="$(ocp_ssrust_dir)"
-    if [[ -n "$dir" && "$dir" == "${OC_ROOT}/"* && -d "$dir" ]]; then
-        rm -rf -- "$dir"
-        oc_ok "已删除配置目录：$dir"
-    fi
-    db_del ss_rust
-    db_unmark_installed ss_rust
-    oc_ok "SS-Rust 已卸载"
+    # （proto_uninstall_std 先移除 --extra-unit，再移除主 unit。）
+    # 默认保留二进制（可能被面板复用）：--bin-prompt 默认 n；要清理交互选 y 或走 --purge。
+    proto_uninstall_std ss_rust SS-Rust \
+        --extra-unit "$stl_unit" \
+        --bins "$(ocp_ssrust_bin)" --bins "$(ocp_ssrust_stls_bin)" \
+        --bin-prompt "同时删除 ssserver 与 shadow-tls 二进制？" \
+        --bin-warn "检测到其他 systemd 服务仍在引用 ssserver/shadow-tls，保留不删" \
+        --done "SS-Rust 已卸载"
 }
 
 # 升级 SS-Rust 内核。ssserver 与 shadow-tls 各自独立升级：
@@ -799,8 +747,7 @@ proto_ss_rust_upgrade() {
         digest="$(dl_asset_digest shadowsocks/shadowsocks-rust "$tag" "$asset")"
         if [[ -n "$digest" ]]; then
             dl_verify_fetch "https://github.com/shadowsocks/shadowsocks-rust/releases/download/$tag/$asset" \
-                "$tmp/ss.tar.xz" none "$asset" || { rm -rf "$tmp"; return 1; }
-            dl_verify_sha "$tmp/ss.tar.xz" "$digest" || { rm -rf "$tmp"; return 1; }
+                "$tmp/ss.tar.xz" none "$asset" "" "$digest" || { rm -rf "$tmp"; return 1; }
         else
             dl_verify_fetch "https://github.com/shadowsocks/shadowsocks-rust/releases/download/$tag/$asset" \
                 "$tmp/ss.tar.xz" plain "$asset" || { rm -rf "$tmp"; return 1; }
@@ -846,10 +793,7 @@ proto_ss_rust_upgrade() {
                 sttmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-stls-up.XXXXXX")" || return 1
                 local stdigest; stdigest="$(dl_asset_digest ihciah/shadow-tls "$sttag" "$stasset")"
                 dl_verify_fetch "https://github.com/ihciah/shadow-tls/releases/download/$sttag/$stasset" \
-                    "$sttmp/shadow-tls" none "$stasset" || { rm -rf "$sttmp"; return 1; }
-                if [[ -n "$stdigest" ]]; then
-                    dl_verify_sha "$sttmp/shadow-tls" "$stdigest" || { rm -rf "$sttmp"; return 1; }
-                fi
+                    "$sttmp/shadow-tls" none "$stasset" "" "$stdigest" || { rm -rf "$sttmp"; return 1; }
                 stbak="$(oc_upgrade_begin "$stbin")" || { rm -rf "$sttmp"; return 1; }
                 if ! oc_upgrade_install "$sttmp/shadow-tls" "$stbin"; then
                     rm -rf "$sttmp"; oc_upgrade_rollback "$stbak" "$stbin"; return 1
@@ -873,28 +817,7 @@ proto_ss_rust_upgrade() {
 }
 
 proto_ss_rust_status() {
-    local unit port pid st
-    unit="$(ocp_ssrust_unit)"
-    # 状态库没了但 unit 还在（恢复备份/手工删库）时也要给出真实状态，
-    # 否则残留服务在菜单里永远显示"未安装"、永远清不掉。
-    if ! db_has ss_rust && [[ "$(svc_status "$unit")" == "not-found" ]]; then
-        printf '未安装\n'
-        return 0
-    fi
-    port="$(db_get ss_rust port '-')"
-    st="$(svc_status "$unit")"
-    # 状态行统一四种形态（六个协议一致）：菜单用 grep 提取"运行中/已停止"，
-    # 括号里的补充说明不影响提取，所以这里可以带上 failed / unit 缺失。
-    if [[ "$st" == "active" ]]; then
-        pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
-        printf '运行中 pid=%s port=%s\n' "${pid:-0}" "$port"
-    elif [[ "$st" == "failed" ]]; then
-        printf '已停止（failed）\n'
-    elif [[ "$st" == "not-found" ]]; then
-        printf '已停止（unit 缺失）\n'
-    else
-        printf '已停止\n'
-    fi
+    proto_status_std ss_rust
 }
 
 proto_ss_rust_link() {
@@ -903,6 +826,7 @@ proto_ss_rust_link() {
         oc_err "SS-Rust 未安装"
         return 1
     fi
+    ocp_ssrust_creds_ok || return 1
     port="$(db_get ss_rust port "")"
     method="$(db_get ss_rust method "$OC_SSRUST_METHOD")"
     password="$(db_get ss_rust password "")"
@@ -975,6 +899,11 @@ proto_ss_rust_regen() {
         db_set ss_rust password "$password"
         oc_warn "原密码与 method=${method} 不兼容，已自动生成新密码：${password}（请同步更新客户端）"
     fi
+    # AEAD/stream 的现用密码也要过安全字符集（OC-05）：含逗号/引号/空白会吐出坏节点
+    oc_cred_ok ss_rust password "$password" "$method" || {
+        oc_err "状态库里的密码不合法，请用「换凭据」重设"
+        return 1
+    }
 
     bin="$(ocp_ssrust_bin)"
     [[ -x "$bin" ]] || {
@@ -1013,6 +942,10 @@ proto_ss_rust_regen() {
             oc_err "状态库缺少 ShadowTLS 密码/SNI，请重新安装"
             return 1
         }
+        oc_cred_ok ss_rust stls_password "$stls_pw" || {
+            oc_err "状态库里的 ShadowTLS 密码不合法，请重新安装"
+            return 1
+        }
         ocp_ssrust_write_stls_config "$stls_port" "$port" "$stls_sni" "$stls_pw" || {
             oc_err "写入 ShadowTLS 配置失败"
             return 1
@@ -1022,10 +955,7 @@ proto_ss_rust_regen() {
     # 单元文件可能被删（恢复备份/手工清理）：regen 顺手重建，
     # 这样菜单里的"改端口/换凭据"在任何情况下都能生效。
     svc_create "$unit" "$bin -c $cfg" "OneClick SS-Rust (Shadowsocks-Rust)"
-    svc_enable "$unit"
-    svc_restart "$unit"
-    sleep 1
-    if ! svc_is_active "$unit"; then
+    if ! oc_service_cycle "$unit" restart; then
         oc_err "重启后 SS-Rust 未运行，最近日志："
         svc_logs "$unit" 30 >&2
         return 1
@@ -1034,10 +964,7 @@ proto_ss_rust_regen() {
     if [[ "$shadowtls" == "yes" ]]; then
         svc_create "$stl_unit" "$stbin config --config $stcfg" "OneClick SS-Rust ShadowTLS" \
             "Environment=MONOIO_FORCE_LEGACY_DRIVER=1"
-        svc_enable "$stl_unit"
-        svc_restart "$stl_unit"
-        sleep 1
-        if ! svc_is_active "$stl_unit"; then
+        if ! oc_service_cycle "$stl_unit" restart; then
             oc_err "重启后 ShadowTLS 未运行，最近日志："
             svc_logs "$stl_unit" 30 >&2
             return 1
@@ -1059,6 +986,7 @@ proto_ss_rust_clash() {
         oc_err "SS-Rust 未安装"
         return 1
     fi
+    ocp_ssrust_creds_ok || return 1
     port="$(db_get ss_rust port "")"
     method="$(db_get ss_rust method "$OC_SSRUST_METHOD")"
     password="$(db_get ss_rust password "")"
@@ -1104,6 +1032,7 @@ proto_ss_rust_surge() {
         oc_err "SS-Rust 未安装"
         return 1
     fi
+    ocp_ssrust_creds_ok || return 1
     port="$(db_get ss_rust port "")"
     method="$(db_get ss_rust method "$OC_SSRUST_METHOD")"
     password="$(db_get ss_rust password "")"
@@ -1136,6 +1065,7 @@ proto_ss_rust_singbox() {
         oc_err "SS-Rust 未安装"
         return 1
     fi
+    ocp_ssrust_creds_ok || return 1
     port="$(db_get ss_rust port "")"
     method="$(db_get ss_rust method "$OC_SSRUST_METHOD")"
     password="$(db_get ss_rust password "")"
@@ -1176,6 +1106,7 @@ proto_ss_rust_loon() {
         oc_err "SS-Rust 未安装"
         return 1
     fi
+    ocp_ssrust_creds_ok || return 1
     port="$(db_get ss_rust port "")"
     method="$(db_get ss_rust method "$OC_SSRUST_METHOD")"
     password="$(db_get ss_rust password "")"

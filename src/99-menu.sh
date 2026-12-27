@@ -23,9 +23,11 @@ oc_meta_field() {
     oc_call "$k" meta 2>/dev/null | awk -F= -v f="$f" '$1==f{sub(/^[^=]*=/, ""); print; exit}'
 }
 
+# oc_status_line <key> [already-installed]
+# 第二个参数为 1 时跳过 db_is_installed：oc_banner 已经从快照里知道哪些协议装了。
 oc_status_line() {
     local k="$1" st
-    if ! db_is_installed "$k"; then
+    if [[ "${2:-}" != "1" ]] && ! db_is_installed "$k"; then
         printf '未安装'
         return 0
     fi
@@ -49,16 +51,25 @@ _oc_short() {
 }
 
 oc_banner() {
-    local ip k st
+    local ip k st kind a b
     local -a items=()
+    local -A ports=()
     oc_clear
-    ip="$(db_setting ip)"
+    ip=""
+    # 一次 jq 快照（OC-10）：原来每个已装协议要 3 次 db_is_installed + 2 次 db_get port
+    # （每次 2 个 jq），6 协议全装时单帧光读库就 30+ 次 jq；现在 1 次拿完 ip/已装/端口。
+    while IFS=$'\t' read -r kind a b; do
+        case "$kind" in
+            IP) ip="$a" ;;
+            P)  ports[$a]="$b" ;;
+        esac
+    done <<< "$(db_banner_snapshot 2>/dev/null || true)"
     oc_panel "OneClick  v$OC_VERSION" "$OC_OS_ID $OC_OS_VER  $OC_ARCH"
     oc_sysline "$ip"
     for k in "${OC_PROTOS[@]}"; do
-        db_is_installed "$k" || continue
-        st="$(oc_status_line "$k" | grep -oE '运行中|已停止|failed|未知' || echo '未知')"
-        items+=("$st|$(_oc_short "$k"):$(db_get "$k" port '-')")
+        [[ -n "${ports[$k]+x}" ]] || continue
+        st="$(oc_status_line "$k" 1 | grep -oE '运行中|已停止|failed|未知' || echo '未知')"
+        items+=("$st|$(_oc_short "$k"):${ports[$k]:--}")
     done
     printf '\n'
     oc_dots "${items[@]}"
@@ -135,10 +146,10 @@ menu_manage() {
                svc_logs "$unit" 20
                oc_pause ;;
             2) svc_start "$unit" && oc_ok "已启动" || oc_err "启动失败"
-               sleep 1; oc_call "$k" status; oc_pause ;;
+               oc_wait_active "$unit" || true; oc_call "$k" status; oc_pause ;;
             3) svc_stop "$unit" && oc_ok "已停止"; oc_pause ;;
             4) svc_restart "$unit" && oc_ok "已重启" || oc_err "重启失败"
-               sleep 1; oc_call "$k" status; oc_pause ;;
+               oc_wait_active "$unit" || true; oc_call "$k" status; oc_pause ;;
             5) _menu_change_port "$k"; oc_pause ;;
             6) _menu_change_pw "$k"; oc_pause ;;
             7) oc_call "$k" regen && oc_ok "配置已重生成并重启" || oc_err "重生成失败"; oc_pause ;;
@@ -226,7 +237,7 @@ _menu_change_port() {
 }
 
 _menu_change_pw() {
-    local k="$1" field old new
+    local k="$1" field old new m
     case "$k" in
         snell) field="psk" ;;
         vless_reality) field="uuid" ;;
@@ -234,27 +245,25 @@ _menu_change_pw() {
     esac
     old="$(db_get "$k" "$field" "")"
     new="$(oc_ask "新凭据（回车自动生成）" "")"
-    [[ -z "$new" ]] && new="$(os_random_token 20)"
-    # VLESS 的 uuid 必须是标准 8-4-4-4-12 形式，坏值会让 regen 永远失败
-    if [[ "$field" == "uuid" ]] &&
-        [[ ! "$new" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
-        oc_err "UUID 格式不合法（需 8-4-4-4-12 十六进制），已取消"
-        return 1
+    if [[ -z "$new" ]]; then
+        case "$k" in
+            vless_reality) new="$(os_uuid)" ;;
+            ss_rust)
+                # SS2022 的密码是 base64 密钥，不能拿普通随机串凑数（否则 regen 要自动换掉）
+                m="$(db_get ss_rust method "${OC_SSRUST_METHOD:-2022-blake3-aes-128-gcm}")"
+                case "$m" in
+                    2022-*) new="$(ocp_ssrust_pw_gen "$m")" ;;
+                    *) new="$(os_random_token 20)" ;;
+                esac
+                ;;
+            *) new="$(os_random_token 20)" ;;
+        esac
     fi
-    # Hysteria2 的密码会被原样插进 config.yaml、节点 URI 与 Clash/Surge/Loon 片段
-    # （src/proto/hysteria2.sh 对 URI/Clash/Surge/Loon 都不转义，config.yaml 只转义 \ 与 "），
-    # 引号、逗号、空格、@ / ? # % 与控制字符都会让配置或分享链接解析失败。
-    # 只放行 URI 非保留字符 A-Za-z0-9-._~，非法直接拒绝，不静默改写用户输入。
-    # 用 LC_ALL=C 的 tr 按字节过滤：UTF-8 locale 下 [A-Za-z] 可能把非 ASCII 字符算进来，
-    # 而密码要进 URI 的 userinfo，非 ASCII 一样会破坏链接。
-    if [[ "$k" == "hysteria2" ]]; then
-        local bad_bytes
-        bad_bytes="$(printf '%s' "$new" | LC_ALL=C tr -d 'A-Za-z0-9._~-' | wc -c)"
-        if (( bad_bytes > 0 )); then
-            oc_err "Hysteria2 密码只能包含字母、数字与 - . _ ~（引号/逗号/空格/@ ? # % 等会破坏配置与分享链接），已取消"
-            return 1
-        fi
-    fi
+    # 统一凭据校验（OC-05）：UUID 8-4-4-4-12；hysteria2/anytls/mieru 密码只放行
+    # URI 非保留字符 A-Za-z0-9-._~；snell psk 16–255 且不含会破坏 Surge/Loon/URI/YAML
+    # 的字符；ss_rust 走 ocp_ssrust_pw_ok（SS2022 密钥形状）+ AEAD 安全字符集。
+    # 只拒绝、不静默改写用户输入：坏凭据写库后 regen 可能成功，但 --link/--sub 会吐坏节点。
+    oc_cred_ok "$k" "$field" "$new" || return 1
     db_set "$k" "$field" "$new"
     if oc_call "$k" regen; then
         oc_ok "凭据已更新"
@@ -395,8 +404,25 @@ _bk_backup() {
     fi
 }
 
+# 恢复后收紧权限：归档里的权限位一律不保留（解压用 --no-same-permissions），
+# 按本脚本自己的口径重建：OC_ROOT 700、db 600、证书目录 700 / key 600 / cert 644。
+_bk_restore_fix_perms() {
+    local d
+    chmod 700 "$OC_ROOT" 2>/dev/null || true
+    [[ -f "$OC_DB" ]] && chmod 600 "$OC_DB" 2>/dev/null || true
+    chmod 700 "$OC_CERT_DIR" "$OC_SUB_DIR" 2>/dev/null || true
+    for d in "$OC_CERT_DIR"/*/; do
+        [[ -d "$d" ]] || continue
+        chmod 700 "$d" 2>/dev/null || true
+        [[ -f "$d/key.pem" ]] && chmod 600 "$d/key.pem" 2>/dev/null || true
+        [[ -f "$d/cert.pem" ]] && chmod 644 "$d/cert.pem" 2>/dev/null || true
+        [[ -f "$d/reality.json" ]] && chmod 600 "$d/reality.json" 2>/dev/null || true
+    done
+    return 0
+}
+
 _bk_restore() {
-    local f bad badtype members types n_members n_types
+    local f bad badtype badperm members types n_members n_types line
     f="$(oc_ask "备份文件路径" "")"
     [[ -f "$f" ]] || { oc_err "文件不存在"; return 1; }
     # 解压目标是 /，而 GNU tar 不会拦 ../ 之类的成员名：先列出成员逐个校验，
@@ -417,6 +443,11 @@ _bk_restore() {
     # GNU tar（属主写 0/0、日期带时分）与 bsdtar（属主写 root、字段更宽）的 -tv 输出
     # 格式不同，这里只读每行第一个字符，两种实现下都稳定。
     badtype="$(awk 'substr($0, 1, 1) != "-" && substr($0, 1, 1) != "d" { print; next }' "$types" | head -5)"
+    # 权限位：setuid/setgid（属主/组执行位上的 s/S）与 sticky（t/T）一律拒绝。
+    # tar -tv 每行第 1 列是类型，第 2–10 列是 rwxrwxrwx（第 4/7/10 位可能写成 s/S/t/T）。
+    # 恶意备份里塞一个 4755 的 etc/oneclick/x，以 root 解压就会落成 setuid 二进制 = 本机提权。
+    badperm="$(awk '(substr($0, 1, 1) == "-" || substr($0, 1, 1) == "d") &&
+        (substr($0, 4, 1) ~ /[sS]/ || substr($0, 7, 1) ~ /[sS]/ || substr($0, 10, 1) ~ /[tT]/) { print }' "$types" | head -5)"
     bad="$(awk '
         /^\// { print; next }                        # 绝对路径
         /(^|\/)\.\.(\/|$)/ { print; next }           # 路径穿越
@@ -429,26 +460,34 @@ _bk_restore() {
     rm -f "$members" "$types"
     if [[ -n "$badtype" ]]; then
         oc_err "备份包含有软链/硬链等非普通文件成员，已拒绝解压："
-        printf '  %s\n' $badtype >&2
+        while IFS= read -r line; do printf '  %s\n' "$line" >&2; done <<< "$badtype"
         return 1
     fi
     if [[ "$n_members" != "$n_types" ]]; then
         oc_err "备份成员列表无法对齐（$n_members/$n_types），已拒绝解压"
         return 1
     fi
+    if [[ -n "$badperm" ]]; then
+        oc_err "备份包含 setuid/setgid/sticky 权限位，已拒绝解压："
+        while IFS= read -r line; do printf '  %s\n' "$line" >&2; done <<< "$badperm"
+        return 1
+    fi
     if [[ -n "$bad" ]]; then
         oc_err "备份包含有非法或越界的成员，已拒绝解压："
-        printf '  %s\n' $bad >&2
+        while IFS= read -r line; do printf '  %s\n' "$line" >&2; done <<< "$bad"
         return 1
     fi
     oc_confirm "恢复会覆盖 /etc/oneclick，继续？" n || return 0
-    tar -xzf "$f" -C / || { oc_err "解压失败"; return 1; }
+    # --no-same-owner/--no-same-permissions：不保留归档里的属主与权限位，避免 setuid/全局可读
+    tar -xzf "$f" -C / --no-same-owner --no-same-permissions || { oc_err "解压失败"; return 1; }
+    _bk_restore_fix_perms
     # 恢复后先校验状态库可解析：损坏的 db.json 会让后续每个 db_* 调用静默失败
     if ! jq -e . "$OC_DB" >/dev/null 2>&1; then
         oc_err "备份内的 db.json 损坏（不是合法 JSON），请检查备份来源"
         return 1
     fi
     db_init
+    _bk_restore_fix_perms
     oc_ok "已恢复，建议到节点管理里逐个重生成并重启"
 }
 
@@ -579,10 +618,43 @@ oc_version_gt() {
     return 1
 }
 
-# 每次运行自动检查更新；任何失败都静默跳过，绝不阻塞主流程
+# 自更新检查的 TTL 缓存（OC-04）：只记上次检查时间（$OC_ROOT/.update_check，epoch 秒）。
+# oc_update_check_due [now]：到期（或从未检查/强制）返回 0，TTL 内返回 1。
+oc_update_check_due() {
+    local now="${1:-$(date +%s 2>/dev/null || echo 0)}" last="" ttl="${OC_UPDATE_TTL:-86400}"
+    local stamp="$OC_ROOT/.update_check"
+    [[ "${OC_UPDATE_FORCE:-0}" == "1" ]] && return 0
+    [[ "$now" =~ ^[0-9]+$ ]] || return 0
+    [[ -r "$stamp" ]] || return 0
+    read -r last < "$stamp" 2>/dev/null || last=""
+    [[ "$last" =~ ^[0-9]+$ ]] || return 0
+    (( now >= last && now - last < ttl )) && return 1
+    return 0
+}
+
+# oc_update_stamp [now]：记录本次检查时间（探测失败也记：失败同样不该每帧重等超时）
+oc_update_stamp() {
+    local now="${1:-$(date +%s 2>/dev/null || echo 0)}"
+    [[ "$now" =~ ^[0-9]+$ ]] || return 0
+    [[ -d "$OC_ROOT" ]] || mkdir -p "$OC_ROOT" 2>/dev/null || return 0
+    printf '%s\n' "$now" > "$OC_ROOT/.update_check" 2>/dev/null || true
+    return 0
+}
+
+# 自动检查更新；任何失败都静默跳过，绝不阻塞主流程。
+# OC-04：只在交互终端（菜单）里检查；--status/--sub 等 CLI 调用不再每次同步打一次外网
+# （raw 不可达时每次白等最多 8s）。交互路径按 TTL（默认 24h，OC_UPDATE_TTL）限频。
+# OC_UPDATE_FORCE=1 可强制立即检查（测试/排障用）。
 oc_self_update() {
     [[ "${OC_JUST_UPDATED:-0}" == "1" ]] && return 0
     [[ "${OC_NO_UPDATE:-0}" == "1" ]] && return 0
+    local now
+    if [[ "${OC_UPDATE_FORCE:-0}" != "1" ]]; then
+        [[ -t 0 && -t 1 ]] || return 0
+        now="$(date +%s 2>/dev/null || echo 0)"
+        oc_update_check_due "$now" || return 0
+        oc_update_stamp "$now"
+    fi
     local url="${OC_UPDATE_URL:-}" tmp ver src target dir newf
     local -a urls=()
     [[ -n "$url" ]] || return 0
@@ -612,10 +684,14 @@ oc_self_update() {
     # 错误，挡不住"内容被替换成另一个语法合法的脚本"。
     #   1) 仓库若发布了 <url>.sha256 就严格比对（发布流程加上后自动生效）
     #   2) 没有校验文件时做结构哨兵：必须是完整拼装产物且带自更新函数本体
-    local want_sha="" got_sha=""
-    want_sha="$(curl -fsSL --connect-timeout 3 --max-time 8 "$url.sha256" 2>/dev/null \
-        | awk '{print $1}' | head -1)"
+    local want_sha="" got_sha="" sha_body=""
+    sha_body="$(curl -fsSL --connect-timeout 3 --max-time 8 "$url.sha256" 2>/dev/null || true)"
+    want_sha="$(printf '%s\n' "$sha_body" | awk 'NF {print $1; exit}')"
     if [[ -n "$want_sha" ]]; then
+        if [[ ! "$want_sha" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            oc_warn "自更新校验文件格式异常，已放弃本次更新"
+            rm -f "$tmp"; return 0
+        fi
         got_sha="$( (sha256sum "$tmp" 2>/dev/null || shasum -a 256 "$tmp" 2>/dev/null) | awk '{print $1}')"
         if [[ "${got_sha,,}" != "${want_sha,,}" ]]; then
             oc_warn "自更新校验失败（哈希不符），已放弃本次更新"
@@ -727,6 +803,8 @@ cli_check_ip() {
     # （VPS 换 IPv6 后订阅会一直输出旧地址）。探测失败时 net_ipv6 输出空，
     # 下面不写空值，旧缓存仍然保留。
     db_del settings ip6
+    # 同时清掉失败负缓存的时间戳，否则 24h 内 net_ipv6 会直接跳过探测（OC-07）
+    db_del settings ip6_probed_at
     v4="$(net_primary_ip)"
     v6="$(net_ipv6)"
     [[ -n "$v4" ]] && db_setting ip "$v4"
@@ -867,6 +945,7 @@ OneClick 一键多协议代理安装器
                                                生成节点片段（默认不含 sing-box）
   oneclick --cert-status
   oneclick --check-ip                          重新探测并缓存公网 IPv4/IPv6
+  oneclick --no-update                         本次不检查脚本自更新（仅交互菜单会检查）
   oneclick --purge                             彻底卸载（协议+内核+配置+残留）
   oneclick --version | --help
 
@@ -894,6 +973,7 @@ oc_parse_args() {
             --snell-dns) [[ -n "${2:-}" ]] || oc_die "--snell-dns 需要 dns-ip-preference 的取值"; OC_ARG_SNELL_DNS="$2"; shift 2 ;;
             --transport) [[ -n "${2:-}" ]] || oc_die "--transport 需要 tcp 或 xhttp"; OC_ARG_TRANSPORT="$2"; shift 2 ;;
             -y|--yes) OC_YES=1; shift ;;
+            --no-update) OC_NO_UPDATE=1; shift ;;
             *) oc_die "未知参数：$1（--help 查看用法）" ;;
         esac
     done

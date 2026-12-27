@@ -4,6 +4,12 @@
 # 目录 700、私钥 600。证书缺失时绝不静默生成——必须显式走 cert_ensure。
 # 三种来源都先写临时文件再原子替换，任何一步失败都不留半成品。
 
+# acme.sh 固定版本与源码包 SHA256（OC-01）。升级版本时必须同步更新哈希，
+# 与 Snell/sing-box 的静态哈希表同模式；取值方式：下载对应 tag 的源码包本地 sha256sum。
+# 固定 tag 的 GitHub 归档：https://github.com/acmesh-official/acme.sh/archive/refs/tags/<ver>.tar.gz
+OC_ACME_VER="3.1.8"
+OC_ACME_TARBALL_SHA256="86aaff8ad8b4fd1c93a3fd376d2f7a90640d904fd84ccb28fdb60bdd72a1a3a7"
+
 # ===========================================================================
 # 内部工具
 # ===========================================================================
@@ -419,9 +425,55 @@ _cert_recover_pair() {
     return 0
 }
 
+# 下载并安装固定版本 acme.sh（OC-01：不再 root 执行 get.acme.sh 动态引导脚本）。
+# 流程：下载钉死 tag 的源码包 → 与代码内 SHA256 比对（不符立即拒绝，绝不执行）→
+# 解压（不保留属主/权限位）→ 执行校验通过包内自带的 acme.sh --install。
+_cert_install_acme() {
+    local email="${1:-}" try rc=1 tmpdir tgz srcdir script plog
+    local url="https://github.com/acmesh-official/acme.sh/archive/refs/tags/${OC_ACME_VER}.tar.gz"
+    plog="$(mktemp)" || plog="/tmp/oneclick-acme-install.$$.log"
+    for try in 1 2; do
+        tmpdir="$(mktemp -d)" || { oc_err "cert_acme: 无法创建临时目录"; break; }
+        tgz="$tmpdir/acme.sh.tar.gz"
+        if dl_fetch "$url" "$tgz" >/dev/null 2>&1; then
+            # 安全闸门：哈希不符直接返回，不重试、不执行包里的任何内容
+            if ! dl_verify_sha "$tgz" "$OC_ACME_TARBALL_SHA256"; then
+                oc_err "cert_acme: acme.sh v${OC_ACME_VER} 源码包 SHA256 与代码内置值不符，已拒绝安装"
+                rm -rf -- "$tmpdir"
+                rm -f -- "$plog"
+                return 1
+            fi
+            if tar -xzf "$tgz" -C "$tmpdir" --no-same-owner --no-same-permissions 2>/dev/null; then
+                srcdir="$tmpdir/acme.sh-${OC_ACME_VER}"
+                script="$srcdir/acme.sh"
+                if [[ -s "$script" ]] && bash -n "$script" 2>/dev/null; then
+                    # --install 把自身装到 ~/.acme.sh 并登记续期 cron；--noprofile 不改 shell rc。
+                    # 在解压目录里以相对路径调用（acme.sh --install 会 cp ./acme.sh）。
+                    if ( cd "$srcdir" && sh ./acme.sh --install --home "$HOME/.acme.sh" \
+                            --accountemail "${email:-admin@localhost}" --noprofile ) >"$plog" 2>&1; then
+                        rc=0
+                    fi
+                fi
+            fi
+        fi
+        rm -rf -- "$tmpdir"
+        (( rc == 0 )) && break
+        oc_warn "acme.sh 安装失败（第 ${try} 次），10 秒后重试"
+        (( try < 2 )) && sleep 10
+    done
+    if (( rc != 0 )); then
+        oc_err "cert_acme: acme.sh v${OC_ACME_VER} 安装失败（下载/解压/安装未成功），最后几行日志："
+        tail -5 "$plog" >&2 2>/dev/null || true
+        rm -f -- "$plog"
+        return 1
+    fi
+    rm -f -- "$plog"
+    return 0
+}
+
 # cert_acme <domain> <outdir>：acme.sh + HTTP-01（--standalone --httpport 80）
 cert_acme() {
-    local domain="$1" outdir="$2" acme crt key email plog ascript
+    local domain="$1" outdir="$2" acme crt key email
     if [[ -z "$domain" || -z "$outdir" ]]; then
         oc_err "cert_acme: 用法 cert_acme <domain> <outdir>"
         return 1
@@ -451,38 +503,9 @@ cert_acme() {
             || os_pkg_install socat cronie >/dev/null 2>&1 \
             || oc_warn "socat/cron 安装失败，ACME 可能不可用"
         email="admin@$domain"
-        # 安装脚本本身要从 GitHub 拉 master.tar.gz，偶发失败很常见：重试一次并保留日志。
-        # 先落到文件再执行，不用 `curl | sh`：管道模式下 curl 中途断流，sh 会执行
-        # 半截脚本（前半段的 apt/rm 已经生效），且失败点无从复现。落盘后可先做
-        # 完整性判断，再交给 sh。
-        plog="$(mktemp)" || plog="/tmp/oneclick-acme-install.$$.log"
-        ascript="$(mktemp)" || ascript=""
-        local try rc=1
-        for try in 1 2; do
-            if [[ -z "$ascript" ]]; then
-                oc_err "cert_acme: 无法创建临时文件"
-                rm -f -- "$plog"
-                return 1
-            fi
-            if curl -fsSL --connect-timeout 10 --max-time 120 https://get.acme.sh -o "$ascript" 2>/dev/null \
-                && [[ -s "$ascript" ]] \
-                && grep -q 'acme\.sh' "$ascript" 2>/dev/null \
-                && bash -n "$ascript" 2>/dev/null \
-                && sh "$ascript" "email=$email" >"$plog" 2>&1; then
-                rc=0
-                break
-            fi
-            oc_warn "acme.sh 安装失败（第 ${try} 次），10 秒后重试"
-            ((try < 2)) && sleep 10
-        done
-        rm -f -- "$ascript"
-        if ((rc != 0)); then
-            oc_err "cert_acme: acme.sh 安装失败（get.acme.sh 或 GitHub 下载不可达），最后几行日志："
-            tail -5 "$plog" >&2
-            rm -f -- "$plog"
-            return 1
-        fi
-        rm -f -- "$plog"
+        # 只走固定版本 + 哈希校验的安装路径（见 _cert_install_acme）；失败不落盘、
+        # 不执行任何未校验的第三方代码。
+        _cert_install_acme "$email" || return 1
         acme="$(_cert_acme_bin)" || { oc_err "cert_acme: 安装后仍未找到 acme.sh"; return 1; }
         # 记账：卸载时据此清掉续期任务与 ~/.acme.sh，避免残留
         db_setting acme_installed 1 >/dev/null 2>&1 || true

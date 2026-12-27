@@ -17,8 +17,10 @@ if (( BASH_VERSINFO[0] < 4 )); then
     exit 1
 fi
 
-setup_lib() {
-    LIB="${BATS_TEST_TMPDIR}/lib.sh"
+# 剥离 dist 成可 source 的函数库（每份测试文件只做一次，OC-18）：
+# 以前每个用例的 setup 都重新 awk 9,119 行，160 个用例白白重复 160 次。
+_oc_build_lib() {
+    local dst="$1"
     local src="${BATS_TEST_DIRNAME}/../dist/oneclick.sh"
     [[ -f "$src" ]] || {
         echo "缺少 $src，请先运行 ./build.sh" >&2
@@ -34,7 +36,16 @@ setup_lib() {
             if (skip) { if (lines[i] ~ /^fi$/) { skip=0 }; continue }
             if (i != del) print lines[i]
         }
-    }' "$src" > "$LIB"
+    }' "$src" > "$dst"
+}
+
+setup_file() {
+    _oc_build_lib "${BATS_FILE_TMPDIR}/lib.sh"
+}
+
+setup_lib() {
+    LIB="${BATS_FILE_TMPDIR}/lib.sh"
+    [[ -s "$LIB" ]] || _oc_build_lib "$LIB" || return 1
 
     # 被测代码用 declare -gA（全局关联数组）。测试里 source 发生在函数内，
     # 若把 -gA 改成 -A 会变成函数局部变量，setup 返回后就没了。
@@ -45,6 +56,10 @@ setup_lib() {
     export OC_SUB_DIR="$OC_ROOT/sub"
     export OC_BIN_DIR="$OC_ROOT/bin"
     mkdir -p "$OC_ROOT"
+    # 每例重置 share 层 IP 解析缓存（OC-07）：避免上一个用例的结果跨例泄漏
+    # export：变量由被测库内部读写，shellcheck 才不会误报"未使用"
+    export OC_IPS_RESOLVED=0
+    export OC_RESOLVED_IPS=""
     # shellcheck disable=SC1090
     source "$LIB"
     # 默认让"实时探测"失败（不联网），但 db_setting 走真实读取，
@@ -55,4 +70,7 @@ setup_lib() {
 # 写一个最小的 db.json
 write_db() {
     printf '%s\n' "$1" > "$OC_DB"
+    # 直接重写状态库后，本进程里缓存的 IP 解析结果也失效
+    OC_IPS_RESOLVED=0
+    OC_RESOLVED_IPS=""
 }

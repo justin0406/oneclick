@@ -32,16 +32,34 @@ oc_loon_name() {
 # OC_IP_OVERRIDE，让 *_ip 助手返回指定地址，渲染完再恢复。
 # 这样所有格式（uri/clash/surge/loon/singbox）自动获得双栈能力。
 
-# 本次输出要覆盖的地址列表（stdout 每行一个）。
-# 顺序固定 IPv4 在前，保证订阅里主节点排第一。
-share_ip_list() {
-    local v4 v6
+# 本次进程内解析一次公网地址并缓存（OC-07）：share_render_* / share_print_info 入口
+# 调一次 share_resolve_ips，之后 share_dual / share_ip_list 都读缓存，不再每个协议×
+# 每个格式各跑一轮 IPv4/IPv6 多源探测（--sub 最常见是 6 协议 × 4 格式 = 24 次）。
+# OC_RESOLVED_IPS 每行一个地址，顺序固定 IPv4 在前，保证订阅里主节点排第一。
+OC_IPS_RESOLVED=0
+OC_RESOLVED_IPS=""
+
+share_resolve_ips() {
+    [[ "${OC_IPS_RESOLVED:-0}" == "1" ]] && return 0
+    local v4 v6 out=""
     # 注意：db_setting 单参数才是读取（传第二个参数会走写入分支，把 ip 清空）
     v4="$(db_setting ip)"
     [[ -z "$v4" ]] && v4="$(net_primary_ip)"
     v6="$(net_ipv6)"
-    [[ -n "$v4" ]] && printf '%s\n' "$v4"
-    [[ -n "$v6" ]] && printf '%s\n' "$v6"
+    [[ -n "$v4" ]] && out="$v4"
+    if [[ -n "$v6" ]]; then
+        [[ -n "$out" ]] && out+=$'\n'
+        out+="$v6"
+    fi
+    OC_RESOLVED_IPS="$out"
+    OC_IPS_RESOLVED=1
+    return 0
+}
+
+# 本次输出要覆盖的地址列表（stdout 每行一个）。
+share_ip_list() {
+    share_resolve_ips
+    [[ -n "${OC_RESOLVED_IPS:-}" ]] && printf '%s\n' "$OC_RESOLVED_IPS"
     return 0
 }
 
@@ -66,13 +84,15 @@ share_dual() {
     local key="$1" format="$2" fn ip out rc=0 saved="${OC_IP_OVERRIDE:-}"
     local -a ips=()
     fn="$(_share_fn "$key" "$format")"
+    # 在当前 shell 解析一次（不能放在 <(...) 进程替换里：子壳里设的缓存带不回来）
+    share_resolve_ips
     while IFS= read -r ip; do
         [[ -n "$ip" ]] || continue
         if [[ "$ip" == *:* ]] && ! _share_ipv6_ok "$key"; then
             continue
         fi
         ips+=("$ip")
-    done < <(share_ip_list)
+    done <<< "${OC_RESOLVED_IPS:-}"
     if [[ ${#ips[@]} -eq 0 ]]; then
         # 一个地址都取不到：交给渲染函数自己报错（保持原有错误语义）
         "$fn"
@@ -198,6 +218,7 @@ _share_unsupported() {
 share_render_clash() {
     local out="${1:-stdout}" key fn frag body
     local -a frags=()
+    share_resolve_ips
     for key in "${OC_PROTOS[@]}"; do
         db_is_installed "$key" || continue
         _share_unsupported "$key" clash && continue
@@ -219,6 +240,7 @@ share_render_clash() {
 share_render_surge() {
     local out="${1:-stdout}" key fn frag body
     local -a frags=()
+    share_resolve_ips
     for key in "${OC_PROTOS[@]}"; do
         db_is_installed "$key" || continue
         _share_unsupported "$key" surge && continue
@@ -241,6 +263,7 @@ share_render_surge() {
 share_render_loon() {
     local out="${1:-stdout}" key fn frag body
     local -a frags=()
+    share_resolve_ips
     for key in "${OC_PROTOS[@]}"; do
         db_is_installed "$key" || continue
         _share_unsupported "$key" loon && continue
@@ -263,6 +286,7 @@ share_render_loon() {
 share_render_singbox() {
     local out="${1:-stdout}" key fn frag tag tags_json merged body
     local -a frags=() tags=()
+    share_resolve_ips
     for key in "${OC_PROTOS[@]}"; do
         db_is_installed "$key" || continue
         _share_unsupported "$key" singbox && continue
@@ -315,6 +339,7 @@ share_render_singbox() {
 # share_render_uri_list [outfile|stdout] —— 一行一个 URI（订阅 uri 格式用）
 share_render_uri_list() {
     local out="${1:-stdout}" key fn uri body=""
+    share_resolve_ips
     for key in "${OC_PROTOS[@]}"; do
         db_is_installed "$key" || continue
         if ! uri="$(share_dual "$key" link)"; then
@@ -398,6 +423,7 @@ share_print_info() {
         formats="uri surge loon"
     fi
     db_is_installed "$key" || return 1
+    share_resolve_ips
     oc_title "配置信息：${OC_PROTO_TITLE[$key]:-$key}"
 
     for f in $formats; do

@@ -65,12 +65,22 @@ _net_is_ipv6() {
 
 # 公网 IPv6 地址。优先 db 缓存，其次多源探测。
 # 探测失败返回空串——单栈机器上这是正常情况，不报错。
+# 负缓存：探测失败也记 settings.ip6_probed_at（epoch 秒），TTL（默认 24h）内不再重试；
+# 否则单栈机器每次 --sub/--link 都要串行试 3 个 v6 源（每个最多 10s）。--check-ip 清缓存强制重探。
 net_ipv6() {
-    local ip url
+    local ip url now last ttl="${OC_IP6_TTL:-86400}"
     ip="$(db_get settings ip6 "")"
     if _net_is_ipv6 "$ip"; then
         printf '%s' "$ip"
         return 0
+    fi
+    now="$(date +%s 2>/dev/null || echo 0)"
+    [[ "$now" =~ ^[0-9]+$ ]] || now=0
+    last="$(db_get settings ip6_probed_at "")"
+    if [[ "${OC_IP6_FORCE:-0}" != "1" && "$now" -gt 0 && "$last" =~ ^[0-9]+$ ]]; then
+        if (( now >= last && now - last < ttl )); then
+            return 0
+        fi
     fi
     command -v curl >/dev/null 2>&1 || return 0
     for url in https://api6.ipify.org https://ipv6.icanhazip.com https://v6.ip.sb; do
@@ -79,10 +89,13 @@ net_ipv6() {
             # 探测成功就落缓存：订阅渲染每种格式都会调 share_ip_list，
             # 不缓存 then 每次都走一遍多源 curl，慢且容易触发服务限流。
             db_setting ip6 "$ip" >/dev/null 2>&1 || true
+            [[ "$now" -gt 0 ]] && db_setting ip6_probed_at "$now" >/dev/null 2>&1 || true
             printf '%s' "$ip"
             return 0
         fi
     done
+    # 失败同样记探测时间（负缓存）：TTL 内不再重试，--check-ip 删掉这两个键
+    [[ "$now" -gt 0 ]] && db_setting ip6_probed_at "$now" >/dev/null 2>&1 || true
     return 0
 }
 
