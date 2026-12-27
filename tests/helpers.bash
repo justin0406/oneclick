@@ -9,6 +9,13 @@
 # 的 bash 是 4+，例如：
 #   PATH=/opt/homebrew/bin:$PATH bats tests/
 # CI（Ubuntu）自带 bash 5，无需额外处理。
+#
+# 版本守卫放在加载时：不拦截的话 150 条用例会全部报 `declare: -g: invalid
+# option`，报错完全不指向真正原因（bash 太旧）。
+if (( BASH_VERSINFO[0] < 4 )); then
+    echo "oneclick tests 需要 bash 4+（当前 ${BASH_VERSION:-未知}）；macOS 请用 PATH=/opt/homebrew/bin:\$PATH bats tests/" >&2
+    exit 1
+fi
 
 setup_lib() {
     LIB="${BATS_TEST_TMPDIR}/lib.sh"

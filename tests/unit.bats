@@ -1868,3 +1868,251 @@ EOF
     [ "$status" -eq 0 ] || return 1
     [[ "$output" == *"2a0e:1::9b2"* ]] || { echo "v6 应保留 IPv6 节点：$output"; return 1; }
 }
+
+# ===========================================================================
+# 2026-12-27 审查修复回归
+# ===========================================================================
+
+# ---------- 菜单 0 项标签作用域（OC-13） ----------
+
+@test "main_menu_zero_label_does_not_leak_to_submenus" {
+    local body; body="$(declare -f main_menu)"
+    [[ "$body" == *'OC_MENU_ZERO_LABEL="退出" oc_menu "主菜单"'* ]] || {
+        echo "0 项标签未限定在这一次 oc_menu 调用上"; return 1; }
+    [[ "$body" != *'unset OC_MENU_ZERO_LABEL'* ]] || { echo "仍有外部 unset（应改为调用级作用域）"; return 1; }
+    # 运行时语义：调用级赋值之后变量不残留；子菜单的 0 项回到默认「返回」
+    unset OC_MENU_ZERO_LABEL
+    local c out
+    c="$(OC_MENU_ZERO_LABEL="退出" oc_menu "主菜单" "a" 2>/dev/null <<< "0")"
+    [ "$c" = "0" ] || { echo "主菜单返回值异常：$c"; return 1; }
+    [ -z "${OC_MENU_ZERO_LABEL:-}" ] || { echo "标签泄漏到后续调用：$OC_MENU_ZERO_LABEL"; return 1; }
+    out="$(oc_menu "子菜单" "a" 2>&1 >/dev/null <<< "0")"
+    [[ "$out" == *"返回"* && "$out" != *"退出"* ]] || { echo "子菜单 0 项标签不是「返回」：$out"; return 1; }
+}
+
+# ---------- 凭据不进 jq argv（OC-02） ----------
+
+@test "db_set_and_setting_values_do_not_enter_jq_argv" {
+    local log="${BATS_TEST_TMPDIR}/jq-db-argv.log"
+    : > "$log"
+    jq() { printf '%s ' "$@" >> "$log"; printf '\n' >> "$log"; command jq "$@"; }
+    write_db '{"installed":[],"settings":{}}'
+    local secret='S3cr3t-P@ssw0rd'
+    db_set hysteria2 password "$secret" || { echo "db_set 失败"; return 1; }
+    db_setting gh_proxy "http://mirror.test/$secret" || { echo "db_setting 写失败"; return 1; }
+    ! grep -qF -- "$secret" "$log" || { echo "凭据出现在 jq argv：$(cat "$log")"; return 1; }
+    ! grep -q -- '--arg v' "$log" || { echo "仍在用 --arg v 传值：$(cat "$log")"; return 1; }
+    [ "$(db_get hysteria2 password "")" = "$secret" ] || { echo "db_set 值未正确落库"; return 1; }
+    [ "$(db_setting gh_proxy)" = "http://mirror.test/$secret" ] || { echo "db_setting 值未正确落库"; return 1; }
+}
+
+@test "cert_json_writers_keep_keys_out_of_jq_argv" {
+    local log="${BATS_TEST_TMPDIR}/jq-cert-argv.log"
+    : > "$log"
+    jq() { printf '%s ' "$@" >> "$log"; printf '\n' >> "$log"; command jq "$@"; }
+    local priv='PRIVATE-KEY-SECRET' pub='PUBLIC-KEY-VALUE'
+    _cert_write_json "$BATS_TEST_TMPDIR/a.json" "$priv" "$pub" || { echo "写 json 失败"; return 1; }
+    _cert_write_priv_json "$BATS_TEST_TMPDIR/b.json" "$priv" || { echo "写 priv json 失败"; return 1; }
+    ! grep -qF -- "$priv" "$log" || { echo "私钥出现在 jq argv：$(cat "$log")"; return 1; }
+    ! grep -qF -- "$pub" "$log" || { echo "公钥出现在 jq argv：$(cat "$log")"; return 1; }
+    ! grep -q -- '--arg' "$log" || { echo "仍在用 --arg 传密钥：$(cat "$log")"; return 1; }
+    [ "$(jq -r '.privateKey' "$BATS_TEST_TMPDIR/a.json")" = "$priv" ] || { echo "a.json 私钥错误"; return 1; }
+    [ "$(jq -r '.publicKey' "$BATS_TEST_TMPDIR/a.json")" = "$pub" ] || { echo "a.json 公钥错误"; return 1; }
+    [ "$(jq -r '.privateKey' "$BATS_TEST_TMPDIR/b.json")" = "$priv" ] || { echo "b.json 私钥错误"; return 1; }
+}
+
+# ---------- 端口规范化（OC-14） ----------
+
+@test "install_port_normalizes_leading_zeros_before_db" {
+    local inuse="${BATS_TEST_TMPDIR}/inuse.log"
+    : > "$inuse"
+    db_get() {
+        [[ "$2" == "port" ]] && printf '8080'
+        return 0
+    }
+    net_port_in_use() { printf '%s\n' "$1" >> "$inuse"; return 1; }
+
+    OC_ARG_PORT=08080 run ocp_vless_reality_port
+    [ "$status" -eq 0 ] || { echo "vless 端口协商失败：$output"; return 1; }
+    [ "$output" = "8080" ] || { echo "vless 端口未规范化：$output"; return 1; }
+
+    OC_ARG_PORT=08080 run ocp_snell_ask_port 6
+    [ "$status" -eq 0 ] || { echo "snell 端口协商失败：$output"; return 1; }
+    [ "$output" = "8080" ] || { echo "snell 端口未规范化：$output"; return 1; }
+
+    OC_ARG_PORT=08080 run ocp_ssrust_ask_port
+    [ "$status" -eq 0 ] || { echo "ss_rust 端口协商失败：$output"; return 1; }
+    [ "$output" = "8080" ] || { echo "ss_rust 端口未规范化：$output"; return 1; }
+
+    # 规范化后与旧端口 8080 相等，不该再查占用（否则重装会把自己误判成占用）
+    [ ! -s "$inuse" ] || { echo "规范化后仍查了占用：$(cat "$inuse")"; return 1; }
+
+    # ShadowTLS 入口端口同样走规范化
+    oc_ask() { printf '%s' "08080"; }
+    run ocp_ssrust_ask_stls_port 18080
+    [ "$status" -eq 0 ] || { echo "stls 端口协商失败：$output"; return 1; }
+    [ "$output" = "8080" ] || { echo "stls 端口未规范化：$output"; return 1; }
+}
+
+# ---------- dl_latest_tag 镜像优先（OC-09） ----------
+
+@test "dl_latest_tag_prefers_mirror_then_falls_back_to_direct" {
+    local log="${BATS_TEST_TMPDIR}/curl.log"
+    : > "$log"
+    OC_GH_PROXY="https://mirror.test/"
+    curl() {
+        local last="${!#}"
+        printf '%s\n' "$last" >> "$log"
+        if [[ "$last" == https://mirror.test/* ]]; then
+            [[ -n "${MIRROR_FAIL:-}" ]] && return 22
+            printf '{"tag_name":"%s"}\n' "${MIRROR_TAG:-v9.9.9}"
+        else
+            printf '{"tag_name":"%s"}\n' "${DIRECT_TAG:-v8.8.8}"
+        fi
+        return 0
+    }
+    local out mirror_url="https://mirror.test/https://api.github.com/repos/owner/repo/releases/latest"
+    local direct_url="https://api.github.com/repos/owner/repo/releases/latest"
+
+    out="$(dl_latest_tag owner/repo 2>/dev/null)"
+    [ "$out" = "v9.9.9" ] || { echo "镜像 tag 未生效：$out"; return 1; }
+    [ "$(wc -l < "$log" | tr -d ' ')" -eq 1 ] || { echo "镜像成功后仍请求了直连：$(cat "$log")"; return 1; }
+    [ "$(cat "$log")" = "$mirror_url" ] || { echo "未先走镜像：$(cat "$log")"; return 1; }
+
+    : > "$log"
+    out="$(MIRROR_FAIL=1 dl_latest_tag owner/repo 2>/dev/null)"
+    [ "$out" = "v8.8.8" ] || { echo "镜像失败未回退直连：$out"; return 1; }
+    [ "$(sed -n '1p' "$log")" = "$mirror_url" ] || { echo "回退顺序不是镜像→直连：$(cat "$log")"; return 1; }
+    [ "$(sed -n '2p' "$log")" = "$direct_url" ] || { echo "回退顺序不是镜像→直连：$(cat "$log")"; return 1; }
+}
+
+# ---------- _cert_choose_mode 数字解析（OC-15） ----------
+
+@test "cert_choose_mode_decimal_parsing_and_length_cap" {
+    local out err
+    out="$(printf '02\n' | _cert_choose_mode self 2>/dev/null)"
+    [ "$out" = "acme" ] || { echo "02 应选第 2 项（acme）：$out"; return 1; }
+    # 010 不是八进制 8，也不是有效的第 2 项
+    out="$(printf '010\n' | _cert_choose_mode self 2>/dev/null; echo "rc=$?")"
+    [[ "$out" == *"rc=1"* ]] || { echo "010 应被拒（收到：$out）"; return 1; }
+    # 08 不能再触发 bash 八进制报错，且要给「输入无效」提示
+    err="$(printf '08\n' | _cert_choose_mode self 2>&1 >/dev/null || true)"
+    [[ "$err" != *"value too great"* ]] || { echo "08 触发八进制报错：$err"; return 1; }
+    [[ "$err" == *"输入无效"* ]] || { echo "08 未提示输入无效：$err"; return 1; }
+}
+
+# ---------- ACME 安装后校验证书（OC-06） ----------
+
+@test "cert_acme_issue_failure_does_not_install_repo_cert" {
+    local root="$BATS_TEST_TMPDIR/acme-issue"
+    local outdir="$root/certs/issue.test" log="$root/acme.log" fake="$root/acme.sh"
+    mkdir -p "$outdir"
+    : > "$log"
+    cat > "$fake" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$log"
+if [[ "\$1" == "--issue" ]]; then
+    echo "simulated issue failure" >&2
+    exit 1
+fi
+exit 0
+EOF
+    chmod +x "$fake"
+    _cert_acme_bin() { printf '%s' "$fake"; }
+    _cert_acme_precheck() { return 0; }
+    net_port_in_use() { return 1; }
+
+    run cert_acme "issue.test" "$outdir"
+    [ "$status" -ne 0 ] || { echo "issue 失败却返回成功：$output"; return 1; }
+    [[ "$output" == *"ACME 申请失败"* ]] || { echo "未输出申请失败原因：$output"; return 1; }
+    ! grep -q -- '--install-cert' "$log" || { echo "issue 失败后仍调用 install-cert：$(cat "$log")"; return 1; }
+    [ ! -e "$outdir/cert.pem" ] && [ ! -e "$outdir/key.pem" ] || { echo "issue 失败仍落盘了仓库旧证书"; return 1; }
+}
+
+@test "cert_acme_rejects_installed_cert_with_wrong_domain" {
+    local root="$BATS_TEST_TMPDIR/acme-domain"
+    local outdir="$root/certs/example.test" log="$root/acme.log" fake="$root/acme.sh"
+    mkdir -p "$root"
+    : > "$log"
+    # 现有可恢复的旧证书对（old.test），以及 acme.sh 即将装出的不匹配证书（other.test）
+    cert_self "old.test" "$outdir" >/dev/null 2>&1 || skip "openssl 不可用"
+    cert_self "other.test" "$root/new" >/dev/null 2>&1 || skip "openssl 不可用"
+    cp -f "$outdir/cert.pem" "$root/old.crt"
+    cp -f "$outdir/key.pem" "$root/old.key"
+    cat > "$fake" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$log"
+if [[ "\$1" == "--install-cert" ]]; then
+    key=""; crt=""
+    while [[ \$# -gt 0 ]]; do
+        case "\$1" in
+            --key-file) key="\$2"; shift 2 ;;
+            --fullchain-file) crt="\$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    cp -f "$root/new/key.pem" "\$key" && cp -f "$root/new/cert.pem" "\$crt"
+fi
+exit 0
+EOF
+    chmod +x "$fake"
+    _cert_acme_bin() { printf '%s' "$fake"; }
+    _cert_acme_precheck() { return 0; }
+    net_port_in_use() { return 1; }
+
+    run cert_acme "example.test" "$outdir"
+    [ "$status" -ne 0 ] || { echo "域名不覆盖的证书被当成成功：$output"; return 1; }
+    [[ "$output" == *"不覆盖域名"* ]] || { echo "未说明域名不覆盖：$output"; return 1; }
+    cmp -s "$outdir/cert.pem" "$root/old.crt" || { echo "失败后未还原旧证书"; return 1; }
+    cmp -s "$outdir/key.pem" "$root/old.key" || { echo "失败后未还原旧私钥"; return 1; }
+}
+
+@test "cert_acme_rejects_expired_installed_cert" {
+    local root="$BATS_TEST_TMPDIR/acme-expired"
+    local outdir="$root/certs/example.test" log="$root/acme.log" fake="$root/acme.sh"
+    mkdir -p "$root"
+    : > "$log"
+    cert_self "example.test" "$root/new" >/dev/null 2>&1 || skip "openssl 不可用"
+    cat > "$fake" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$log"
+if [[ "\$1" == "--install-cert" ]]; then
+    key=""; crt=""
+    while [[ \$# -gt 0 ]]; do
+        case "\$1" in
+            --key-file) key="\$2"; shift 2 ;;
+            --fullchain-file) crt="\$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    cp -f "$root/new/key.pem" "\$key" && cp -f "$root/new/cert.pem" "\$crt"
+fi
+exit 0
+EOF
+    chmod +x "$fake"
+    _cert_acme_bin() { printf '%s' "$fake"; }
+    _cert_acme_precheck() { return 0; }
+    net_port_in_use() { return 1; }
+    # 模拟安装出的证书已过期：仅让 checkend 0 失败，其余 openssl 调用照常
+    openssl() {
+        if [[ "$*" == *"-checkend 0"* ]]; then return 1; fi
+        command openssl "$@"
+    }
+
+    run cert_acme "example.test" "$outdir"
+    [ "$status" -ne 0 ] || { echo "已过期证书被当成成功：$output"; return 1; }
+    [[ "$output" == *"已过期"* ]] || { echo "未说明证书过期：$output"; return 1; }
+    [ ! -e "$outdir/cert.pem" ] && [ ! -e "$outdir/key.pem" ] || { echo "失败后未清理半成品证书"; return 1; }
+}
+
+# ---------- 过时文案修正（OC-16） ----------
+
+@test "hints_reference_real_options_and_snell_major" {
+    local src="${BATS_TEST_DIRNAME}/../src"
+    ! grep -q -- '--no-shadowtls' "$src/proto/ss_rust.sh" || { echo "仍提示不存在的 --no-shadowtls"; return 1; }
+    ! grep -q '系统工具' "$src/proto/hysteria2.sh" || { echo "仍提示不存在的系统工具菜单"; return 1; }
+    ! grep -q '先在设置里配 gh_proxy' "$src/proto/vless_reality.sh" || { echo "仍提示不存在的设置入口"; return 1; }
+    grep -qF 'OC_GH_PROXY' "$src/proto/vless_reality.sh" || { echo "Xray 失败提示未给出真实镜像设置方式"; return 1; }
+    local body; body="$(declare -f proto_snell_install)"
+    [[ "$body" == *'Snell v${major} 安装完成'* ]] || { echo "Snell 安装完成文案仍硬编码 v6"; return 1; }
+}

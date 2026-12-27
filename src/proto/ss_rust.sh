@@ -94,7 +94,7 @@ ocp_ssrust_stls_arch() {
         amd64)  printf 'x86_64-unknown-linux-musl' ;;
         arm64)  printf 'aarch64-unknown-linux-musl' ;;
         armv7l) printf 'armv7-unknown-linux-musleabihf' ;;
-        i386)   oc_err "ShadowTLS 未提供 i386 构建；可用 --no-shadowtls 的安装方式跳过（i386 请选择不启用）" ;;
+        i386)   oc_err "ShadowTLS 未提供 i386 构建；安装时 ShadowTLS 提问选 N（--yes 默认不启用）即可跳过" ;;
         *)      oc_err "ShadowTLS 不支持当前架构：${OC_ARCH:-未知}" ;;
     esac
 }
@@ -127,10 +127,12 @@ ocp_ssrust_ask_port() {
         port="$(oc_ask "SS-Rust 监听端口（TCP+UDP）" "$def")"
     fi
     port="${port//[[:space:]]/}"
-    ocp_ssrust_port_ok "$port" || {
+    local norm
+    norm="$(_net_port_num "$port")" || {
         oc_err "端口不合法：${port:-空}（应为 1-65535 的整数）"
         return 1
     }
+    port="$norm"
     if [[ "$port" != "$old" ]]; then
         for proto in tcp udp; do
             if net_port_in_use "$port" "$proto"; then
@@ -155,10 +157,12 @@ ocp_ssrust_ask_stls_port() {
     fi
     port="$(oc_ask "ShadowTLS 监听端口（TCP）" "$def")"
     port="${port//[[:space:]]/}"
-    ocp_ssrust_port_ok "$port" || {
+    local norm
+    norm="$(_net_port_num "$port")" || {
         oc_err "端口不合法：${port:-空}"
         return 1
     }
+    port="$norm"
     if [[ "$port" == "$ss_port" ]]; then
         oc_err "ShadowTLS 端口不能与 SS-Rust 端口相同（都写 $ss_port）"
         return 1

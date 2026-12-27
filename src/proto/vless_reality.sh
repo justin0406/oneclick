@@ -57,8 +57,11 @@ ocp_vless_reality_port() {
         oc_err "没有找到可用端口（可指定 --port N）"
         return 1
     fi
-    # 唯一权威校验器：与其他协议共用 _net_port_num（含位数上限与前导零处理）
-    _net_port_num "$port" >/dev/null || { oc_err "端口不合法（需 1-65535）：$port"; return 1; }
+    # 唯一权威校验器：与其他协议共用 _net_port_num（含位数上限与前导零处理），
+    # 并用它返回的规范化值（--port 08080 入库为 8080）继续后续判断与落库。
+    local norm
+    norm="$(_net_port_num "$port")" || { oc_err "端口不合法（需 1-65535）：$port"; return 1; }
+    port="$norm"
     if [[ "$port" != "$old" ]] && net_port_in_use "$port" tcp; then
         if [[ -n "$OC_ARG_PORT" ]]; then
             alt="$(net_port_pick "$port" tcp)"
@@ -341,7 +344,7 @@ proto_vless_reality_install() {
     else
         asset="$(ocp_vless_reality_asset)" || oc_die "Xray 官方未提供该架构的预编译包：$OC_ARCH"
         ver="$(dl_latest_tag XTLS/Xray-core)"
-        [[ -z "$ver" ]] && oc_die "获取 Xray-core 版本失败（网络或 GitHub API 限流），可先在设置里配 gh_proxy"
+        [[ -z "$ver" ]] && oc_die "获取 Xray-core 版本失败（网络或 GitHub API 限流），可设环境变量 OC_GH_PROXY=<镜像前缀> 后重试"
         oc_info "下载 Xray-core $ver（$asset）..."
         tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-xray.XXXXXX")" || oc_die "创建临时目录失败"
         # Xray 每个资产都有同名 .dgst（内含 SHA2-256），下载即校验

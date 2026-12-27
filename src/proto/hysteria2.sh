@@ -284,7 +284,7 @@ proto_hysteria2_install() {
     tmpbin="$(mktemp)" || oc_die "无法创建临时文件"
     if ! ocp_hy2_fetch_bin "$tmpbin"; then
         rm -f -- "$tmpbin"
-        oc_die "Hysteria2 下载失败；请检查网络或在菜单「系统工具」里设置 GitHub 镜像后重试"
+        oc_die "Hysteria2 下载失败；请检查网络，或设环境变量 OC_GH_PROXY=<镜像前缀> 后重试"
     fi
     if ! ocp_hy2_check_elf "$tmpbin"; then
         rm -f -- "$tmpbin"

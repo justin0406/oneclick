@@ -118,7 +118,9 @@ db_get() {
 }
 
 db_set() {
-    _db_apply '.[$s][$k] = $v' --arg s "$1" --arg k "$2" --arg v "$3"
+    # 值走环境变量而不是 --arg：--arg 会把值放进 jq 的 argv，同机任何用户
+    # ps -ef / /proc/<pid>/cmdline 都能读到明文私钥/密码/UUID（与 OC_JQ_* 同做法）。
+    OC_DB_V="$3" _db_apply '.[$s][$k] = env.OC_DB_V' --arg s "$1" --arg k "$2"
 }
 
 db_del() {
@@ -172,7 +174,7 @@ db_unmark_installed() {
 db_setting() {
     local key="$1" val="${2:-}"
     if [[ $# -ge 2 ]]; then
-        _db_apply '.settings = ((.settings // {}) | .[$k] = $v)' --arg k "$key" --arg v "$val"
+        OC_DB_V="$val" _db_apply '.settings = ((.settings // {}) | .[$k] = env.OC_DB_V)' --arg k "$key"
     else
         db_get settings "$key" ""
     fi

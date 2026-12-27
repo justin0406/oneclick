@@ -698,8 +698,10 @@ main_menu() {
     while true; do
         oc_banner
         local c
-        OC_MENU_ZERO_LABEL="退出"
-        c="$(oc_menu "主菜单" \
+        # 「退出」只作用于主菜单这一次调用：写成独立赋值会让变量在 case 分支
+        # 运行子菜单（menu_install/menu_manage/...）期间仍保持「退出」，
+        # 所有子菜单的 0 项都显示成「退出」（实际是返回）。
+        c="$(OC_MENU_ZERO_LABEL="退出" oc_menu "主菜单" \
             "安装协议" \
             "节点管理" \
             "证书管理" \
@@ -713,7 +715,6 @@ main_menu() {
             4) menu_config ;;
             5) menu_backup ;;
         esac
-        unset OC_MENU_ZERO_LABEL
     done
 }
 

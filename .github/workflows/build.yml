@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# 顶层最小权限：build/lint/test 只需要读仓库内容
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
