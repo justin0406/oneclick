@@ -2615,7 +2615,19 @@ EOF
 @test "self_update_only_checks_interactively_and_respects_no_update" {
     local marker="$BATS_TEST_TMPDIR/curl.called"
     rm -f "$marker" "$OC_ROOT/.update_check"
-    curl() { : > "$marker"; return 7; }
+    # 用 PATH 上的假 curl 而不是 shell 函数：`oc_self_update` 先 `command -v curl`
+    # 才调用；精简容器（如 debian:13 冒烟镜像）没有真 curl，函数桩会永远走不到。
+    local fakebin="$BATS_TEST_TMPDIR/bin"
+    mkdir -p "$fakebin"
+    cat > "$fakebin/curl" <<'SH'
+#!/usr/bin/env bash
+: > "$CURL_MARKER"
+exit 7
+SH
+    chmod +x "$fakebin/curl"
+    export CURL_MARKER="$marker"
+    local saved_path="$PATH"
+    export PATH="$fakebin:$PATH"
     # bats 的 stdin/stdout 不是 TTY：默认跳过，不发请求、不写时间戳
     run oc_self_update
     [ "$status" -eq 0 ]
@@ -2625,6 +2637,7 @@ EOF
     OC_UPDATE_FORCE=1 run oc_self_update
     [ "$status" -eq 0 ]
     [ -e "$marker" ] || { echo "OC_UPDATE_FORCE 未触发检查"; return 1; }
+    export PATH="$saved_path"
     # --no-update 优先于强制
     rm -f "$marker"
     OC_NO_UPDATE=1 OC_UPDATE_FORCE=1 run oc_self_update
