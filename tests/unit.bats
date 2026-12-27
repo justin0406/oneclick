@@ -2615,6 +2615,8 @@ EOF
 @test "self_update_only_checks_interactively_and_respects_no_update" {
     local marker="$BATS_TEST_TMPDIR/curl.called"
     rm -f "$marker" "$OC_ROOT/.update_check"
+    # 容器冒烟会带 OC_NO_UPDATE=1 启动（防真实自更新）；本用例要自己验证该开关，先清掉继承值
+    unset OC_NO_UPDATE OC_JUST_UPDATED
     # 用 PATH 上的假 curl 而不是 shell 函数：`oc_self_update` 先 `command -v curl`
     # 才调用；精简容器（如 debian:13 冒烟镜像）没有真 curl，函数桩会永远走不到。
     local fakebin="$BATS_TEST_TMPDIR/bin"
