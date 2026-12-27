@@ -139,7 +139,7 @@ called="$(OC_SCAN_PREFIX_RE="^(${prefix_re})_" perl -ne '
     # (?:_)? 让 _net_port_num 这类下划线私有函数也参与扫描（去掉前导下划线后
     # 按同一前缀表匹配）；它们之间有真实互调，漏扫会让未定义函数检查出现假绿。
     my $pre = $ENV{OC_SCAN_PREFIX_RE};
-    while (/(?:^|[;&|({]|\$\(|&&|\|\|)\s*(?:(?:if|then|elif|else|do|while|until|!)\s+)?((?:_)?(?:[A-Za-z0-9_]+)_[A-Za-z0-9_]+)/g) {
+    while (/(?:^|[;&|(]|(?<!\$)\{|\$\(|&&|\|\|)\s*(?:(?:if|then|elif|else|do|while|until|!)\s+)?((?:_)?(?:[A-Za-z0-9_]+)_[A-Za-z0-9_]+)(?![A-Za-z0-9_]*\+?=)(?!\[)/g) {
         my $name = $1;
         (my $bare = $name) =~ s/^_//;
         if ($bare =~ /$pre/) { print "$name\n"; }

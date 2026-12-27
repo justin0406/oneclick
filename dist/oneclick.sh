@@ -946,6 +946,21 @@ dl_gh() {
     dl_fetch "https://github.com/$repo/releases/download/$tag/$asset" "$out"
 }
 
+# dl_ensure_xz —— .tar.xz 解压需要 xz（os_dep_install 的 base 里没有），按发行族补装
+dl_ensure_xz() {
+    command -v xz >/dev/null 2>&1 && return 0
+    oc_info "安装 xz（解开 .tar.xz 需要）..."
+    case "$(os_family)" in
+        debian) os_pkg_install xz-utils || return 1 ;;
+        rhel)   os_pkg_install xz || return 1 ;;
+        *)
+            oc_err "系统缺少 xz，且未识别的发行版，请手动安装 xz 后重试"
+            return 1
+            ;;
+    esac
+    command -v xz >/dev/null 2>&1
+}
+
 # dl_unzip <zip> <destdir>
 dl_unzip() {
     local zip="$1" dest="$2"
@@ -3459,6 +3474,415 @@ oc_service_cycle() {
     oc_wait_active "$unit"
 }
 
+# ===========================================================================
+# OC-11 第二阶段：公共渲染地址 / 安装与升级骨架
+# ===========================================================================
+
+# oc_server_ip —— 渲染用服务器地址：双栈遍历 OC_IP_OVERRIDE > share 层解析缓存 >
+#   db.settings.ip > 实时探测 net_primary_ip（取不到返回空串，由调用方报错）
+oc_server_ip() {
+    local ip
+    if [[ -n "${OC_IP_OVERRIDE:-}" ]]; then
+        printf '%s' "$OC_IP_OVERRIDE"
+        return 0
+    fi
+    # share 层已解析过地址列表且结果为空：这里不再各自重新探测（OC-07）
+    [[ "${OC_IPS_RESOLVED:-0}" == "1" ]] && return 0
+    ip="$(db_setting ip)"
+    if [[ -z "$ip" ]]; then
+        ip="$(net_primary_ip)"
+    fi
+    printf '%s' "$ip"
+}
+
+# oc_server_host —— 主机名片段：取不到 IP 返回 1；IPv6 加方括号（URI/Surge/Loon 用）
+oc_server_host() {
+    local ip
+    ip="$(oc_server_ip)"
+    [[ -z "$ip" ]] && return 1
+    [[ "$ip" == *:* ]] && ip="[${ip}]"
+    printf '%s' "$ip"
+}
+
+# oc_tls_insecure <key> —— 自签证书输出 1（客户端 skip-cert-verify），acme/existing 输出 0
+oc_tls_insecure() {
+    if [[ "$(db_get "$1" tls_mode self)" == "self" ]]; then
+        printf '1'
+    else
+        printf '0'
+    fi
+}
+
+# oc_install_guard <key> <label> —— 安装判重（OC-11 二期）
+# 返回 0 = 继续安装；1 = 已取消（调用方 `|| return 0`）。
+# 库里有记录但没登记 installed = 上次未完成，只警告并覆盖；已安装时 --yes 拒绝覆盖，
+# 交互模式二次确认（默认 n）。--yes 的拒绝文案由 --yes-msg 指定（各协议历史文案不同）。
+oc_install_guard() {
+    local key="$1" label="$2"; shift 2
+    local yes_msg=""
+    while (( $# > 0 )); do
+        case "$1" in
+            --yes-msg) yes_msg="${2:-}"; shift 2 ;;
+            *) oc_err "oc_install_guard: 未知参数 $1"; return 1 ;;
+        esac
+    done
+    db_has "$key" || return 0
+    if ! db_is_installed "$key"; then
+        oc_warn "检测到上次未完成的 ${label} 安装（配置残留），本次将覆盖"
+        return 0
+    fi
+    if [[ "${OC_YES:-0}" == "1" ]]; then
+        oc_die "${yes_msg:-${label} 已安装；非交互模式不覆盖，请先卸载后重装}"
+    fi
+    if ! oc_confirm "${label} 已安装，是否重新安装（覆盖配置）？" n; then
+        oc_info "已取消"
+        return 1
+    fi
+    return 0
+}
+
+# oc_save_public_ip —— 安装/升级后把探测到的公网 IPv4 写入 settings.ip（探测失败不写）
+oc_save_public_ip() {
+    local ip
+    ip="$(net_primary_ip)"
+    [[ -n "$ip" ]] && db_setting ip "$ip"
+    return 0
+}
+
+# oc_commit_secret <tmp> <cfg> [--keep-same]
+# 600 权限临时文件提交为正式配置：--keep-same 时内容无变化不重写（保留 mtime）。
+oc_commit_secret() {
+    local tmp="$1" cfg="$2" keep="${3:-}"
+    chmod 600 "$tmp" 2>/dev/null || true
+    if [[ "$keep" == "--keep-same" && -f "$cfg" ]] && cmp -s "$tmp" "$cfg"; then
+        rm -f -- "$tmp"
+        chmod 600 "$cfg" 2>/dev/null || true
+        return 0
+    fi
+    if ! mv -f -- "$tmp" "$cfg"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    chmod 600 "$cfg" 2>/dev/null || true
+}
+
+# oc_regen_restart <unit> [log-stream] —— regen 统一收尾：重启 + 轮询判活 + 失败打印日志
+# log-stream：svc_logs 的重定向目标（"2" 写到 stderr，缺省 stdout，保持各协议历史行为）
+oc_regen_restart() {
+    local unit="$1" stream="${2:-}"
+    if ! oc_service_cycle "$unit" restart; then
+        oc_err "重启后服务未运行，最近日志："
+        if [[ "$stream" == "2" ]]; then
+            svc_logs "$unit" 30 >&2
+        else
+            svc_logs "$unit" 30
+        fi
+        return 1
+    fi
+    return 0
+}
+
+# oc_cert_register_unit <sni> <unit> —— 重装可能换了域名：先摘旧登记，再登记当前域名
+oc_cert_register_unit() {
+    cert_unregister_user "$2" 2>/dev/null || true
+    cert_register_user "$1" "$2" 2>/dev/null || true
+}
+
+# oc_dl_fetch_extract <out> <url> <asset> <style> <static-sha> <digest> <kind> <member> [tmp-prefix] [missing-err]
+# 下载 + 校验 + 解包 + 落盘可执行文件的统一入口（OC-11 二期，安装与升级共用）：
+#   kind: raw（资产本身就是二进制）| zip | tar（.tar/.tar.gz）| tarxz（.tar.xz）
+#   校验顺序沿用 dl_verify_fetch：sidecar（直连）→ digest（直连，已取到则复用）→
+#   静态哈希表 → 结构校验；镜像且无哈希默认阻断。成功返回 0，<out> 为 755 可执行文件；
+#   失败已 oc_err 并返回 1（具体场景的补充文案由调用方给出）。
+oc_dl_fetch_extract() {
+    local out="$1" url="$2" asset="$3" style="$4" static_sha="${5:-}" digest="${6:-}"
+    local kind="$7" member="${8:-}" tpl="${9:-oneclick-dl}" missing_err="${10:-}"
+    local tmp archive got
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/${tpl}.XXXXXX")" || { oc_err "创建临时目录失败"; return 1; }
+    archive="$tmp/$asset"
+    if ! dl_verify_fetch "$url" "$archive" "$style" "$asset" "$static_sha" "$digest"; then
+        rm -rf -- "$tmp"
+        return 1
+    fi
+    case "$kind" in
+        raw)
+            got="$archive"
+            ;;
+        zip)
+            if ! dl_unzip "$archive" "$tmp/x"; then
+                rm -rf -- "$tmp"; return 1
+            fi
+            ;;
+        tar|tarxz)
+            if [[ "$kind" == "tarxz" ]] && ! dl_ensure_xz; then
+                rm -rf -- "$tmp"; return 1
+            fi
+            if ! dl_untar "$archive" "$tmp/x"; then
+                rm -rf -- "$tmp"; return 1
+            fi
+            ;;
+        *)
+            rm -rf -- "$tmp"
+            oc_err "oc_dl_fetch_extract: 未知解包类型 $kind"
+            return 1
+            ;;
+    esac
+    if [[ "$kind" != "raw" ]]; then
+        if [[ -f "$tmp/x/$member" ]]; then
+            got="$tmp/x/$member"
+        else
+            got="$(find "$tmp/x" -type f -name "$member" 2>/dev/null | head -1)"
+        fi
+        if [[ -z "$got" || ! -f "$got" ]]; then
+            rm -rf -- "$tmp"
+            oc_err "${missing_err:-压缩包内未找到 ${member} 可执行文件}"
+            return 1
+        fi
+    fi
+    if [[ ! -f "$got" || ! -s "$got" ]] || ! cp -f -- "$got" "$out" || ! chmod 755 "$out"; then
+        rm -rf -- "$tmp"
+        oc_err "写入 ${out} 失败"
+        return 1
+    fi
+    rm -rf -- "$tmp"
+}
+
+# oc_check_singbox_config / oc_check_xray_config / oc_check_bin_version —— 升级关卡一自检
+# 统一签名 <bin> <cfg>；输出交给 oc_upgrade_flow 截取末 10 行。
+oc_check_singbox_config() { "$1" check -c "$2" 2>&1; }
+oc_check_xray_config() { "$1" run -test -c "$2" 2>&1; }
+oc_check_bin_version() { "$1" version 2>&1 | head -n 5; }
+
+# _oc_up_ver_basename <tag> —— hy2 风格 tag（app/v2.13.0）→ 纯版本号 2.13.0
+_oc_up_ver_basename() {
+    local t="$1"
+    t="${t##*/}"
+    printf '%s' "${t#v}"
+}
+
+# oc_upgrade_flow <label> [选项] —— 单二进制「GitHub Release 最新版」升级模板方法（OC-11 二期）
+# 步骤：检查已装 →（架构）→ 查最新 tag → 已最新则退出 → 下载校验解包 → 备份并原子替换
+#       → 关卡一自检 → 重启判活 → 关卡二附加检查 → 失败回滚并重启旧版 → commit + 落库
+# 选项：
+#   --key KEY                 协议 key（默认取已装校验 / unit / db 字段）
+#   --title NAME              中文展示名（未安装文案 / 默认成功文案）
+#   --bin PATH                目标二进制（默认 $OC_BIN_DIR/<label>）
+#   --unit UNIT               默认 oc_unit_name <key>
+#   --repo OWNER/REPO         dl_latest_tag 查询的 GitHub 仓库
+#   --tag-fn FN               dl_latest_tag 为空时的兜底源（如 hy2 官方 API）
+#   --ver-fn FN               tag → 版本号函数（默认 ${tag#v}；hy2 传 _oc_up_ver_basename）
+#   --arch-fn FN              架构 → 资产架构段（在查版本前执行，失败报 --arch-err）
+#   --arch-err MSG            不支持当前架构时的错误文案
+#   --asset-tpl STR           资产名模板，占位符 {ver} {arch} {tag}
+#   --asset-fn FN             或由函数直接产出资产名（覆盖 --arch-fn 的架构段用途）
+#   --url-tpl STR             下载地址模板，占位符 {repo} {tag} {ver} {arch} {asset}
+#   --style STYLE             无 digest 时的 sidecar 校验方式：dgst|hashlist|plain|none
+#   --static-fn FN            钉死版本静态哈希：FN <asset> 输出 sha
+#   --no-digest               不查 release API digest（非 GitHub 源，如 dl.nssurge.com）
+#   --extract KIND            raw|zip|tar|tarxz
+#   --member NAME             压缩包内可执行文件名
+#   --cfg PATH                关卡一自检用的配置文件路径
+#   --check-fn FN             关卡一：FN <bin> <cfg>，失败自动回滚并重启旧版
+#   --extra-gate-fn FN        关卡二附加检查：重启并确认存活后再跑，失败同样回滚
+#   --extra-gate-active-only  仅升级前 was_active=1 时跑附加检查（mieru RUNNING）
+#   --pre-fn FN               取版本前的无参钩子（mieru reset-failed）
+#   --report NAME             _oc_upgrade_report 的内核名
+#   --ok-msg MSG              成功文案；--quiet-ok 表示不打印成功行（ss_rust 分步升级）
+#   --db-field FIELD          成功后 db_set <key> <field> <newver>
+# 返回：0 成功/已最新；1 失败（已尝试回滚）
+oc_upgrade_flow() {
+    local label="$1"; shift
+    local key="" title="" bin="" unit="" repo="" tag_fn="" ver_fn="" arch_fn="" arch_err=""
+    local asset_tpl="" asset_fn="" url_tpl="https://github.com/{repo}/releases/download/{tag}/{asset}"
+    local style="none" static_fn="" no_digest=0 extract="raw" member="" tmp_prefix="oneclick-up"
+    local cfg="" check_fn="" extra_gate_fn="" extra_gate_active_only=0 pre_fn=""
+    local report="" ok_msg="" quiet_ok=0 db_field="" missing_err=""
+    local opt val
+    while (( $# > 0 )); do
+        opt="$1"; val="${2:-}"
+        case "$opt" in
+            --key) key="$val"; shift 2 ;;
+            --title) title="$val"; shift 2 ;;
+            --bin) bin="$val"; shift 2 ;;
+            --unit) unit="$val"; shift 2 ;;
+            --repo) repo="$val"; shift 2 ;;
+            --tag-fn) tag_fn="$val"; shift 2 ;;
+            --ver-fn) ver_fn="$val"; shift 2 ;;
+            --arch-fn) arch_fn="$val"; shift 2 ;;
+            --arch-err) arch_err="$val"; shift 2 ;;
+            --asset-tpl) asset_tpl="$val"; shift 2 ;;
+            --asset-fn) asset_fn="$val"; shift 2 ;;
+            --url-tpl) url_tpl="$val"; shift 2 ;;
+            --style) style="$val"; shift 2 ;;
+            --static-fn) static_fn="$val"; shift 2 ;;
+            --no-digest) no_digest=1; shift ;;
+            --extract) extract="$val"; shift 2 ;;
+            --member) member="$val"; shift 2 ;;
+            --tmp-prefix) tmp_prefix="$val"; shift 2 ;;
+            --missing-err) missing_err="$val"; shift 2 ;;
+            --cfg) cfg="$val"; shift 2 ;;
+            --check-fn) check_fn="$val"; shift 2 ;;
+            --extra-gate-fn) extra_gate_fn="$val"; shift 2 ;;
+            --extra-gate-active-only) extra_gate_active_only=1; shift ;;
+            --pre-fn) pre_fn="$val"; shift 2 ;;
+            --report) report="$val"; shift 2 ;;
+            --ok-msg) ok_msg="$val"; shift 2 ;;
+            --quiet-ok) quiet_ok=1; shift ;;
+            --db-field) db_field="$val"; shift 2 ;;
+            *) oc_err "oc_upgrade_flow: 未知参数 $opt"; return 1 ;;
+        esac
+    done
+    oc_require_root
+    [[ -n "${OC_ARCH:-}" ]] || os_detect
+    (( ${#key} > 0 )) || { oc_err "oc_upgrade_flow: 缺少 --key"; return 1; }
+    title="${title:-${OC_PROTO_TITLE[$key]:-$label}}"
+    if ! db_is_installed "$key"; then
+        oc_err "${title} 未安装；请用 --install ${key}"
+        return 1
+    fi
+    bin="${bin:-$OC_BIN_DIR/$label}"
+    unit="${unit:-$(oc_unit_name "$key")}"
+    local was_active=0
+    svc_is_active "$unit" && was_active=1
+    if [[ -n "$pre_fn" ]]; then "$pre_fn"; fi
+    local cur tag newver arch="" asset url static_sha="" digest="" tmp newbin bak now cout
+    if [[ -n "$arch_fn" ]]; then
+        arch="$("$arch_fn")" || { oc_err "${arch_err:-${title} 不支持当前架构：${OC_ARCH:-未知}}"; return 1; }
+    fi
+    if [[ -n "$asset_fn" ]]; then
+        asset="$("$asset_fn")" || { oc_err "${arch_err:-${title} 不支持当前架构：${OC_ARCH:-未知}}"; return 1; }
+    fi
+    cur="$(oc_bin_version "$bin" || true)"
+    tag="$(dl_latest_tag "$repo")"
+    if [[ -z "$tag" && -n "$tag_fn" ]]; then tag="$("$tag_fn")"; fi
+    if [[ -z "$tag" ]]; then
+        oc_err "取不到 ${label} 最新版本号（网络或 API 限流）"
+        return 1
+    fi
+    if [[ -n "$ver_fn" ]]; then newver="$("$ver_fn" "$tag")"; else newver="${tag#v}"; fi
+    if [[ -n "$cur" && "$cur" == "$newver" ]]; then
+        oc_ok "${label} 已是最新：${cur}"
+        return 0
+    fi
+    oc_info "${label}：${cur:-未知} → ${newver}"
+    if [[ -z "$asset" ]]; then
+        asset="${asset_tpl:-${label}}"
+        asset="${asset//\{ver\}/$newver}"
+        asset="${asset//\{arch\}/$arch}"
+        asset="${asset//\{tag\}/$tag}"
+    fi
+    url="$url_tpl"
+    url="${url//\{repo\}/$repo}"
+    url="${url//\{tag\}/$tag}"
+    url="${url//\{ver\}/$newver}"
+    url="${url//\{arch\}/$arch}"
+    url="${url//\{asset\}/$asset}"
+    if (( ! no_digest )) && [[ -n "$repo" ]]; then
+        digest="$(dl_asset_digest "$repo" "$tag" "$asset")"
+    fi
+    local use_style="$style"
+    [[ -n "$digest" ]] && use_style="none"
+    if [[ -n "$static_fn" ]]; then static_sha="$("$static_fn" "$asset")"; fi
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/${tmp_prefix}.XXXXXX")" || return 1
+    newbin="$tmp/newbin"
+    if ! oc_dl_fetch_extract "$newbin" "$url" "$asset" "$use_style" "$static_sha" "$digest" \
+            "$extract" "$member" "$tmp_prefix" "$missing_err"; then
+        rm -rf -- "$tmp"
+        return 1
+    fi
+    bak="$(oc_upgrade_begin "$bin")" || { rm -rf -- "$tmp"; return 1; }
+    if ! oc_upgrade_install "$newbin" "$bin"; then
+        rm -rf -- "$tmp"; oc_upgrade_rollback "$bak" "$bin"; return 1
+    fi
+    rm -rf -- "$tmp"
+
+    # 关卡一：新二进制能否解析现有配置 / 能否运行
+    if [[ -n "$check_fn" ]]; then
+        if ! cout="$("$check_fn" "$bin" "$cfg" 2>&1)"; then
+            oc_err "新版本 ${label} 无法通过现有配置校验，正在回滚："
+            printf '%s\n' "$cout" | tail -n 10 >&2
+            oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
+            oc_err "已回滚到 ${cur:-旧版本}"
+            return 1
+        fi
+    fi
+
+    # 关卡二：重启后存活（+ 可选的附加检查，如 mieru 代理回到 RUNNING）
+    if ! oc_upgrade_service_restart "$unit" "$was_active"; then
+        oc_err "新版本 ${label} 启动失败，正在回滚："
+        svc_logs "$unit" 20 >&2
+        oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
+        oc_err "已回滚到 ${cur:-旧版本}"
+        return 1
+    fi
+    if [[ -n "$extra_gate_fn" ]] && { (( ! extra_gate_active_only )) || [[ "$was_active" == "1" ]]; }; then
+        if ! "$extra_gate_fn"; then
+            oc_err "新版本 ${label} 启动后检查未通过，正在回滚："
+            svc_logs "$unit" 20 >&2
+            oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
+            oc_err "已回滚到 ${cur:-旧版本}"
+            return 1
+        fi
+    fi
+
+    oc_upgrade_commit "$bak"
+    [[ -n "$db_field" ]] && db_set "$key" "$db_field" "$newver"
+    now="$(oc_bin_version "$bin" || true)"
+    _oc_upgrade_report "${report:-$label}" "$cur" "$now"
+    (( quiet_ok )) || oc_ok "${ok_msg:-${title} 内核已升级并重启}"
+    return 0
+}
+
+# oc_arch_require "<允许的 OC_ARCH 空格列表>" "<不支持时的错误文案>"
+# 架构白名单校验（OC-11 二期）：不匹配直接 oc_die。返回 0 时调用方继续。
+oc_arch_require() {
+    local allowed=" $1 " msg="$2"
+    [[ "$allowed" == *" ${OC_ARCH:-} "* ]] && return 0
+    oc_die "$msg"
+}
+
+# oc_install_cert_ensure —— 安装期证书准备（hy2/anytls 共用）：
+# 校验 --cert-mode → cert_ensure（按域名共享/签发）→ 确认 cert/key 文件就位。
+# 结果直接读 cert_ensure 写入的全局 CERT_PATH / KEY_PATH / SNI / CERT_MODE。
+oc_install_cert_ensure() {
+    local mode="${OC_ARG_CERT_MODE:-}"
+    case "$mode" in
+        ''|self|acme|existing) ;;
+        *) oc_die "无效的证书方式：${mode}（可选 self/acme/existing）" ;;
+    esac
+    if ! cert_ensure "${OC_ARG_SNI:-${OC_ARG_DOMAIN:-}}" "$mode"; then
+        oc_die "证书准备失败，安装已中止（未写入任何配置）"
+    fi
+    if [[ -z "${CERT_PATH:-}" || -z "${KEY_PATH:-}" || ! -f "${CERT_PATH:-}" || ! -f "${KEY_PATH:-}" ]]; then
+        oc_die "证书文件缺失（cert=${CERT_PATH:-空} key=${KEY_PATH:-空}），安装已中止"
+    fi
+    return 0
+}
+
+# oc_install_start_unit <unit> <label> <die-msg> [2]
+# 安装期启动服务：oc_service_cycle start（enable→stop→start→轮询判活）；
+# 失败打印最近日志并 oc_die（第 4 参 "2" 把日志送 stderr，保持 hy2 历史行为）。
+oc_install_start_unit() {
+    local unit="$1" label="$2" msg="$3" stream="${4:-}"
+    if ! oc_service_cycle "$unit" start; then
+        oc_err "${label} 启动失败，最近日志："
+        if [[ "$stream" == "2" ]]; then svc_logs "$unit" 30 >&2; else svc_logs "$unit" 30; fi
+        oc_die "$msg"
+    fi
+    oc_ok "服务已启动：${unit}"
+}
+
+# oc_regen_begin <key> <title> —— regen 统一入口：root + 已装校验（可恢复失败：oc_err+return 1）
+oc_regen_begin() {
+    local key="$1" title="$2"
+    oc_require_root
+    db_is_installed "$key" || {
+        oc_err "${title} 未安装，无法重生成配置"
+        return 1
+    }
+    return 0
+}
+
 # ===== src/proto/vless_reality.sh =====
 # proto/vless_reality.sh —— VLESS + REALITY（Xray-core 官方内核）
 # REALITY 不落地证书：借用目标站真实 TLS 握手，不需要证书库参与；
@@ -3514,9 +3938,7 @@ ocp_vless_reality_port() {
 #   3) 它必须是真站点、TLS 1.3、支持 h2、且（我们的链接带 support-x25519mlkem768）
 #      最好支持 X25519MLKEM768：www.debian.org 实测 TLSv1.3 + h2 + X25519MLKEM768 全中，
 #      且是 MIT 自己的源站（AS3），不经 CDN。
-ocp_vless_reality_dest_default() {
-    printf '%s' "${OC_ARG_SNI:-www.debian.org}"
-}
+ocp_vless_reality_dest_default() { printf '%s' "${OC_ARG_SNI:-www.debian.org}"; }
 
 # Xray 会告警的目标特征（命中只提示，不拦——用户可能就是要用某个大站）
 ocp_vless_reality_dest_warn() {
@@ -3626,45 +4048,15 @@ ocp_vless_reality_cfg_write() {
         oc_err "生成 Xray 配置失败（jq 出错）"
         return 1
     fi
-    chmod 600 "$tmp"
-    if ! mv -f "$tmp" "$cfg"; then
-        rm -f "$tmp"
+    if ! oc_commit_secret "$tmp" "$cfg"; then
         oc_err "写入 Xray 配置失败：$cfg"
         return 1
     fi
-    chmod 600 "$cfg"
     printf '%s' "$cfg"
 }
 
-# 服务器地址：db.settings.ip 优先，其次实时探测（IPv6 原样返回，由调用方决定是否加方括号）
-ocp_vless_reality_ip() {
-    local ip
-    # 双栈输出时由外层设置 OC_IP_OVERRIDE 指定本次渲染用的地址
-    if [[ -n "${OC_IP_OVERRIDE:-}" ]]; then
-        printf '%s' "$OC_IP_OVERRIDE"
-        return 0
-    fi
-    # share 层已解析过地址列表且结果为空：这里不再各自重新探测（OC-07）
-    [[ "${OC_IPS_RESOLVED:-0}" == "1" ]] && return 0
-    ip="$(db_get settings ip "")"
-    [[ -z "$ip" ]] && ip="$(net_primary_ip)"
-    printf '%s' "$ip"
-}
-
-# 主机名片段：取不到 IP 返回 1（调用方据此报错，不产出坏节点）；
-# IPv6 加方括号后才能拼进 URI / Surge / Loon 行。
-ocp_vless_reality_host() {
-    local ip
-    ip="$(ocp_vless_reality_ip)"
-    [[ -z "$ip" ]] && return 1
-    [[ "$ip" == *:* ]] && ip="[${ip}]"
-    printf '%s' "$ip"
-}
-
 # 渲染/重生成前统一校验 UUID（OC-05）：必须是标准 8-4-4-4-12 十六进制
-ocp_vless_reality_creds_ok() {
-    oc_cred_ok vless_reality uuid "$(db_get vless_reality uuid "")"
-}
+ocp_vless_reality_creds_ok() { oc_cred_ok vless_reality uuid "$(db_get vless_reality uuid "")"; }
 
 # 传输方式：tcp（TCP + xtls-rprx-vision，默认）或 xhttp（Xray ≥24.10.31）。
 # 老版本状态库里没有 transport 字段，一律按 tcp 处理，保证既有安装行为不变。
@@ -3718,38 +4110,23 @@ proto_vless_reality_meta() {
 
 proto_vless_reality_install() {
     local key="vless_reality"
-    local dir unit bin cfg port uuid sid sni dest priv pub ip transport path
+    local dir unit bin cfg port uuid sid sni dest priv pub transport path
     local ver="" asset tmp kp
     local -a kv=()
-
     oc_require_root
     os_detect
-
-    if db_has "$key"; then
-        if ! db_is_installed "$key"; then
-            oc_warn "检测到上次未完成的 VLESS-Reality 安装（配置残留），本次将覆盖"
-        elif [[ "$OC_YES" == "1" ]]; then
-            oc_die "VLESS-Reality 已安装（--yes 模式不覆盖；请先 --uninstall）"
-        elif ! oc_confirm "VLESS-Reality 已安装，是否重新安装（覆盖配置）？" n; then
-            oc_info "已取消安装"
-            return 0
-        fi
-    fi
-
+    oc_install_guard "$key" "VLESS-Reality" \
+        --yes-msg "VLESS-Reality 已安装（--yes 模式不覆盖；请先 --uninstall）" || return 0
     oc_title "安装 VLESS-Reality"
     os_dep_install base || oc_die "系统依赖安装失败"
-
     # 端口先判，避免下载完才发现被占用
     port="$(ocp_vless_reality_port)" || return 1
-
     # dest 与端口一起问完再下载：以前放在下载之后，是唯一"下载完才突然要输入"的提问，
-    # 提示又被 $(...) 吞掉，实际表现就是安装无声卡住、按一次回车才继续。
+    # 提示又被 $({...}) 吞掉，实际表现就是安装无声卡住、按一次回车才继续。
     ocp_vless_reality_dest
-    sni="$VLR_SNI"
-    dest="$VLR_DEST"
+    sni="$VLR_SNI"; dest="$VLR_DEST"
     [[ -n "$sni" && -n "$dest" ]] || oc_die "REALITY dest 获取失败"
     oc_kv "伪装目标" "$dest"
-
     # 传输方式与 dest 一起在下载前问完，避免"下载完才突然要输入"
     transport="$(ocp_vless_reality_decide_transport)" || return 1
     path=""
@@ -3760,7 +4137,6 @@ proto_vless_reality_install() {
     else
         oc_kv "传输方式" "TCP + Vision"
     fi
-
     bin="$OC_BIN_DIR/xray"
     if [[ -x "$bin" ]] && "$bin" version >/dev/null 2>&1; then
         ver="$("$bin" version 2>/dev/null | head -n1 | awk '{print $2}')"
@@ -3770,85 +4146,47 @@ proto_vless_reality_install() {
         ver="$(dl_latest_tag XTLS/Xray-core)"
         [[ -z "$ver" ]] && oc_die "获取 Xray-core 版本失败（网络或 GitHub API 限流），可设环境变量 OC_GH_PROXY=<镜像前缀> 后重试"
         oc_info "下载 Xray-core $ver（$asset）..."
-        tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-xray.XXXXXX")" || oc_die "创建临时目录失败"
         # Xray 每个资产都有同名 .dgst（内含 SHA2-256），下载即校验
-        if ! dl_verify_fetch "https://github.com/XTLS/Xray-core/releases/download/$ver/$asset" \
-                "$tmp/xray.zip" dgst "$asset"; then
-            rm -rf "$tmp"
+        oc_dl_fetch_extract "$bin" "https://github.com/XTLS/Xray-core/releases/download/$ver/$asset" \
+            "$asset" dgst "" "" zip xray oneclick-xray-dl "压缩包内未找到 xray 可执行文件" ||
             oc_die "Xray-core 下载或校验失败"
-        fi
-        if ! dl_unzip "$tmp/xray.zip" "$tmp/unzip"; then
-            rm -rf "$tmp"
-            oc_die "Xray-core 解压失败"
-        fi
-        if [[ ! -f "$tmp/unzip/xray" ]]; then
-            rm -rf "$tmp"
-            oc_die "压缩包内未找到 xray 可执行文件"
-        fi
-        if ! cp -f "$tmp/unzip/xray" "$bin" || ! chmod 755 "$bin"; then
-            rm -rf "$tmp"
-            oc_die "安装 xray 到 $bin 失败"
-        fi
-        rm -rf "$tmp"
         if ! "$bin" version >/dev/null 2>&1; then
             oc_die "xray 无法执行（CPU 架构不匹配？）"
         fi
         oc_ok "xray 已安装：$("$bin" version 2>/dev/null | head -n1)"
     fi
-
-    # XHTTP 传输自 Xray v24.10.31 才有；老内核会在配置自检时报
-    # "unknown transport protocol: xhttp"，这里提前给出可执行的结论
+    # XHTTP 传输自 Xray v24.10.31 才有；提前给出可执行的结论
     if [[ "$transport" == "xhttp" && -n "$ver" ]] && oc_version_gt 24.10.31 "$ver"; then
         oc_die "XHTTP 传输需要 Xray ≥24.10.31，当前 ${ver}；请先升级内核（--upgrade vless_reality）或改用 --transport tcp"
     fi
-
     uuid="$(os_uuid)"
     sid="$(os_random_hex 4)"
     sid="${sid:0:8}"
     [[ -n "$sid" ]] || oc_die "生成 shortId 失败"
-
     kp="$(ocp_vless_reality_keys)" || oc_die "REALITY 密钥对生成失败"
     priv="$(printf '%s\n' "$kp" | sed -n '1p')"
     pub="$(printf '%s\n' "$kp" | sed -n '2p')"
     [[ -n "$priv" && -n "$pub" ]] || oc_die "REALITY 密钥为空"
-
     # 私钥第一时间落库（一次批量写），避免安装中断后私钥只剩内存/半截文件
     db_set_many "$key" private_key "$priv" public_key "$pub" uuid "$uuid" short_id "$sid"
-
     dir="$(oc_proto_dir "$key")"
-    if ! cfg="$(ocp_vless_reality_cfg_write "$port" "$uuid" "$priv" "$sni" "$sid" "$dest" "$transport" "$path")"; then
+    cfg="$(ocp_vless_reality_cfg_write "$port" "$uuid" "$priv" "$sni" "$sid" "$dest" "$transport" "$path")" ||
         oc_die "写入配置失败（目录：$dir）"
-    fi
     oc_ok "配置已写入：$cfg"
-
     if ! "$bin" run -test -c "$cfg" >/dev/null 2>&1; then
         oc_err "Xray 配置自检失败，输出如下："
         "$bin" run -test -c "$cfg" 2>&1 | tail -n 20 >&2
         oc_die "已中止（配置保留在 $cfg 供排查）"
     fi
-
     unit="$(oc_unit_name "$key")"
     svc_create "$unit" "$bin run -c $cfg" "OneClick VLESS-Reality (Xray-core)"
-    # 重装时先 stop 再 start（oc_service_cycle start），否则 svc_start 空操作、仍跑旧配置
-    if ! oc_service_cycle "$unit" start; then
-        oc_err "VLESS-Reality 启动失败，最近日志："
-        svc_logs "$unit" 30 >&2
-        oc_die "安装中止（配置保留在 $cfg）"
-    fi
-    oc_ok "服务已启动：$unit"
-
+    oc_install_start_unit "$unit" "VLESS-Reality" "安装中止（配置保留在 $cfg）" 2
     kv=(port "$port" server_name "$sni" dest "$dest" transport "$transport" xhttp_path "$path")
-    if [[ "$transport" == "xhttp" ]]; then
-        kv+=(flow "")
-    else
-        kv+=(flow "xtls-rprx-vision")
-    fi
+    if [[ "$transport" == "xhttp" ]]; then kv+=(flow ""); else kv+=(flow "xtls-rprx-vision"); fi
     kv+=(version "$ver" created "$(os_now)")
     db_set_many "$key" "${kv[@]}"
     db_mark_installed "$key"
-    ip="$(net_primary_ip)"
-    [[ -n "$ip" ]] && db_setting ip "$ip"
-
+    oc_save_public_ip
     oc_hr
     oc_ok "VLESS-Reality 安装完成"
     oc_kv "服务单元" "$unit"
@@ -3875,140 +4213,70 @@ proto_vless_reality_uninstall() {
         --done "VLESS-Reality 已卸载"
 }
 
-# 升级 xray 内核。只换二进制，不动配置。
-# 两道关卡：换完先用新二进制跑 `xray run -test` 校验现有配置；重启后确认存活。
+# 升级 xray 内核（模板方法见 oc_upgrade_flow）。只换二进制，不动配置；
+# 关卡一用新二进制跑 `xray run -test` 校验现有配置，关卡二重启判活，
 # 任一关失败都还原旧版本并重启，备份保留到确认存活为止。
 proto_vless_reality_upgrade() {
-    local key="vless_reality" bin cfg unit asset tag digest tmp cur newver bak now
-    oc_require_root
-    os_detect
-    if ! db_is_installed "$key"; then
-        oc_err "VLESS-Reality 未安装；请用 --install vless_reality"
-        return 1
-    fi
-    bin="$OC_BIN_DIR/xray"
-    cfg="$(oc_proto_dir "$key")/config.json"
-    unit="$(oc_unit_name "$key")"
-    local was_active=0
-    svc_is_active "$unit" && was_active=1
-    asset="$(ocp_vless_reality_asset)" || { oc_err "当前架构 ${OC_ARCH} 无 Xray 预编译包"; return 1; }
-
-    cur="$(oc_bin_version "$bin" || true)"
-    tag="$(dl_latest_tag XTLS/Xray-core)"
-    [[ -n "$tag" ]] || { oc_err "取不到 Xray-core 最新版本号（网络或 API 限流）"; return 1; }
-    newver="${tag#v}"
-    if [[ -n "$cur" && "$cur" == "$newver" ]]; then
-        oc_ok "xray 已是最新：$cur"
-        return 0
-    fi
-    oc_info "xray：${cur:-未知} → ${newver}"
-
-    tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-xray-up.XXXXXX")" || return 1
-    digest="$(dl_asset_digest XTLS/Xray-core "$tag" "$asset")"
-    if [[ -n "$digest" ]]; then
-        dl_verify_fetch "https://github.com/XTLS/Xray-core/releases/download/$tag/$asset" \
-            "$tmp/xray.zip" none "$asset" "" "$digest" || { rm -rf "$tmp"; return 1; }
-    else
-        dl_verify_fetch "https://github.com/XTLS/Xray-core/releases/download/$tag/$asset" \
-            "$tmp/xray.zip" dgst "$asset" || { rm -rf "$tmp"; return 1; }
-    fi
-    if ! dl_unzip "$tmp/xray.zip" "$tmp/x" || [[ ! -f "$tmp/x/xray" ]]; then
-        rm -rf "$tmp"; oc_err "解压后未找到 xray 可执行文件"; return 1
-    fi
-
-    bak="$(oc_upgrade_begin "$bin")" || { rm -rf "$tmp"; return 1; }
-    if ! oc_upgrade_install "$tmp/x/xray" "$bin"; then
-        rm -rf "$tmp"; oc_upgrade_rollback "$bak" "$bin"
-        return 1
-    fi
-    rm -rf "$tmp"
-
-    # 关卡一：新二进制能否解析现有配置
-    if ! "$bin" run -test -c "$cfg" >/dev/null 2>&1; then
-        oc_err "新版本 xray 无法通过现有配置自检，正在回滚："
-        "$bin" run -test -c "$cfg" 2>&1 | tail -n 10 >&2
-        oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
-        oc_err "已回滚到 ${cur:-旧版本}"
-        return 1
-    fi
-
-    # 关卡二：重启后是否存活
-    if ! oc_upgrade_service_restart "$unit" "$was_active"; then
-        oc_err "新版本 xray 启动失败，正在回滚："
-        svc_logs "$unit" 20 >&2
-        oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
-        oc_err "已回滚到 ${cur:-旧版本}"
-        return 1
-    fi
-
-    oc_upgrade_commit "$bak"
-    now="$(oc_bin_version "$bin" || true)"
-    _oc_upgrade_report "xray" "$cur" "$now"
-    oc_ok "VLESS-Reality 内核已升级并重启"
+    oc_upgrade_flow "xray" \
+        --key vless_reality --title "VLESS-Reality" --bin "$OC_BIN_DIR/xray" \
+        --cfg "$(oc_proto_dir vless_reality)/config.json" \
+        --repo XTLS/Xray-core --asset-fn ocp_vless_reality_asset \
+        --arch-err "当前架构 ${OC_ARCH} 无 Xray 预编译包" \
+        --style dgst --extract zip --member xray --tmp-prefix oneclick-xray-up \
+        --missing-err "解压后未找到 xray 可执行文件" \
+        --check-fn oc_check_xray_config \
+        --report xray --ok-msg "VLESS-Reality 内核已升级并重启"
 }
 
-proto_vless_reality_status() {
-    proto_status_std vless_reality
+proto_vless_reality_status() { proto_status_std vless_reality; }
+
+# 渲染公共装载（OC-11 二期）：已装/凭据校验 + 节点字段载入 N_* 全局
+# 用法：ocp_vless_reality_load host|ip
+ocp_vless_reality_load() {
+    local key="vless_reality"
+    if ! db_has "$key"; then oc_err "VLESS-Reality 未安装"; return 1; fi
+    ocp_vless_reality_creds_ok || return 1
+    if [[ "${1:-ip}" == "host" ]]; then
+        N_HOST="$(oc_server_host)" || { oc_err "无法获取服务器公网 IP（可执行 oneclick --check-ip 后重试）"; return 1; }
+    else
+        N_HOST="$(oc_server_ip)"
+        [[ -n "$N_HOST" ]] || return 1
+    fi
+    N_PORT="$(db_get "$key" port "")"; N_UUID="$(db_get "$key" uuid "")"
+    N_SNI="$(db_get "$key" server_name "www.debian.org")"
+    N_SID="$(db_get "$key" short_id "")"; N_PUB="$(db_get "$key" public_key "")"
+    N_TRANSPORT="$(ocp_vless_reality_transport)"; N_PATH="$(ocp_vless_reality_path)"
+    N_NAME="${OC_PROTO_TITLE[$key]:-VLESS-Reality}"; N_LOON_NAME="$(oc_loon_name "$key")"
 }
 
 proto_vless_reality_link() {
-    local key="vless_reality" uuid ip port sni sid pub name transport path qpath
-    if ! db_has "$key"; then
-        oc_err "VLESS-Reality 未安装"
-        return 1
-    fi
-    ocp_vless_reality_creds_ok || return 1
-    uuid="$(db_get "$key" uuid "")"
-    port="$(db_get "$key" port "")"
-    sni="$(db_get "$key" server_name "www.debian.org")"
-    sid="$(db_get "$key" short_id "")"
-    pub="$(db_get "$key" public_key "")"
-    transport="$(ocp_vless_reality_transport)"
-    path="$(ocp_vless_reality_path)"
-    if [[ -z "$uuid" || -z "$sid" || -z "$pub" ]]; then
+    ocp_vless_reality_load host || return 1
+    if [[ -z "$N_UUID" || -z "$N_SID" || -z "$N_PUB" ]]; then
         oc_err "状态库缺少 uuid / short_id / public_key，请重新安装"
         return 1
     fi
-    # URI 是 host:port 连写，IPv6 必须加方括号
-    ip="$(ocp_vless_reality_host)" || {
-        oc_err "无法获取服务器公网 IP（可执行 oneclick --check-ip 后重试）"
-        return 1
-    }
-    name="${OC_PROTO_TITLE[$key]:-VLESS-Reality}"
-    # support-x25519mlkem768=true：Xray >= 26.9.9 的 REALITY 服务端强制要求
-    # ClientHello 带 X25519MLKEM768；mihomo v1.19.31+ 从链接读取该开关，
-    # 未识别该参数的老客户端会直接忽略，不影响兼容性。
+    # support-x25519mlkem768=true：Xray >= 26.9.9 的 REALITY 服务端强制要求 ClientHello 带
+    # X25519MLKEM768；mihomo v1.19.31+ 从链接读取该开关，老客户端会忽略。
     # XHTTP 的 flow 必须缺省（只对 RAW/TCP 生效），路径按 RFC3986 编码后再进 query。
-    if [[ "$transport" == "xhttp" ]]; then
-        qpath="${path//\//%2F}"
+    if [[ "$N_TRANSPORT" == "xhttp" ]]; then
         printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&support-x25519mlkem768=true&type=xhttp&path=%s&mode=auto#%s\n' \
-            "$uuid" "$ip" "$port" "$sni" "$pub" "$sid" "$qpath" "$name"
+            "$N_UUID" "$N_HOST" "$N_PORT" "$N_SNI" "$N_PUB" "$N_SID" "${N_PATH//\//%2F}" "$N_NAME"
         return 0
     fi
     printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&support-x25519mlkem768=true&type=tcp&flow=xtls-rprx-vision#%s\n' \
-        "$uuid" "$ip" "$port" "$sni" "$pub" "$sid" "$name"
+        "$N_UUID" "$N_HOST" "$N_PORT" "$N_SNI" "$N_PUB" "$N_SID" "$N_NAME"
 }
 
 proto_vless_reality_regen() {
-    local key="vless_reality" port uuid priv pub sni sid dest cfg unit bin transport path
+    local key="vless_reality" port uuid priv pub sni sid dest cfg unit bin transport path missing=""
     oc_require_root
-    if ! db_has "$key"; then
-        oc_err "VLESS-Reality 未安装，无法重生成配置"
-        return 1
-    fi
-    port="$(db_get "$key" port "")"
-    uuid="$(db_get "$key" uuid "")"
-    priv="$(db_get "$key" private_key "")"
-    pub="$(db_get "$key" public_key "")"
-    sni="$(db_get "$key" server_name "")"
-    sid="$(db_get "$key" short_id "")"
+    if ! db_has "$key"; then oc_err "VLESS-Reality 未安装，无法重生成配置"; return 1; fi
+    port="$(db_get "$key" port "")"; uuid="$(db_get "$key" uuid "")"
+    priv="$(db_get "$key" private_key "")"; pub="$(db_get "$key" public_key "")"
+    sni="$(db_get "$key" server_name "")"; sid="$(db_get "$key" short_id "")"
     dest="$(db_get "$key" dest "")"
-    transport="$(ocp_vless_reality_transport)"
-    path="$(ocp_vless_reality_path)"
-
-    # regen 是可恢复操作：预期失败一律 oc_err + return 1，让菜单/CLI 拿到退出码
-    # 并走回滚（oc_die 会 exit 整个进程，菜单里的失败提示与回滚都执行不到）
-    local missing=""
+    transport="$(ocp_vless_reality_transport)"; path="$(ocp_vless_reality_path)"
+    # regen 是可恢复操作：预期失败一律 oc_err + return 1，让菜单/CLI 拿到退出码并走回滚
     [[ -z "$port" ]] && missing+=" port"
     [[ -z "$uuid" ]] && missing+=" uuid"
     [[ -z "$priv" ]] && missing+=" private_key"
@@ -4019,96 +4287,62 @@ proto_vless_reality_regen() {
     [[ -n "$missing" ]] && { oc_err "状态库缺少字段：${missing# }（请重新安装）"; return 1; }
     oc_cred_ok vless_reality uuid "$uuid" || { oc_err "状态库里的 UUID 不合法，请用「换凭据」重设"; return 1; }
     if [[ "$transport" == "xhttp" && "$path" != /* ]]; then
-        oc_err "XHTTP 路径无效：${path}（需以 / 开头，请重新安装）"
-        return 1
+        oc_err "XHTTP 路径无效：${path}（需以 / 开头，请重新安装）"; return 1
     fi
-
     bin="$OC_BIN_DIR/xray"
     [[ -x "$bin" ]] || { oc_err "缺少 $bin，请重新安装"; return 1; }
     if [[ "$transport" == "xhttp" ]]; then
-        local v
-        v="$(oc_bin_version "$bin" || true)"
+        local v; v="$(oc_bin_version "$bin" || true)"
         if [[ -n "$v" ]] && oc_version_gt 24.10.31 "$v"; then
-            oc_err "当前 Xray ${v} 不支持 XHTTP（需 ≥24.10.31），请先升级内核"
-            return 1
+            oc_err "当前 Xray ${v} 不支持 XHTTP（需 ≥24.10.31），请先升级内核"; return 1
         fi
     fi
-
     local dir staging
-    dir="$(oc_proto_dir "$key")"
-    cfg="$dir/config.json"
-    # staging 必须保留 .json 扩展名：xray 按扩展名判断配置格式，
-    # config.json.new 会被判成未知格式（Failed to get format），自检必然失败。
+    dir="$(oc_proto_dir "$key")"; cfg="$dir/config.json"
+    # staging 必须保留 .json 扩展名：xray 按扩展名判断配置格式（config.json.new 会 Failed to get format）
     staging="$dir/config.staging.json"
     # 先写 staging 再自检：校验不过时在线配置原封不动，服务继续用旧配置跑
     if ! ocp_vless_reality_cfg_write "$port" "$uuid" "$priv" "$sni" "$sid" "$dest" "$transport" "$path" "$staging" >/dev/null; then
-        rm -f "$staging"
-        oc_err "写入配置失败"
-        return 1
+        rm -f "$staging"; oc_err "写入配置失败"; return 1
     fi
     if ! "$bin" run -test -c "$staging" >/dev/null 2>&1; then
         "$bin" run -test -c "$staging" 2>&1 | tail -n 20 >&2
-        rm -f "$staging"
-        oc_err "新配置自检失败，已保留旧配置（请检查状态库字段）"
-        return 1
+        rm -f "$staging"; oc_err "新配置自检失败，已保留旧配置（请检查状态库字段）"; return 1
     fi
     mv -f "$staging" "$cfg" || { oc_err "替换配置失败：$cfg"; return 1; }
     chmod 600 "$cfg" 2>/dev/null || true
-
     unit="$(oc_unit_name "$key")"
     if ! oc_service_cycle "$unit" restart; then
-        oc_err "重启失败，最近日志："
-        svc_logs "$unit" 30 >&2
-        return 1
+        oc_err "重启失败，最近日志："; svc_logs "$unit" 30 >&2; return 1
     fi
     oc_ok "配置已重写并重启：$cfg"
     proto_vless_reality_status
 }
 
 proto_vless_reality_clash() {
-    local key="vless_reality" ip port uuid sni sid pub name transport path
-    if ! db_has "$key"; then
-        oc_err "VLESS-Reality 未安装"
-        return 1
-    fi
-    ocp_vless_reality_creds_ok || return 1
-    ip="$(ocp_vless_reality_ip)"
-    port="$(db_get "$key" port "")"
-    uuid="$(db_get "$key" uuid "")"
-    sni="$(db_get "$key" server_name "www.debian.org")"
-    sid="$(db_get "$key" short_id "")"
-    pub="$(db_get "$key" public_key "")"
-    transport="$(ocp_vless_reality_transport)"
-    path="$(ocp_vless_reality_path)"
-    name="${OC_PROTO_TITLE[$key]:-VLESS-Reality}"
-    [[ -z "$ip" ]] && return 1
-    printf '  - name: "%s"\n' "$name"
+    ocp_vless_reality_load ip || return 1
+    printf '  - name: "%s"\n' "$N_NAME"
     printf '    type: vless\n'
-    printf '    server: "%s"\n' "$ip"
-    printf '    port: %s\n' "$port"
-    printf '    uuid: %s\n' "$uuid"
-    if [[ "$transport" == "xhttp" ]]; then
-        # mihomo 自 v1.19.22 起支持 xhttp 传输（在此之前 network: xhttp 会被拒）
-        printf '    network: xhttp\n'
-    else
-        printf '    network: tcp\n'
-    fi
+    printf '    server: "%s"\n' "$N_HOST"
+    printf '    port: %s\n' "$N_PORT"
+    printf '    uuid: %s\n' "$N_UUID"
+    # mihomo 自 v1.19.22 起支持 xhttp 传输（在此之前 network: xhttp 会被拒）
+    if [[ "$N_TRANSPORT" == "xhttp" ]]; then printf '    network: xhttp\n'; else printf '    network: tcp\n'; fi
     printf '    tls: true\n'
     printf '    udp: true\n'
     # XHTTP 不能带 flow：xtls-rprx-vision 只在 RAW/TCP 下有效
-    [[ "$transport" == "xhttp" ]] || printf '    flow: xtls-rprx-vision\n'
-    printf '    servername: %s\n' "$sni"
+    [[ "$N_TRANSPORT" == "xhttp" ]] || printf '    flow: xtls-rprx-vision\n'
+    printf '    servername: %s\n' "$N_SNI"
     printf '    reality-opts:\n'
-    printf '      public-key: %s\n' "$pub"
-    printf '      short-id: %s\n' "$sid"
-    # mihomo 默认会把 uTLS 的 ML-KEM 密钥共享剥掉，而 Xray >= 26.9.9 的 REALITY
-    # 服务端强制要求 ClientHello 带 X25519MLKEM768（XTLS/REALITY 8cdf7bf），
-    # 不开这个开关就是握手被拒。mihomo v1.19.31+ 才认该字段，旧版忽略。
+    printf '      public-key: %s\n' "$N_PUB"
+    printf '      short-id: %s\n' "$N_SID"
+    # mihomo 默认会剥掉 uTLS 的 ML-KEM key share，而 Xray >= 26.9.9 的 REALITY 服务端强制要求
+    # X25519MLKEM768（XTLS/REALITY 8cdf7bf）；不开这个开关就是握手被拒（mihomo v1.19.31+ 才认）。
     printf '      support-x25519mlkem768: true\n'
     printf '    client-fingerprint: chrome\n'
-    if [[ "$transport" == "xhttp" ]]; then
+    if [[ "$N_TRANSPORT" == "xhttp" ]]; then
         printf '    xhttp-opts:\n'
-        printf '      path: %s\n' "$path"
+        printf '      path: %s\n' "$N_PATH"
         printf '      mode: auto\n'
     fi
 }
@@ -4116,75 +4350,42 @@ proto_vless_reality_clash() {
 # Surge 自 iOS 6.0.0 / Mac 6.12.0 起支持 VLESS，含 REALITY。
 # 参数名以官方手册 policies/vless.html 为准：REALITY 由 reality-public-key 开启，
 # 没有独立的 reality=true 开关；short-id 对应 reality-short-id；用户名参数叫 username。
+# Surge 自 iOS 6.0.0 / Mac 6.12.0 起支持 VLESS（含 REALITY）。参数名以官方手册
+# policies/vless.html 为准：reality-public-key 隐含 TLS（不需要 tls=true），short-id 叫
+# reality-short-id，用户名参数叫 username。
 proto_vless_reality_surge() {
-    local key="vless_reality" ip port uuid sni sid pub name line transport path
-    if ! db_has "$key"; then
-        oc_err "VLESS-Reality 未安装"
-        return 1
-    fi
-    ocp_vless_reality_creds_ok || return 1
-    ip="$(ocp_vless_reality_ip)"
-    [[ -n "$ip" ]] || return 1
-    port="$(db_get "$key" port "")"
-    uuid="$(db_get "$key" uuid "")"
-    sni="$(db_get "$key" server_name "www.debian.org")"
-    sid="$(db_get "$key" short_id "")"
-    pub="$(db_get "$key" public_key "")"
-    transport="$(ocp_vless_reality_transport)"
-    path="$(ocp_vless_reality_path)"
-    [[ -n "$port" && -n "$uuid" && -n "$sid" && -n "$pub" ]] || return 1
-    name="${OC_PROTO_TITLE[$key]:-VLESS-Reality}"
-    # reality-public-key 隐含 TLS，不需要 tls=true（手册明确说明）
-    line="$name = vless, $ip, $port, username=$uuid"
-    # XHTTP 下没有 flow（Vision 在 XHTTP 上要配 VLESS Encryption 才生效，不用）；
-    # 该传输需 Surge iOS 6.0.0+ / Mac 6.12.0+ 的版本才支持 xhttp 参数。
-    if [[ "$transport" == "xhttp" ]]; then
-        line+=", sni=$sni, reality-public-key=$pub, reality-short-id=$sid"
-        line+=", xhttp=true, xhttp-path=$path"
+    ocp_vless_reality_load ip || return 1
+    [[ -n "$N_PORT" && -n "$N_UUID" && -n "$N_SID" && -n "$N_PUB" ]] || return 1
+    local line="$N_NAME = vless, $N_HOST, $N_PORT, username=$N_UUID"
+    if [[ "$N_TRANSPORT" == "xhttp" ]]; then
+        line+=", sni=$N_SNI, reality-public-key=$N_PUB, reality-short-id=$N_SID"
+        line+=", xhttp=true, xhttp-path=$N_PATH"
     else
         line+=", flow=xtls-rprx-vision"
-        line+=", reality-public-key=$pub, reality-short-id=$sid, sni=$sni"
+        line+=", reality-public-key=$N_PUB, reality-short-id=$N_SID, sni=$N_SNI"
     fi
     printf '%s\n' "$line"
 }
 
 proto_vless_reality_singbox() {
-    local key="vless_reality" ip port uuid sni sid pub name transport
-    if ! db_has "$key"; then
-        oc_err "VLESS-Reality 未安装"
-        return 1
-    fi
+    # 先判传输方式（不支持的组合无需地址）；跨客户端不支持约定见 _share_unsup（OC-12）
+    if ! db_has vless_reality; then oc_err "VLESS-Reality 未安装"; return 1; fi
     ocp_vless_reality_creds_ok || return 1
-    transport="$(ocp_vless_reality_transport)"
-    if [[ "$transport" == "xhttp" ]]; then
+    if [[ "$(ocp_vless_reality_transport)" == "xhttp" ]]; then
         # sing-box 的 VLESS outbound 只支持 tcp/ws/http/h2/grpc/quic，文档里没有 xhttp
         _share_unsup "sing-box 客户端不支持 XHTTP 传输；该节点请用 Surge/Loon/mihomo"
         return 2
     fi
-    ip="$(ocp_vless_reality_ip)"
-    port="$(db_get "$key" port "")"
-    uuid="$(db_get "$key" uuid "")"
-    sni="$(db_get "$key" server_name "www.debian.org")"
-    sid="$(db_get "$key" short_id "")"
-    pub="$(db_get "$key" public_key "")"
-    name="${OC_PROTO_TITLE[$key]:-VLESS-Reality}"
-    [[ -z "$ip" ]] && return 1
+    ocp_vless_reality_load ip || return 1
     # Xray >= 26.9.8 的 REALITY 要求 ClientHello 的 key_share 里 X25519MLKEM768 排在 X25519 之前
-    # （SagerNet/sing-box#4520，issue 仍 open）。sing-box <= 1.14.4 的 uTLS 还在过滤这个 group，
-    # 连本项目服务端会被静默 fallback 到 dest、客户端报 reality verification failed；1.14.5 起
-    # 已删掉这段过滤（只覆盖 chrome 指纹，firefox/safari/edge/ios/qq 仍无混合密钥共享、
-    # randomized 不稳定）。片段仍按标准格式输出，但必须让用户知道版本边界。
-    # 另：1.14.5+ 的 ClientHello 从约 500 字节涨到约 1.7KB，部分网络（如俄区 DPI）会截断 TLS
-    # 记录甚至整 IP 封禁，临时规避是把 utls.fingerprint 改成 firefox。
+    # （SagerNet/sing-box#4520）。sing-box <= 1.14.4 的 uTLS 还在过滤这个 group，连本项目服务端会被
+    # 静默 fallback 到 dest；1.14.5 起已修复。片段仍按标准格式输出，但必须让用户知道版本边界。
     oc_warn "sing-box ≤1.14.4 连不上 Xray ≥26.9.8 的 REALITY（上游 issue #4520），≥1.14.5 已修复；部分网络下大 ClientHello 可能被 DPI 拦截，可把 fingerprint 改成 firefox" >&2
     # uuid / shortId 是凭据，走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
-    OC_JQ_UUID="$uuid" OC_JQ_SID="$sid" jq -c -n \
-        --arg tag "$name" \
-        --arg server "$ip" \
-        --argjson port "$port" \
-        --arg sni "$sni" \
-        --arg pbk "$pub" \
-        '{
+    OC_JQ_UUID="$N_UUID" OC_JQ_SID="$N_SID" jq -c -n \
+        --arg tag "$N_NAME" --arg server "$N_HOST" --argjson port "$N_PORT" \
+        --arg sni "$N_SNI" --arg pbk "$N_PUB" '
+        {
             type: "vless",
             tag: $tag,
             server: $server,
@@ -4202,41 +4403,20 @@ proto_vless_reality_singbox() {
 
 # Loon 片段：Loon 用 sni + public-key + short-id 表达 REALITY，
 # tls-profile=chrome 对应客户端的 client-fingerprint（见 Sub-Store 的 loon producer）。
+# Loon 片段：Loon 用 sni + public-key + short-id 表达 REALITY（tls-profile=chrome 对应
+# client-fingerprint）；Loon 3.5.4 起支持 XHTTP（需显式 over-tls=true，REALITY 固定 alpn=h2，
+# xhttp-mode=auto 取 stream-one，XHTTP 下不带 flow）。
 proto_vless_reality_loon() {
-    local key="vless_reality" ip port uuid sni sid pub name transport path
-    if ! db_has "$key"; then
-        oc_err "VLESS-Reality 未安装"
-        return 1
-    fi
-    ocp_vless_reality_creds_ok || return 1
-    ip="$(ocp_vless_reality_ip)"
-    port="$(db_get "$key" port "")"
-    uuid="$(db_get "$key" uuid "")"
-    sni="$(db_get "$key" server_name "www.debian.org")"
-    sid="$(db_get "$key" short_id "")"
-    pub="$(db_get "$key" public_key "")"
-    transport="$(ocp_vless_reality_transport)"
-    path="$(ocp_vless_reality_path)"
-    [[ -n "$ip" && -n "$uuid" && -n "$sid" && -n "$pub" ]] || return 1
-    name="$(oc_loon_name "$key")"
-    if [[ "$transport" == "xhttp" ]]; then
-        # Loon 3.5.4 起支持 XHTTP（官方文档 docs/Node 的 XHTTP 一节，DL/2026-12 更新）。
-        # 参数依据官方「基础参数 / 传输模式 / ALPN 与 HTTP 版本」：
-        #   - VLESS + REALITY 要显式 over-tls=true（public-key 并不自动开启 TLS）
-        #   - REALITY 固定走 HTTP/2 → alpn=h2
-        #   - 没配置独立下行时 xhttp-mode=auto 取 stream-one（服务端 mode=auto 接受）
-        #   - XHTTP 下不带 flow（Vision 只用于 RAW/TCP）
-        # 其余 TLS/REALITY 参数与 tcp 分支一致（tls-profile=chrome147 等）。
+    ocp_vless_reality_load ip || return 1
+    [[ -n "$N_UUID" && -n "$N_SID" && -n "$N_PUB" ]] || return 1
+    if [[ "$N_TRANSPORT" == "xhttp" ]]; then
         printf '%s = VLESS,%s,%s,"%s",transport=xhttp,path=%s,host=%s,alpn=h2,over-tls=true,public-key="%s",short-id=%s,sni=%s,tls-profile=chrome147,xhttp-mode=auto,udp=true,block-quic=false\n' \
-            "$name" "$ip" "$port" "$uuid" "$path" "$sni" "$pub" "$sid" "$sni"
+            "$N_LOON_NAME" "$N_HOST" "$N_PORT" "$N_UUID" "$N_PATH" "$N_SNI" "$N_PUB" "$N_SID" "$N_SNI"
         return 0
     fi
-    # 参数对齐 Loon 官方示例（LoonExampleConfig/Nodes/ExampleNodes.list 的
-    # vlessReality 行）：flow 紧跟 transport，public-key/short-id 在 sni 之前。
-    # tls-profile 的合法值见该文件注释：global/default/safari-ios18/
-    # safari-ios-26/chrome/chrome147 —— chrome 与 chrome147 都合法。
+    # 参数对齐 Loon 官方示例（flow 紧跟 transport，public-key/short-id 在 sni 之前）
     printf '%s = VLESS,%s,%s,"%s",transport=tcp,flow=xtls-rprx-vision,over-tls=true,public-key="%s",short-id=%s,sni=%s,tls-profile=chrome147,udp=true,block-quic=false\n' \
-        "$name" "$ip" "$port" "$uuid" "$pub" "$sid" "$sni"
+        "$N_LOON_NAME" "$N_HOST" "$N_PORT" "$N_UUID" "$N_PUB" "$N_SID" "$N_SNI"
 }
 
 # ===== src/proto/hysteria2.sh =====
@@ -4249,24 +4429,12 @@ proto_vless_reality_loon() {
 
 # ---------- 内部辅助 ----------
 
-ocp_hy2_dir() {
-    oc_proto_dir hysteria2
-}
+ocp_hy2_dir() { oc_proto_dir hysteria2; }
 
-ocp_hy2_cfg() {
-    printf '%s/config.yaml' "$(oc_proto_dir hysteria2)"
-}
-
-ocp_hy2_default_port() {
-    local port
-    port="$(db_get hysteria2 port "")"
-    printf '%s' "${port:-$(net_port_random)}"
-}
+ocp_hy2_cfg() { printf '%s/config.yaml' "$(oc_proto_dir hysteria2)"; }
 
 # 端口校验统一委托 lib/net.sh 的 _net_port_num（唯一权威实现，含去前导零）
-ocp_hy2_port_ok() {
-    _net_port_num "${1:-}" >/dev/null
-}
+ocp_hy2_port_ok() { _net_port_num "${1:-}" >/dev/null; }
 
 # 端口段校验，合法则归一化为 "start-end"
 ocp_hy2_hop_ok() {
@@ -4317,9 +4485,7 @@ ocp_hy2_arch() {
 }
 
 # 下载结果必须是有效二进制（镜像/代理常返回 HTML 错误页）——复用 dl.sh 的统一结构校验
-ocp_hy2_check_elf() {
-    _dl_check_elf "${1:-}"
-}
+ocp_hy2_check_elf() { _dl_check_elf "${1:-}"; }
 
 ocp_hy2_yaml_escape() {
     local s="${1:-}"
@@ -4334,10 +4500,8 @@ ocp_hy2_fetch_bin() {
     arch="$(ocp_hy2_arch)" || return 1
     asset="hysteria-linux-${arch}"
     tag="$(dl_latest_tag apernet/hysteria)"
-    if [[ -z "$tag" ]]; then
-        # GitHub API 限流时退官方 update API（get.hy2.sh 同款，无限流）
-        tag="$(dl_hy2_latest_tag)"
-    fi
+    # GitHub API 限流时退官方 update API（get.hy2.sh 同款，无限流）
+    [[ -n "$tag" ]] || tag="$(dl_hy2_latest_tag)"
     if [[ -z "$tag" ]]; then
         oc_warn "直接从 GitHub 获取最新版失败（网络或 API 受限）"
         tag="$(oc_ask "请手动输入 Hysteria 版本标签（例如 app/v2.13.0）" "app/v2.13.0")"
@@ -4345,7 +4509,7 @@ ocp_hy2_fetch_bin() {
     fi
     url="https://github.com/apernet/hysteria/releases/download/${tag}/${asset}"
     # 整个 release 共用一份 hashes.txt，按资产 basename 匹配
-    dl_verify_fetch "$url" "$out" hashlist "$asset"
+    oc_dl_fetch_extract "$out" "$url" "$asset" hashlist "" "" raw "" oneclick-hy2-dl
 }
 
 # 写服务端 YAML（/etc/oneclick/hysteria2/config.yaml，600）；内容无变化时不重写
@@ -4391,14 +4555,7 @@ masquerade:
     rewriteHost: true
 EOF
     } > "$tmp" || { rm -f -- "$tmp"; return 1; }
-    chmod 600 "$tmp" 2>/dev/null || true
-    if [[ -f "$cfg" ]] && cmp -s "$tmp" "$cfg"; then
-        rm -f -- "$tmp"
-        chmod 600 "$cfg" 2>/dev/null || true
-        return 0
-    fi
-    mv -f -- "$tmp" "$cfg" || { rm -f -- "$tmp"; return 1; }
-    chmod 600 "$cfg" 2>/dev/null || true
+    oc_commit_secret "$tmp" "$cfg" --keep-same || return 1
 }
 
 ocp_hy2_write_unit() {
@@ -4430,46 +4587,7 @@ ocp_hy2_clean_hop_rules() {
     return 0
 }
 
-# 对外 IP：优先 db 里缓存的 settings.ip，避免每次外联探测。
-# 探测失败返回空串，由调用方报错——绝不能兜底成 0.0.0.0 静默产出坏节点。
-ocp_hy2_ip() {
-    local ip
-    # 双栈输出时由外层设置 OC_IP_OVERRIDE 指定本次渲染用的地址
-    if [[ -n "${OC_IP_OVERRIDE:-}" ]]; then
-        printf '%s' "$OC_IP_OVERRIDE"
-        return 0
-    fi
-    # share 层已解析过地址列表且结果为空：这里不再各自重新探测（OC-07）
-    [[ "${OC_IPS_RESOLVED:-0}" == "1" ]] && return 0
-    ip="$(db_setting ip)"
-    if [[ -z "$ip" ]]; then
-        ip="$(net_primary_ip)"
-    fi
-    printf '%s' "$ip"
-}
-
-# 主机名片段：取不到 IP 返回 1（调用方据此报错，不产出坏节点）；
-# IPv6 必须加方括号才能拼进 URI/Surge/Loon 行。
-ocp_hy2_host() {
-    local ip
-    ip="$(ocp_hy2_ip)"
-    [[ -z "$ip" ]] && return 1
-    [[ "$ip" == *:* ]] && ip="[${ip}]"
-    printf '%s' "$ip"
-}
-
-# 自签证书才跳过校验；acme/existing 为真实证书
-ocp_hy2_insecure() {
-    if [[ "$(db_get hysteria2 tls_mode self)" == "self" ]]; then
-        printf '1'
-    else
-        printf '0'
-    fi
-}
-
-ocp_hy2_name() {
-    printf '%s' "${OC_PROTO_TITLE[hysteria2]:-Hysteria2}"
-}
+ocp_hy2_name() { printf '%s' "${OC_PROTO_TITLE[hysteria2]:-Hysteria2}"; }
 
 # ---------- SPEC §10 契约函数 ----------
 
@@ -4482,89 +4600,38 @@ proto_hysteria2_meta() {
 }
 
 proto_hysteria2_install() {
-    local unit port mode sni_hint crt_file key_file sni pw obfs obfs_pw
-    local hop pubip tmpbin arch
-
+    local unit port crt_file key_file sni pw mode obfs obfs_pw hop tmpbin arch
     oc_require_root
     [[ -n "${OC_ARCH:-}" ]] || os_detect
-
     # 1. 判重：以 installed 登记为准，只有残留配置视为上次未完成
-    if db_has hysteria2; then
-        if ! db_is_installed hysteria2; then
-            oc_warn "检测到上次未完成的 Hysteria2 安装（配置残留），本次将覆盖"
-        elif [[ "${OC_YES:-0}" == "1" ]]; then
-            oc_die "Hysteria2 已安装；非交互模式不覆盖，请先卸载后重装"
-        elif ! oc_confirm "Hysteria2 已安装，是否重新安装（覆盖配置）？" n; then
-            oc_info "已取消"
-            return 0
-        fi
-    fi
-
+    oc_install_guard hysteria2 Hysteria2 \
+        --yes-msg "Hysteria2 已安装；非交互模式不覆盖，请先卸载后重装" || return 0
     # 2. 端口（UDP，先判占用再下载，避免白下几十 MB）：统一走 oc_port_negotiate
-    if ! port="$(oc_port_negotiate hysteria2 udp --prompt "Hysteria2 监听端口（UDP）")"; then
-        oc_die "Hysteria2 端口协商失败，安装已中止"
-    fi
-
+    port="$(oc_port_negotiate hysteria2 udp --prompt "Hysteria2 监听端口（UDP）")" || oc_die "Hysteria2 端口协商失败，安装已中止"
     # 3. 依赖与二进制
     arch="$(ocp_hy2_arch)" || oc_die "Hysteria2 不支持当前架构：${OC_ARCH:-未知}（支持 amd64/arm64/armv7l/i386）"
     os_dep_install base || oc_die "基础依赖安装失败，无法继续"
-
     oc_info "下载 Hysteria2 官方二进制（apernet/hysteria，linux-${arch}）..."
     tmpbin="$(mktemp)" || oc_die "无法创建临时文件"
-    if ! ocp_hy2_fetch_bin "$tmpbin"; then
-        rm -f -- "$tmpbin"
-        oc_die "Hysteria2 下载失败；请检查网络，或设环境变量 OC_GH_PROXY=<镜像前缀> 后重试"
-    fi
-    if ! ocp_hy2_check_elf "$tmpbin"; then
-        rm -f -- "$tmpbin"
-        oc_die "下载内容不是有效 ELF 二进制（可能是镜像返回了错误页），请更换镜像重试"
-    fi
-    cp -f -- "$tmpbin" "${OC_BIN_DIR}/hysteria" || {
-        rm -f -- "$tmpbin"
-        oc_die "写入 ${OC_BIN_DIR}/hysteria 失败"
-    }
-    chmod 755 "${OC_BIN_DIR}/hysteria"
+    ocp_hy2_fetch_bin "$tmpbin" || { rm -f -- "$tmpbin"; oc_die "Hysteria2 下载失败；请检查网络，或设环境变量 OC_GH_PROXY=<镜像前缀> 后重试"; }
+    _dl_check_elf "$tmpbin" || { rm -f -- "$tmpbin"; oc_die "下载内容不是有效 ELF 二进制（可能是镜像返回了错误页），请更换镜像重试"; }
+    install -m 755 "$tmpbin" "${OC_BIN_DIR}/hysteria" || { rm -f -- "$tmpbin"; oc_die "写入 ${OC_BIN_DIR}/hysteria 失败"; }
     rm -f -- "$tmpbin"
     oc_ok "二进制已安装：${OC_BIN_DIR}/hysteria"
-
-    # 4. 证书（先拿证书，失败不写半截配置）
-    # 方式选择交给 cert_ensure 统一处理（编号菜单），这里不重复问，
-    # 否则会先弹一个要打英文单词的提示，再弹真正的菜单。
-    mode="${OC_ARG_CERT_MODE:-}"
-    case "$mode" in
-        ''|self|acme|existing) ;;
-        *) oc_die "无效的证书方式：${mode}（可选 self/acme/existing）" ;;
-    esac
-    sni_hint="${OC_ARG_SNI:-${OC_ARG_DOMAIN:-}}"
-    if ! cert_ensure "$sni_hint" "$mode"; then
-        oc_die "证书准备失败，安装已中止（未写入任何配置）"
-    fi
-    crt_file="${CERT_PATH:-}"
-    key_file="${KEY_PATH:-}"
-    sni="${SNI:-}"
-    mode="${CERT_MODE:-$mode}"
-    if [[ -z "$crt_file" || -z "$key_file" || ! -f "$crt_file" || ! -f "$key_file" ]]; then
-        oc_die "证书文件缺失（cert=${crt_file:-空} key=${key_file:-空}），安装已中止"
-    fi
+    # 4. 证书（先拿证书，失败不写半截配置）：方式选择交给 cert_ensure 编号菜单
+    oc_install_cert_ensure
+    crt_file="$CERT_PATH"; key_file="$KEY_PATH"; sni="$SNI"; mode="$CERT_MODE"
     # 5. 凭据
     pw="$(os_random_token 16)"
-    if [[ ${#pw} -lt 16 ]]; then
-        pw="$(os_random_hex 16)"
-    fi
+    [[ ${#pw} -ge 16 ]] || pw="$(os_random_hex 16)"
     [[ -n "$pw" ]] || oc_die "随机密码生成失败"
     ocp_hy2_pw_ok "$pw" || oc_die "随机密码含非法字符（只允许 A-Z a-z 0-9 . _ ~ -），请重试"
-
-    obfs="off"
-    obfs_pw=""
+    obfs="off"; obfs_pw=""
     if oc_confirm "是否启用 salamander 混淆（obfs，抗主动探测，推荐）？" n; then
-        obfs="salamander"
-        obfs_pw="$(os_random_token 16)"
-        if [[ ${#obfs_pw} -lt 16 ]]; then
-            obfs_pw="$(os_random_hex 16)"
-        fi
+        obfs="salamander"; obfs_pw="$(os_random_token 16)"
+        [[ ${#obfs_pw} -ge 16 ]] || obfs_pw="$(os_random_hex 16)"
         ocp_hy2_pw_ok "$obfs_pw" || oc_die "随机混淆密码含非法字符（只允许 A-Z a-z 0-9 . _ ~ -），请重试"
     fi
-
     hop=""
     if oc_confirm "是否启用端口跳跃（UDP 端口段，由 hysteria 自身安排转发，停止时自动清理）？" n; then
         local hs he try=0
@@ -4572,22 +4639,20 @@ proto_hysteria2_install() {
         hs=20000; he=30000
         if ((port >= hs && port <= he)); then hs=40000; he=50000; fi
         # 主端口落进端口段时 listen: :<port>,<起-止> 会让 hysteria 自身监听与端口跳跃的
-        # nft 转发抢同一批 UDP 端口（服务起不来或转发错乱）。默认值已经避开主端口，但用户
-        # 手输的段可能包含它：最多重问 3 次，仍冲突就跳过端口跳跃（宁可不开也不写坏配置）。
+        # nft 转发抢同一批 UDP 端口（服务起不来或转发错乱）。默认值已避开主端口，
+        # 用户手输的段最多重问 3 次，仍冲突就跳过端口跳跃（宁可不开也不写坏配置）。
         while :; do
             hs="$(oc_ask "端口段起始" "$hs")"
             he="$(oc_ask "端口段结束" "$he")"
             hop="$(ocp_hy2_hop_ok "$hs" "$he" || true)"
             if [[ -z "$hop" ]]; then
-                oc_warn "端口段无效（需 1-65535 且起始 < 结束），已跳过端口跳跃"
-                break
+                oc_warn "端口段无效（需 1-65535 且起始 < 结束），已跳过端口跳跃"; break
             fi
             if (( port >= 10#${hop%%-*} && port <= 10#${hop##*-} )); then
                 try=$((try + 1))
                 if (( try >= 3 )); then
                     oc_warn "端口段 ${hop} 仍包含主端口 ${port}，已跳过端口跳跃（避免 listen 与转发规则冲突）"
-                    hop=""
-                    break
+                    hop=""; break
                 fi
                 oc_err "端口段 ${hop} 不能包含主端口 ${port}（会与 listen 冲突），请重新输入"
                 continue
@@ -4595,60 +4660,34 @@ proto_hysteria2_install() {
             break
         done
     fi
-
     # 6. 写配置
     ocp_hy2_write_config "$port" "$pw" "$crt_file" "$key_file" "$obfs" "$obfs_pw" "$hop" ||
         oc_die "写入配置失败：$(ocp_hy2_cfg)"
     oc_ok "配置已写入：$(ocp_hy2_cfg)"
-
-    # 7. 服务（enable → stop → start → 轮询判活）
+    # 7. 服务（enable → stop → start → 轮询判活）；8. 证书使用者登记
     unit="$(oc_unit_name hysteria2)"
     ocp_hy2_write_unit
-    if ! oc_service_cycle "$unit" start; then
-        oc_err "Hysteria2 启动失败，最近日志："
-        svc_logs "$unit" 30 >&2
-        oc_die "服务未能启动；请检查证书路径、UDP ${port} 是否被占用后重试"
-    fi
-    oc_ok "服务已启动：${unit}"
-    # 登记证书使用者：ACME 续期后据此自动重启本服务
-    # 先摘掉旧登记（重装可能换了域名），再按当前域名登记
-    cert_unregister_user "$unit" 2>/dev/null || true
-    cert_register_user "$sni" "$unit" 2>/dev/null || true
-
+    oc_install_start_unit "$unit" "Hysteria2" "服务未能启动；请检查证书路径、UDP ${port} 是否被占用后重试" 2
+    oc_cert_register_unit "$sni" "$unit"
     [[ -n "$hop" ]] && oc_ok "端口跳跃已启用：UDP ${hop}（转发规则由 hysteria 管理）"
-
     # 9. 落库（一次批量写）
     db_set_many hysteria2 \
         port "$port" password "$pw" sni "$sni" tls_mode "$mode" \
         tls_cert "$crt_file" tls_key "$key_file" \
         obfs "$obfs" obfs_password "$obfs_pw" hop "$hop" created "$(os_now)"
     db_mark_installed hysteria2
-    pubip="$(net_primary_ip)"
-    [[ -n "$pubip" ]] && db_setting ip "$pubip"
-
+    oc_save_public_ip
     # 10. 收尾
     oc_ok "Hysteria2 安装完成"
-    if [[ "${OC_YES:-0}" == "1" ]]; then
-        proto_hysteria2_link
-        return 0
-    fi
+    if [[ "${OC_YES:-0}" == "1" ]]; then proto_hysteria2_link; return 0; fi
     oc_hr
     oc_kv "协议" "Hysteria2（QUIC/UDP）"
     oc_kv "端口(UDP)" "${port}"
     oc_kv "密码" "${pw}"
     oc_kv "SNI" "${sni}"
     oc_kv "证书方式" "${mode}"
-    if [[ "$obfs" == "salamander" ]]; then
-        oc_kv "混淆" "salamander（已启用）"
-        oc_kv "混淆密码" "${obfs_pw}"
-    else
-        oc_kv "混淆" "未启用"
-    fi
-    if [[ -n "$hop" ]]; then
-        oc_kv "端口跳跃" "UDP ${hop}"
-    else
-        oc_kv "端口跳跃" "未启用"
-    fi
+    if [[ "$obfs" == "salamander" ]]; then oc_kv "混淆" "salamander（已启用）"; oc_kv "混淆密码" "${obfs_pw}"; else oc_kv "混淆" "未启用"; fi
+    oc_kv "端口跳跃" "$([[ -n "$hop" ]] && printf 'UDP %s' "$hop" || printf '未启用')"
     oc_kv "服务状态" "$(proto_hysteria2_status | head -1)"
     oc_hr
     share_print_info hysteria2
@@ -4665,137 +4704,74 @@ proto_hysteria2_uninstall() {
         --done "Hysteria2 已卸载（证书保留在 ${OC_CERT_DIR}，可复用）"
 }
 
-# 升级 hysteria 内核。hysteria 没有配置自检命令，唯一的不兼容信号就是
-# "换完起不来"，所以备份必须留到重启确认存活之后。
+# 升级 hysteria 内核（模板方法见 oc_upgrade_flow）。hysteria 没有配置自检命令，
+# 唯一的不兼容信号就是"换完起不来"，所以备份留到重启确认存活之后才删。
+# tag 是 app/vX.Y.Z 形式：--ver-fn 取 basename 去 v；GitHub 限流时回退官方 update API。
 proto_hysteria2_upgrade() {
-    local bin cfg unit asset tag digest tmp cur newver bak now
-    oc_require_root
-    [[ -n "${OC_ARCH:-}" ]] || os_detect
-    if ! db_is_installed hysteria2; then
-        oc_err "Hysteria2 未安装；请用 --install hysteria2"
-        return 1
-    fi
-    bin="${OC_BIN_DIR}/hysteria"
-    cfg="$(ocp_hy2_cfg)"
-    unit="$(oc_unit_name hysteria2)"
-    local was_active=0
-    svc_is_active "$unit" && was_active=1
-    asset="hysteria-linux-$(ocp_hy2_arch)" || { oc_err "当前架构 ${OC_ARCH} 无 Hysteria2 构建"; return 1; }
-
-    cur="$(oc_bin_version "$bin" || true)"
-    tag="$(dl_latest_tag apernet/hysteria)"
-    if [[ -z "$tag" ]]; then
-        tag="$(dl_hy2_latest_tag)"
-    fi
-    [[ -n "$tag" ]] || { oc_err "取不到 Hysteria 最新版本号（网络或 API 限流）"; return 1; }
-    newver="${tag##*/}"; newver="${newver#v}"
-    if [[ -n "$cur" && "$cur" == "$newver" ]]; then
-        oc_ok "hysteria 已是最新：$cur"
-        return 0
-    fi
-    oc_info "hysteria：${cur:-未知} → ${newver}"
-
-    tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-hy-up.XXXXXX")" || return 1
-    digest="$(dl_asset_digest apernet/hysteria "$tag" "$asset")"
-    if [[ -n "$digest" ]]; then
-        dl_verify_fetch "https://github.com/apernet/hysteria/releases/download/$tag/$asset" \
-            "$tmp/hysteria" none "$asset" "" "$digest" || { rm -rf "$tmp"; return 1; }
-    else
-        dl_verify_fetch "https://github.com/apernet/hysteria/releases/download/$tag/$asset" \
-            "$tmp/hysteria" hashlist "$asset" || { rm -rf "$tmp"; return 1; }
-    fi
-
-    bak="$(oc_upgrade_begin "$bin")" || { rm -rf "$tmp"; return 1; }
-    if ! oc_upgrade_install "$tmp/hysteria" "$bin"; then
-        rm -rf "$tmp"; oc_upgrade_rollback "$bak" "$bin"; return 1
-    fi
-    rm -rf "$tmp"
-
-    if ! oc_upgrade_service_restart "$unit" "$was_active"; then
-        oc_err "新版本 hysteria 启动失败（配置可能不兼容），正在回滚："
-        svc_logs "$unit" 20 >&2
-        oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
-        oc_err "已回滚到 ${cur:-旧版本}"
-        return 1
-    fi
-
-    oc_upgrade_commit "$bak"
-    now="$(oc_bin_version "$bin" || true)"
-    _oc_upgrade_report "hysteria" "$cur" "$now"
-    oc_ok "Hysteria2 内核已升级并重启"
+    oc_upgrade_flow "hysteria" \
+        --key hysteria2 --title "Hysteria2" --bin "${OC_BIN_DIR}/hysteria" \
+        --repo apernet/hysteria --tag-fn dl_hy2_latest_tag --ver-fn _oc_up_ver_basename \
+        --arch-fn ocp_hy2_arch --arch-err "当前架构 ${OC_ARCH} 无 Hysteria2 构建" \
+        --asset-tpl 'hysteria-linux-{arch}' \
+        --style hashlist --extract raw --member hysteria --tmp-prefix oneclick-hy-up \
+        --report hysteria --ok-msg "Hysteria2 内核已升级并重启"
 }
 
-proto_hysteria2_status() {
-    proto_status_std hysteria2
+proto_hysteria2_status() { proto_status_std hysteria2; }
+
+# 渲染公共装载（OC-11 二期）：凭据校验 + 节点字段载入 N_* 全局
+# 用法：ocp_hy2_load host|ip
+ocp_hy2_load() {
+    N_PW="$(db_get hysteria2 password "")"; N_PORT="$(db_get hysteria2 port "")"
+    [[ -n "$N_PW" && -n "$N_PORT" ]] || return 1
+    ocp_hy2_creds_ok "$N_PW" || return 1
+    N_SNI="$(db_get hysteria2 sni bing.com)"
+    N_OBFS="$(db_get hysteria2 obfs off)"; N_OBFS_PW="$(db_get hysteria2 obfs_password "")"
+    N_HOP="$(db_get hysteria2 hop "")"
+    N_INS="$(oc_tls_insecure hysteria2)"
+    N_NAME="$(ocp_hy2_name)"
+    if [[ "${1:-ip}" == "host" ]]; then
+        N_HOST="$(oc_server_host)" || return 1
+    else
+        N_HOST="$(oc_server_ip)"; [[ -n "$N_HOST" ]] || return 1
+    fi
 }
 
 proto_hysteria2_link() {
-    local pw port sni mode obfs obfs_pw hop host q
-    pw="$(db_get hysteria2 password "")"
-    port="$(db_get hysteria2 port "")"
-    [[ -n "$pw" && -n "$port" ]] || return 1
-    ocp_hy2_creds_ok "$pw" || return 1
-    sni="$(db_get hysteria2 sni bing.com)"
-    mode="$(db_get hysteria2 tls_mode self)"
-    obfs="$(db_get hysteria2 obfs off)"
-    obfs_pw="$(db_get hysteria2 obfs_password "")"
-    hop="$(db_get hysteria2 hop "")"
-    host="$(ocp_hy2_host)" || return 1
-    q="sni=${sni}"
-    if [[ "$mode" == "self" ]]; then
-        q+="&insecure=1"
-    fi
-    if [[ "$obfs" == "salamander" && -n "$obfs_pw" ]]; then
-        q+="&obfs=salamander&obfs-password=${obfs_pw}"
-    fi
+    ocp_hy2_load host || return 1
+    local q="sni=${N_SNI}" portpart="$N_PORT"
+    [[ "$N_INS" == "1" ]] && q+="&insecure=1"
+    [[ "$N_OBFS" == "salamander" && -n "$N_OBFS_PW" ]] && q+="&obfs=salamander&obfs-password=${N_OBFS_PW}"
     # 端口跳跃按官方 URI 规范写进端口组件（:port,start-end），不是 mport 查询参数：
     # https://v2.hysteria.network/docs/developers/URI-Scheme/
-    local portpart="$port"
-    [[ -n "$hop" ]] && portpart="${port},${hop}"
-    printf 'hysteria2://%s@%s:%s/?%s#%s\n' "$pw" "$host" "$portpart" "$q" "$(ocp_hy2_name)"
+    [[ -n "$N_HOP" ]] && portpart="${N_PORT},${N_HOP}"
+    printf 'hysteria2://%s@%s:%s/?%s#%s\n' "$N_PW" "$N_HOST" "$portpart" "$q" "$N_NAME"
 }
 
 proto_hysteria2_regen() {
-    local unit port pw sni crt_file key_file obfs obfs_pw hop hs he
-    oc_require_root
-    if ! db_is_installed hysteria2; then
-        oc_err "Hysteria2 未安装，无法重生成配置"
-        return 1
-    fi
-    port="$(db_get hysteria2 port "")"
-    pw="$(db_get hysteria2 password "")"
+    local port pw sni crt_file key_file obfs obfs_pw hop hs he
+    oc_regen_begin hysteria2 Hysteria2 || return 1
+    port="$(db_get hysteria2 port "")"; pw="$(db_get hysteria2 password "")"
     sni="$(db_get hysteria2 sni bing.com)"
-    crt_file="$(db_get hysteria2 tls_cert "")"
-    key_file="$(db_get hysteria2 tls_key "")"
-    obfs="$(db_get hysteria2 obfs off)"
-    obfs_pw="$(db_get hysteria2 obfs_password "")"
+    crt_file="$(db_get hysteria2 tls_cert "")"; key_file="$(db_get hysteria2 tls_key "")"
+    obfs="$(db_get hysteria2 obfs off)"; obfs_pw="$(db_get hysteria2 obfs_password "")"
     hop="$(db_get hysteria2 hop "")"
-
-    # regen 是可恢复操作：预期失败一律 oc_err + return 1，让菜单/CLI 拿到退出码
-    # 并走回滚（oc_die 会 exit 整个进程，菜单里的失败提示与回滚都执行不到）
+    # regen 是可恢复操作：预期失败一律 oc_err + return 1，让菜单/CLI 拿到退出码并走回滚
     ocp_hy2_port_ok "$port" || { oc_err "数据库中的端口无效：${port:-空}"; return 1; }
     [[ -n "$pw" ]] || { oc_err "数据库中的密码为空，请重新安装"; return 1; }
     # 密码来自菜单「换凭据」的手输值，会被裸插进 URI / Clash YAML / Surge 行 / Loon 行，
     # 非法字符直接产出坏节点；这里拒绝（不改写），让菜单回滚到原凭据。
-    oc_cred_ok hysteria2 password "$pw" || {
-        oc_err "密码不合法，会破坏订阅与节点输出，请用「换凭据」重设"
-        return 1
-    }
+    oc_cred_ok hysteria2 password "$pw" || { oc_err "密码不合法，会破坏订阅与节点输出，请用「换凭据」重设"; return 1; }
     if [[ -n "$obfs_pw" ]]; then
-        oc_cred_ok hysteria2 obfs_password "$obfs_pw" || {
-            oc_err "混淆密码不合法，会破坏订阅与节点输出，请重新安装"
-            return 1
-        }
+        oc_cred_ok hysteria2 obfs_password "$obfs_pw" || { oc_err "混淆密码不合法，会破坏订阅与节点输出，请重新安装"; return 1; }
     fi
     # hop 在库里是 ocp_hy2_hop_ok 归一化后的单个 "起-止" 区间。主端口落进这个区间时，写出的
     # listen: :<port>,<起-止> 会让 hysteria 自身监听与端口跳跃的 nft 转发抢同一批 UDP 端口
     # （服务起不来或转发错乱），所以改端口必须在这里拒绝，让菜单/CLI 拿到退出码去回滚。
     # 库里 hop 是脏数据（不是 "数字-数字"）时不做判断，保持既有行为，不因脏数据让 regen 失败。
     if [[ -n "$hop" ]]; then
-        hs="${hop%%-*}"
-        he="${hop##*-}"
-        if [[ "$hs" =~ ^[0-9]+$ && "$he" =~ ^[0-9]+$ ]] &&
-            (( 10#$port >= 10#$hs && 10#$port <= 10#$he )); then
+        hs="${hop%%-*}"; he="${hop##*-}"
+        if [[ "$hs" =~ ^[0-9]+$ && "$he" =~ ^[0-9]+$ ]] && (( 10#$port >= 10#$hs && 10#$port <= 10#$he )); then
             oc_err "主端口 ${port} 落在端口跳跃区间 ${hop} 内，服务端 listen 与转发规则会冲突"
             oc_err "请把端口改到 ${hop} 之外，或重新安装以调整端口段"
             return 1
@@ -4806,108 +4782,55 @@ proto_hysteria2_regen() {
         return 1
     fi
     [[ "$obfs" == "salamander" ]] || obfs="off"
-
     ocp_hy2_write_config "$port" "$pw" "$crt_file" "$key_file" "$obfs" "$obfs_pw" "$hop" || {
-        oc_err "写入配置失败：$(ocp_hy2_cfg)"
-        return 1
+        oc_err "写入配置失败：$(ocp_hy2_cfg)"; return 1
     }
     ocp_hy2_write_unit
-    unit="$(oc_unit_name hysteria2)"
-    if ! oc_service_cycle "$unit" restart; then
-        oc_err "重启后服务未运行，最近日志："
-        svc_logs "$unit" 30 >&2
-        return 1
-    fi
-
+    oc_regen_restart "$(oc_unit_name hysteria2)" 2 || return 1
     oc_ok "配置已重生成并重启：$(ocp_hy2_cfg)"
 }
 
 proto_hysteria2_clash() {
-    local pw port sni obfs obfs_pw hop ip
-    pw="$(db_get hysteria2 password "")"
-    port="$(db_get hysteria2 port "")"
-    [[ -n "$pw" && -n "$port" ]] || return 1
-    ocp_hy2_creds_ok "$pw" || return 1
-    sni="$(db_get hysteria2 sni bing.com)"
-    obfs="$(db_get hysteria2 obfs off)"
-    obfs_pw="$(db_get hysteria2 obfs_password "")"
-    hop="$(db_get hysteria2 hop "")"
-    ip="$(ocp_hy2_ip)"
-    # _ip 返回空串时退出码仍是 0，必须显式判空
-    [[ -n "$ip" ]] || return 1
-
-    printf '  - name: "%s"\n' "$(ocp_hy2_name)"
+    ocp_hy2_load ip || return 1
+    printf '  - name: "%s"\n' "$N_NAME"
     printf '    type: hysteria2\n'
-    printf '    server: "%s"\n' "$ip"
-    printf '    port: %s\n' "$port"
-    printf '    password: "%s"\n' "$pw"
-    printf '    sni: "%s"\n' "$sni"
-    if [[ "$(ocp_hy2_insecure)" == "1" ]]; then
-        printf '    skip-cert-verify: true\n'
-    fi
-    if [[ "$obfs" == "salamander" && -n "$obfs_pw" ]]; then
+    printf '    server: "%s"\n' "$N_HOST"
+    printf '    port: %s\n' "$N_PORT"
+    printf '    password: "%s"\n' "$N_PW"
+    printf '    sni: "%s"\n' "$N_SNI"
+    if [[ "$N_INS" == "1" ]]; then printf '    skip-cert-verify: true\n'; fi
+    if [[ "$N_OBFS" == "salamander" && -n "$N_OBFS_PW" ]]; then
         printf '    obfs: salamander\n'
-        printf '    obfs-password: "%s"\n' "$obfs_pw"
+        printf '    obfs-password: "%s"\n' "$N_OBFS_PW"
     fi
-    if [[ -n "$hop" ]]; then
-        printf '    ports: %s\n' "$hop"
-    fi
+    if [[ -n "$N_HOP" ]]; then printf '    ports: %s\n' "$N_HOP"; fi
 }
 
 proto_hysteria2_surge() {
-    local pw port sni hop line host obfs
-    pw="$(db_get hysteria2 password "")"
-    port="$(db_get hysteria2 port "")"
-    [[ -n "$pw" && -n "$port" ]] || return 1
-    ocp_hy2_creds_ok "$pw" || return 1
-    # salamander 混淆在 Surge 侧是 salamander-password 参数，官方手册标注
-    # 「Mac 6.4.3+」，iOS 未列出；旧版 / iOS 遇到未知参数会整行解析失败。
-    # 服务端开了混淆而客户端不带，握手必然失败，所以宁可不给节点也不给坏节点。
-    obfs="$(db_get hysteria2 obfs off)"
-    if [[ "$obfs" == "salamander" ]]; then
+    ocp_hy2_load ip || return 1
+    # salamander 混淆在 Surge 侧是 salamander-password 参数，官方手册标注「Mac 6.4.3+」，
+    # iOS 未列出；旧版 / iOS 遇到未知参数会整行解析失败。服务端开了混淆而客户端不带，
+    # 握手必然失败，所以宁可不给节点也不给坏节点。
+    if [[ "$N_OBFS" == "salamander" ]]; then
         _share_unsup "Surge 的 salamander 混淆需要 Mac 6.4.3+（iOS 未列出），已跳过该节点；需要 Surge 节点可关闭服务端 salamander 混淆，或改用 Loon / sing-box / mihomo"
         return 2
     fi
-    sni="$(db_get hysteria2 sni bing.com)"
-    hop="$(db_get hysteria2 hop "")"
-    host="$(ocp_hy2_ip)"
-    [[ -n "$host" ]] || return 1
-    line="$(ocp_hy2_name) = hysteria2, ${host}, ${port}, password=${pw}, sni=${sni}"
+    local line="$N_NAME = hysteria2, ${N_HOST}, ${N_PORT}, password=${N_PW}, sni=${N_SNI}"
     # Surge 手册 policies/hysteria2.html：port-hopping 用分号分隔，设置后忽略主端口
-    if [[ -n "$hop" ]]; then
-        line+=", port-hopping=${hop}"
-    fi
-    if [[ "$(ocp_hy2_insecure)" == "1" ]]; then
-        line+=", skip-cert-verify=true"
-    fi
+    [[ -n "$N_HOP" ]] && line+=", port-hopping=${N_HOP}"
+    if [[ "$N_INS" == "1" ]]; then line+=", skip-cert-verify=true"; fi
     printf '%s\n' "$line"
 }
 
 proto_hysteria2_singbox() {
-    local pw port sni obfs obfs_pw hop hop_ports ins host name
-    pw="$(db_get hysteria2 password "")"
-    port="$(db_get hysteria2 port "")"
-    [[ -n "$pw" && -n "$port" ]] || return 1
-    ocp_hy2_creds_ok "$pw" || return 1
-    sni="$(db_get hysteria2 sni bing.com)"
-    obfs="$(db_get hysteria2 obfs off)"
-    obfs_pw="$(db_get hysteria2 obfs_password "")"
-    hop="$(db_get hysteria2 hop "")"
-    ins="$(ocp_hy2_insecure)"
-    host="$(ocp_hy2_ip)"
-    [[ -n "$host" ]] || return 1
-    # tag 与 Clash/Surge/Loon 侧节点名保持一致，selector 里更好认
-    name="$(ocp_hy2_name)"
-    hop_ports=""
-    if [[ -n "$hop" ]]; then
-        hop_ports="${hop/-/:}"
-    fi
-
+    ocp_hy2_load ip || return 1
+    local hop_ports=""
+    [[ -n "$N_HOP" ]] && hop_ports="${N_HOP/-/:}"
     # 密码与混淆密码走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
-    OC_JQ_PW="$pw" OC_JQ_OBFS_PW="$obfs_pw" jq -n \
-        --argjson port "$port" --arg server "$host" --arg tag "$name" \
-        --arg sni "$sni" --argjson insecure "$ins" \
-        --arg obfs "$obfs" --arg hop_ports "$hop_ports" '
+    OC_JQ_PW="$N_PW" OC_JQ_OBFS_PW="$N_OBFS_PW" jq -n \
+        --argjson port "$N_PORT" --arg server "$N_HOST" --arg tag "$N_NAME" \
+        --arg sni "$N_SNI" --argjson insecure "$N_INS" \
+        --arg obfs "$N_OBFS" --arg hop_ports "$hop_ports" '
         {
             type: "hysteria2",
             tag: $tag,
@@ -4926,23 +4849,16 @@ proto_hysteria2_singbox() {
 
 # Loon 片段：Hysteria2 在 Loon 里类型名是大写 Hysteria2，SNI 参数叫 tls-name，
 # 端口跳跃用 server-ports（Loon 的 hop 参数，见 Sub-Store 的 loon producer）。
+# Loon 片段：Hysteria2 在 Loon 里类型名是大写 Hysteria2，SNI 参数叫 tls-name，
+# 端口跳跃用 server-ports（Loon 的 hop 参数，见 Sub-Store 的 loon producer）。
 proto_hysteria2_loon() {
-    local pw port sni hop obfs obfs_pw line host
-    pw="$(db_get hysteria2 password "")"
-    port="$(db_get hysteria2 port "")"
-    [[ -n "$pw" && -n "$port" ]] || return 1
-    ocp_hy2_creds_ok "$pw" || return 1
-    sni="$(db_get hysteria2 sni bing.com)"
-    hop="$(db_get hysteria2 hop "")"
-    obfs="$(db_get hysteria2 obfs off)"
-    obfs_pw="$(db_get hysteria2 obfs_password "")"
-    host="$(ocp_hy2_ip)"
-    [[ -n "$host" ]] || return 1
-    line="$(oc_loon_name hysteria2) = Hysteria2,${host},${port},\"${pw}\""
-    [[ -n "$hop" ]] && line+=",server-ports=\"${hop}\""
-    line+=",sni=${sni}"
-    [[ "$(ocp_hy2_insecure)" == "1" ]] && line+=",skip-cert-verify=true"
-    [[ "$obfs" == "salamander" && -n "$obfs_pw" ]] && line+=",salamander-password=${obfs_pw}"
+    ocp_hy2_load ip || return 1
+    local line
+    line="$(oc_loon_name hysteria2) = Hysteria2,${N_HOST},${N_PORT},\"${N_PW}\""
+    [[ -n "$N_HOP" ]] && line+=",server-ports=\"${N_HOP}\""
+    line+=",sni=${N_SNI}"
+    [[ "$N_INS" == "1" ]] && line+=",skip-cert-verify=true"
+    [[ "$N_OBFS" == "salamander" && -n "$N_OBFS_PW" ]] && line+=",salamander-password=${N_OBFS_PW}"
     line+=",udp=true"
     printf '%s\n' "$line"
 }
@@ -5081,38 +4997,19 @@ ocp_snell_name() {
     printf 'Snell v%s' "${major:-$OC_SNELL_MAJOR}"
 }
 
-ocp_snell_dir() {
-    oc_proto_dir snell
-}
+ocp_snell_dir() { oc_proto_dir snell; }
 
-ocp_snell_cfg() {
-    printf '%s/snell-server.conf' "$(ocp_snell_dir)"
-}
+ocp_snell_cfg() { printf '%s/snell-server.conf' "$(ocp_snell_dir)"; }
 
-ocp_snell_bin() {
-    printf '%s/snell-server' "$OC_BIN_DIR"
-}
+ocp_snell_bin() { printf '%s/snell-server' "$OC_BIN_DIR"; }
 
-ocp_snell_unit() {
-    oc_unit_name snell
-}
+ocp_snell_unit() { oc_unit_name snell; }
 
 # 渲染/重生成前统一校验 PSK（OC-05）：非法字符会破坏 Surge 逗号参数表、Loon 引号、URI 与 YAML
-ocp_snell_creds_ok() {
-    oc_cred_ok snell psk "$(db_get snell psk "")"
-}
-
-# 默认端口：状态库已有值就沿用（重装/改端口后再装都保持同一个入口）
-ocp_snell_default_port() {
-    local port
-    port="$(db_get snell port "")"
-    printf '%s' "${port:-$(net_port_random)}"
-}
+ocp_snell_creds_ok() { oc_cred_ok snell psk "$(db_get snell psk "")"; }
 
 # 端口校验统一委托 lib/net.sh 的 _net_port_num（唯一权威实现，含去前导零）
-ocp_snell_port_ok() {
-    _net_port_num "${1:-}" >/dev/null
-}
+ocp_snell_port_ok() { _net_port_num "${1:-}" >/dev/null; }
 
 # 端口协商：统一走 oc_port_negotiate（OC-11/OC-14）。占用检测按版本区分：
 #   v5 是 QUIC 代理，启动时会明确要求"TCP 与 UDP 入站都要放行"，两个协议都要查；
@@ -5254,13 +5151,7 @@ ocp_snell_write_config() {
         oc_err "写入配置失败：$cfg"
         return 1
     }
-    chmod 600 "$tmp" 2>/dev/null || true
-    if ! mv -f -- "$tmp" "$cfg"; then
-        rm -f -- "$tmp"
-        oc_err "替换配置失败：$cfg"
-        return 1
-    fi
-    chmod 600 "$cfg" 2>/dev/null || true
+    oc_commit_secret "$tmp" "$cfg" || { oc_err "替换配置失败：$cfg"; return 1; }
 }
 
 # 从已有配置里读监听端口（重装/改端口时用来撤掉旧端口规则，避免规则越积越多）
@@ -5269,31 +5160,6 @@ ocp_snell_cfg_port() {
     [[ -f "$cfg" ]] || return 0
     # listen 可能是 "0.0.0.0:p" 或 "0.0.0.0:p,[::]:p"（双栈）：取第一个端点的端口。
     sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*[^,]*:\([0-9][0-9]*\).*/\1/p' "$cfg" | head -n1
-}
-
-ocp_snell_ip() {
-    local ip
-    # 双栈输出时由外层设置 OC_IP_OVERRIDE 指定本次渲染用的地址
-    if [[ -n "${OC_IP_OVERRIDE:-}" ]]; then
-        printf '%s' "$OC_IP_OVERRIDE"
-        return 0
-    fi
-    # share 层已解析过地址列表且结果为空：这里不再各自重新探测（OC-07）
-    [[ "${OC_IPS_RESOLVED:-0}" == "1" ]] && return 0
-    ip="$(db_setting ip)"
-    if [[ -z "$ip" ]]; then
-        ip="$(net_primary_ip)"
-    fi
-    printf '%s' "$ip"
-}
-
-# 主机名片段：IPv6 必须加方括号才能拼进 URI/Surge 行
-ocp_snell_host() {
-    local ip
-    ip="$(ocp_snell_ip)"
-    [[ -z "$ip" ]] && return 1
-    [[ "$ip" == *:* ]] && ip="[${ip}]"
-    printf '%s' "$ip"
 }
 
 # ---------- SPEC §10 契约函数 ----------
@@ -5314,142 +5180,79 @@ proto_snell_meta() {
 }
 
 proto_snell_install() {
-    local unit bin cfg port psk ver arch asset url tmp cur ip major release dns
-    local prev_major=""
+    local unit bin cfg port psk ver arch asset cur major release dns prev_major=""
     local -a kv=()
-
     oc_require_root
     [[ -n "${OC_ARCH:-}" ]] || os_detect
-
     # 1. 判重：以 installed 登记为准，只有残留配置视为上次未完成
-    if db_has snell; then
-        if ! db_is_installed snell; then
-            oc_warn "检测到上次未完成的 Snell 安装（配置残留），本次将覆盖"
-        elif [[ "${OC_YES:-0}" == "1" ]]; then
-            oc_die "Snell 已安装；非交互模式不覆盖，请先卸载（oneclick --uninstall snell --yes）"
-        elif ! oc_confirm "Snell 已安装，是否重新安装（覆盖配置）？" n; then
-            oc_info "已取消"
-            return 0
-        fi
-    fi
-
+    oc_install_guard snell Snell \
+        --yes-msg "Snell 已安装；非交互模式不覆盖，请先卸载（oneclick --uninstall snell --yes）" || return 0
     # 0. 选版本：--snell-version > 已装版本（重装沿用）> 交互 > 默认 v6
     prev_major="$(ocp_snell_installed_major)"
     major="$(ocp_snell_choose_major)" || return 1
     release="${OC_SNELL_RELEASE[$major]:-$OC_SNELL_VER}"
-    if [[ -n "$prev_major" && "$prev_major" != "$major" ]]; then
-        oc_warn "将从 v${prev_major} 切换到 v${major}（配置文件与客户端参数都会相应改变）"
-    fi
+    [[ -n "$prev_major" && "$prev_major" != "$major" ]] && oc_warn "将从 v${prev_major} 切换到 v${major}（配置文件与客户端参数都会相应改变）"
     oc_title "安装 Snell v${major}"
-
     # 2. 残留清理与端口：先清上次中断留下的 unit（否则它自己的监听会被当成别人占用），
     #    再判端口，最后才下载，避免白下 10MB 才发现端口不可用。
     unit="$(ocp_snell_unit)"
     if ! db_has snell && [[ "$(svc_status "$unit")" != "not-found" ]]; then
-        oc_warn "发现上次安装残留的 systemd 单元 $unit，先清理"
-        svc_remove "$unit"
+        oc_warn "发现上次安装残留的 systemd 单元 $unit，先清理"; svc_remove "$unit"
     fi
     port="$(ocp_snell_ask_port "$major")" || return 1
-
     # 3. 依赖：Snell 是 zip 包，base 里的 unzip 已够用（dl_unzip 还会兜底安装）
     os_dep_install base || oc_die "基础依赖安装失败，无法继续"
-
     arch="$(ocp_snell_dl_arch "${OC_ARCH:-}" "$major")" || return 1
     bin="$(ocp_snell_bin)"
     ver=""
-    # 已装同主版本的二进制就复用，省一次 10MB 下载；主版本不是 6（比如上游脚本装的 v4）必须覆盖，
-    # 否则配置里的 mode 会被老版本当成未知键，链接声称 v6 实际却是 v4。
+    # 已装同主版本的二进制就复用；主版本不符（如上游脚本装的 v4）必须覆盖，否则配置键会打架。
     if [[ -x "$bin" ]]; then
-        # snell-server 把版本打到 stderr（[server_main] <NOTIFY> ...），必须合流才能读到
+        # snell-server 把版本打到 stderr（[server_main] <NOTIFY> ...），必须合流才能读到；
+        # 输出形如 "2026-11-09 00:02:34.504121 ... snell-server v6.0.0"，只认 v 前缀版本号。
         cur="$("$bin" --version 2>&1 | head -n1 || true)"
-        # 输出形如 "2026-11-09 00:02:34.504121 ... snell-server v6.0.0"，直接抓数字会先命中
-        # 时间戳里的小数（34.504121），所以只认 v 前缀的版本号。
         cur="$(printf '%s' "$cur" | grep -oE 'v[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1)"
         cur="${cur#v}"
         if [[ "${cur%%.*}" == "$major" ]]; then
-            ver="$cur"
-            oc_ok "复用已安装的 snell-server ${cur}：$bin"
+            ver="$cur"; oc_ok "复用已安装的 snell-server ${cur}：$bin"
         elif [[ -n "$cur" ]]; then
             oc_warn "已有 snell-server ${cur} 与所选大版本 v${major} 不符，将覆盖为 v${release}"
         fi
     fi
     if [[ -z "$ver" ]]; then
         asset="snell-server-v${release}-linux-${arch}.zip"
-        url="https://dl.nssurge.com/snell/${asset}"
-        tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-snell.XXXXXX")" || oc_die "创建临时目录失败"
         oc_info "下载 Snell v${release}（linux-${arch}）..."
-        if ! dl_verify_fetch "$url" "$tmp/snell.zip" none "$asset" "${OC_SNELL_SHA256[$asset]:-}"; then
-            rm -rf -- "$tmp"
-            oc_die "Snell 下载失败（dl.nssurge.com 可能限流或不可达）；可稍后重试或手动放到 $bin"
+        # 静态表兜底：dl.nssurge.com 不提供校验文件或 API，只能对代码内置版本做哈希校验。
+        if ! oc_dl_fetch_extract "$bin" "https://dl.nssurge.com/snell/${asset}" "$asset" \
+                none "${OC_SNELL_SHA256[$asset]:-}" "" zip snell-server oneclick-snell-dl \
+                "压缩包内未找到 snell-server"; then
+            oc_die "Snell 下载或校验失败（dl.nssurge.com 可能限流或不可达）；可稍后重试或手动放到 $bin"
         fi
-        # 静态表兜底：dl.nssurge.com 不提供任何校验文件或 API，
-        # 只能对代码内置的版本做哈希校验；其它版本仅结构校验。
-        if ! dl_verify_sha "$tmp/snell.zip" "${OC_SNELL_SHA256[$asset]:-}"; then
-            rm -rf -- "$tmp"
-            oc_die "Snell 校验失败（版本 v${release} 的资产哈希与代码内记录不符）"
-        fi
-        if ! dl_unzip "$tmp/snell.zip" "$tmp/x"; then
-            rm -rf -- "$tmp"
-            oc_die "Snell 压缩包解压失败"
-        fi
-        if [[ ! -f "$tmp/x/snell-server" ]]; then
-            rm -rf -- "$tmp"
-            oc_die "压缩包内未找到 snell-server"
-        fi
-        if ! install -m 755 "$tmp/x/snell-server" "$bin"; then
-            rm -rf -- "$tmp"
-            oc_die "安装 snell-server 到 $bin 失败"
-        fi
-        rm -rf -- "$tmp"
-        if ! "$bin" --version >/dev/null 2>&1; then
-            # 这里不直接判死：静态 Go 二进制正常都能跑，真跑不起来时下面的启动校验
-            # 会带着 journalctl 日志报错，比这里一句话更好排查。
-            oc_warn "snell-server 版本自检失败（继续，启动阶段会暴露真实原因）"
-        fi
-        ver="$release"
-        oc_ok "snell-server v${ver} 已安装：$bin"
+        # 不直接判死：静态 Go 二进制正常都能跑，真跑不起来时下面启动校验会带日志报错，更好排查。
+        "$bin" --version >/dev/null 2>&1 || oc_warn "snell-server 版本自检失败（继续，启动阶段会暴露真实原因）"
+        ver="$release"; oc_ok "snell-server v${ver} 已安装：$bin"
     fi
-
     # 4. 凭据
     psk="$(ocp_snell_psk)" || oc_die "生成 PSK 失败（os_random_token / openssl 不可用？）"
     [[ -n "$psk" ]] || oc_die "PSK 为空，已中止"
-
-    # 5. 配置（600）。先记下旧配置端口，成功后撤旧端口规则
-    #    --snell-dns 优先；否则沿用已装值的，都没写就 default（Surge 官方默认）。
+    # 5. 配置（600）：--snell-dns 优先；否则沿用已装值，都没写就 default（Surge 官方默认）
     if [[ -n "${OC_ARG_SNELL_DNS:-}" ]]; then
         ocp_snell_dns_valid "$OC_ARG_SNELL_DNS" || oc_die "--snell-dns 只能是 default / prefer-ipv4 / prefer-ipv6 / ipv4-only / ipv6-only（收到：$OC_ARG_SNELL_DNS）"
         dns="$OC_ARG_SNELL_DNS"
-    else
-        dns="$(ocp_snell_dns)"
-    fi
+    else dns="$(ocp_snell_dns)"; fi
     cfg="$(ocp_snell_cfg)"
     ocp_snell_write_config "$port" "$psk" "$major" \
         "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$dns" || oc_die "写入 Snell 配置失败"
     oc_ok "配置已写入：$cfg"
-
-    # 6. systemd：重装时先 stop。svc_start 对已运行的服务是空操作，
-    #    不先停就会"启动成功"但仍在跑旧配置。
+    # 6. systemd：重装先 stop（oc_service_cycle start），否则 svc_start 空操作、继续跑旧配置
     svc_create "$unit" "$bin -c $cfg" "OneClick Snell v${major} (snell-server)"
-    if ! oc_service_cycle "$unit" start; then
-        oc_err "Snell 启动失败，最近日志："
-        svc_logs "$unit" 30 >&2
-        oc_die "安装中止（配置保留在 $cfg，修正后可用 oneclick --regen snell 重试）"
-    fi
-    oc_ok "服务已启动：$unit"
-
+    oc_install_start_unit "$unit" "Snell" "安装中止（配置保留在 $cfg，修正后可用 oneclick --regen snell 重试）" 2
     # 8. 状态库：一次批量写全（单次加锁 + 单次 jq），最后才 mark_installed
     kv=(port "$port" psk "$psk" major "$major")
-    if [[ "$major" == "5" ]]; then
-        kv+=(obfs "$(db_get snell obfs "off")")
-    else
-        kv+=(mode "default")
-    fi
+    if [[ "$major" == "5" ]]; then kv+=(obfs "$(db_get snell obfs "off")"); else kv+=(mode "default"); fi
     kv+=(dns "$dns" version "$ver" created "$(os_now)")
     db_set_many snell "${kv[@]}"
     db_mark_installed snell
-    ip="$(net_primary_ip)"
-    [[ -n "$ip" ]] && db_setting ip "$ip"
-
+    oc_save_public_ip
     # 9. 收尾
     oc_hr
     oc_ok "Snell v${major} 安装完成"
@@ -5481,8 +5284,9 @@ proto_snell_uninstall() {
 
 # 升级 / 切换 snell-server 版本。
 # dl.nssurge.com 没有版本索引，所以"最新版"无从查询——但支持切大版本：
-# 不给版本时保持当前大版本并提示；给 --kernel-version 可升到指定发行版，
+# 不给版本时用当前大版本的钉死发行版；给 --kernel-version 可升到指定发行版，
 # 给 --snell-version 4|5|6 可整体切换大版本（配置键与客户端参数会随之改变）。
+# 换版本后配置必须按新版本重写；重启失败时二进制与配置一起回滚到旧版本格式。
 proto_snell_upgrade() {
     local bin cfg unit cur major prev_major target_ver release asset tmp bak now
     local arg="${1:-}"
@@ -5517,64 +5321,49 @@ proto_snell_upgrade() {
 
     # 版本号里可能带 v 前缀，统一去掉；同时推断目标大版本
     target_ver="${target_ver#v}"
-    major="$(ocp_snell_major_of "$target_ver")" || {
-        oc_err "无法识别版本 ${target_ver} 的大版本（应为 5.x 或 6.x）"
-        return 1
-    }
-    ocp_snell_version_supported "$major" || {
-        oc_err "Snell v${major} 在 ${OC_ARCH} 上没有官方构建"
-        return 1
-    }
+    major="$(ocp_snell_major_of "$target_ver")" || { oc_err "无法识别版本 ${target_ver} 的大版本（应为 5.x 或 6.x）"; return 1; }
+    ocp_snell_version_supported "$major" || { oc_err "Snell v${major} 在 ${OC_ARCH} 上没有官方构建"; return 1; }
     if [[ -n "$cur" && "$cur" == "$target_ver" && "$major" == "$prev_major" ]]; then
-        oc_ok "snell-server 已是 ${cur}"
-        return 0
+        oc_ok "snell-server 已是 ${cur}"; return 0
     fi
     oc_info "snell-server：${cur:-未知} → ${target_ver}（v${major}）"
-    if [[ "$major" != "$prev_major" ]]; then
-        oc_warn "大版本切换：配置键与客户端参数会相应改变（v5 用 obfs，v6 用 mode）"
-    fi
+    [[ "$major" != "$prev_major" ]] && oc_warn "大版本切换：配置键与客户端参数会相应改变（v5 用 obfs，v6 用 mode）"
 
-    asset="snell-server-v${target_ver}-linux-$(ocp_snell_dl_arch "${OC_ARCH:-}" "$major")" || return 1
+    local dl_arch
+    dl_arch="$(ocp_snell_dl_arch "${OC_ARCH:-}" "$major")" || return 1
+    asset="snell-server-v${target_ver}-linux-${dl_arch}"
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-snell-up.XXXXXX")" || return 1
-    if ! dl_verify_fetch "https://dl.nssurge.com/snell/${asset}.zip" "$tmp/snell.zip" none "${asset}.zip" \
-            "${OC_SNELL_SHA256[${asset}.zip]:-}"; then
+    if ! oc_dl_fetch_extract "$tmp/snell-server" "https://dl.nssurge.com/snell/${asset}.zip" \
+            "${asset}.zip" none "${OC_SNELL_SHA256[${asset}.zip]:-}" "" zip snell-server \
+            oneclick-snell-dl "压缩包内未找到 snell-server"; then
         rm -rf "$tmp"; return 1
     fi
-    dl_verify_sha "$tmp/snell.zip" "${OC_SNELL_SHA256[${asset}.zip]:-}" || { rm -rf "$tmp"; return 1; }
-    if ! dl_unzip "$tmp/snell.zip" "$tmp/x" || [[ ! -f "$tmp/x/snell-server" ]]; then
-        rm -rf "$tmp"; oc_err "压缩包内未找到 snell-server"; return 1
-    fi
-    if ! oc_bin_runnable "$tmp/x/snell-server"; then
+    if ! oc_bin_runnable "$tmp/snell-server"; then
         rm -rf "$tmp"; oc_err "下载的 snell-server 无法执行（版本不存在或架构不匹配）"; return 1
     fi
 
     bak="$(oc_upgrade_begin "$bin")" || { rm -rf "$tmp"; return 1; }
-    if ! oc_upgrade_install "$tmp/x/snell-server" "$bin"; then
+    if ! oc_upgrade_install "$tmp/snell-server" "$bin"; then
         rm -rf "$tmp"; oc_upgrade_rollback "$bak" "$bin"; return 1
     fi
     rm -rf "$tmp"
 
-    # 换版本后配置必须按新版本重写，否则 v5 会拿到 mode 键、v6 会拿到 obfs 键
     local port psk
     port="$(db_get snell port "")"
     psk="$(db_get snell psk "")"
-    ocp_snell_write_config "$port" "$psk" "$major" \
-        "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$(ocp_snell_dns)" || {
-        oc_upgrade_rollback "$bak" "$bin"
-        oc_err "按新版本重写配置失败，已回滚"
-        return 1
-    }
+    if ! ocp_snell_write_config "$port" "$psk" "$major" \
+            "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$(ocp_snell_dns)"; then
+        oc_upgrade_rollback "$bak" "$bin"; oc_err "按新版本重写配置失败，已回滚"; return 1
+    fi
 
     if ! oc_upgrade_service_restart "$unit" "$was_active"; then
-        oc_err "新版本 snell-server 启动失败，正在回滚："
-        svc_logs "$unit" 20 >&2
+        oc_err "新版本 snell-server 启动失败，正在回滚："; svc_logs "$unit" 20 >&2
         oc_upgrade_rollback "$bak" "$bin"
         # 配置也要回滚到旧版本格式
         ocp_snell_write_config "$port" "$psk" "$prev_major" \
             "$(db_get snell obfs "off")" "$(db_get snell obfs_host "")" "$(ocp_snell_dns)" >/dev/null 2>&1
         oc_upgrade_service_restart "$unit" "$was_active"
-        oc_err "已回滚到 ${cur:-旧版本}"
-        return 1
+        oc_err "已回滚到 ${cur:-旧版本}"; return 1
     fi
 
     oc_upgrade_commit "$bak"
@@ -5586,48 +5375,42 @@ proto_snell_upgrade() {
     oc_ok "Snell 内核已升级并重启（v${major}）"
 }
 
-proto_snell_status() {
-    proto_status_std snell
+proto_snell_status() { proto_status_std snell; }
+
+# 渲染公共装载（OC-11 二期）：已装/凭据校验 + 节点字段载入 N_* 全局
+# 用法：ocp_snell_load host|ip
+ocp_snell_load() {
+    if ! db_has snell; then oc_err "Snell 未安装"; return 1; fi
+    ocp_snell_creds_ok || return 1
+    N_PORT="$(db_get snell port "")"; N_PSK="$(db_get snell psk "")"
+    [[ -n "$N_PORT" && -n "$N_PSK" ]] || { oc_err "状态库缺少 port/psk，请重新安装"; return 1; }
+    if [[ "${1:-ip}" == "host" ]]; then
+        N_HOST="$(oc_server_host)" || { oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"; return 1; }
+    else
+        N_HOST="$(oc_server_ip)"
+        [[ -n "$N_HOST" ]] || { oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"; return 1; }
+    fi
+    N_NAME="$(ocp_snell_name)"; N_MAJOR="$(ocp_snell_db_major)"
+    N_OBFS="$(db_get snell obfs "off")"; N_OBFS_HOST="$(db_get snell obfs_host "")"
 }
 
 proto_snell_link() {
-    local port psk host name major q
-    if ! db_has snell; then
-        oc_err "Snell 未安装"
-        return 1
-    fi
-    ocp_snell_creds_ok || return 1
-    port="$(db_get snell port "")"
-    psk="$(db_get snell psk "")"
-    [[ -n "$port" && -n "$psk" ]] || {
-        oc_err "状态库缺少 port/psk，请重新安装"
-        return 1
-    }
-    host="$(ocp_snell_host)" || {
-        oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"
-        return 1
-    }
-    name="$(ocp_snell_name)"
-    major="$(ocp_snell_db_major)"
-    # 官方没有标准化 URI。PSK 直接放 userinfo（不 base64）。
-    # v6 带 mode；v5 带 obfs（若启用）。空格编码成 %20。
-    if [[ "$major" == "4" || "$major" == "5" ]]; then
-        q="version=${major}"
-        local obfs; obfs="$(db_get snell obfs "off")"
-        [[ "$obfs" == "http" || "$obfs" == "tls" ]] && q+="&obfs=${obfs}"
+    ocp_snell_load host || return 1
+    local q
+    # 官方没有标准化 URI。PSK 直接放 userinfo（不 base64）。v6 带 mode；v4/v5 带 version 与可选 obfs。
+    if [[ "$N_MAJOR" == "4" || "$N_MAJOR" == "5" ]]; then
+        q="version=${N_MAJOR}"
+        [[ "$N_OBFS" == "http" || "$N_OBFS" == "tls" ]] && q+="&obfs=${N_OBFS}"
     else
         q="version=6&mode=default"
     fi
-    printf 'snell://%s@%s:%s?%s#%s\n' "$psk" "$host" "$port" "$q" "${name// /%20}"
+    printf 'snell://%s@%s:%s?%s#%s\n' "$N_PSK" "$N_HOST" "$N_PORT" "$q" "${N_NAME// /%20}"
 }
 
 proto_snell_regen() {
     local unit bin cfg port psk major
     oc_require_root
-    if ! db_has snell; then
-        oc_err "Snell 未安装，无法重生成配置"
-        return 1
-    fi
+    if ! db_has snell; then oc_err "Snell 未安装，无法重生成配置"; return 1; fi
     port="$(db_get snell port "")"
     psk="$(db_get snell psk "")"
     ocp_snell_port_ok "$port" || {
@@ -5656,11 +5439,7 @@ proto_snell_regen() {
     # 这样菜单里的"改端口/换凭据"在任何情况下都能生效。
     unit="$(ocp_snell_unit)"
     svc_create "$unit" "$bin -c $cfg" "OneClick Snell v${major} (snell-server)"
-    if ! oc_service_cycle "$unit" restart; then
-        oc_err "重启后服务未运行，最近日志："
-        svc_logs "$unit" 30 >&2
-        return 1
-    fi
+    oc_regen_restart "$unit" 2 || return 1
 
     oc_ok "配置已重生成并重启：$cfg"
     proto_snell_status | head -n1
@@ -5668,112 +5447,54 @@ proto_snell_regen() {
 }
 
 proto_snell_clash() {
-    local port psk host name major obfs
-    if ! db_has snell; then
-        oc_err "Snell 未安装"
-        return 1
-    fi
-    ocp_snell_creds_ok || return 1
-    port="$(db_get snell port "")"
-    psk="$(db_get snell psk "")"
-    host="$(ocp_snell_ip)"
-    [[ -n "$host" ]] || {
-        oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"
-        return 1
-    }
-    name="$(ocp_snell_name)"
-    major="$(ocp_snell_db_major)"
-    printf '  - name: "%s"\n' "$name"
+    ocp_snell_load ip || return 1
+    printf '  - name: "%s"\n' "$N_NAME"
     printf '    type: snell\n'
-    printf '    server: "%s"\n' "$host"
-    printf '    port: %s\n' "$port"
-    printf '    psk: "%s"\n' "$psk"
-    printf '    version: %s\n' "$major"
-    if [[ "$major" == "5" || "$major" == "4" ]]; then
-        obfs="$(db_get snell obfs "off")"
-        if [[ "$obfs" == "http" || "$obfs" == "tls" ]]; then
+    printf '    server: "%s"\n' "$N_HOST"
+    printf '    port: %s\n' "$N_PORT"
+    printf '    psk: "%s"\n' "$N_PSK"
+    printf '    version: %s\n' "$N_MAJOR"
+    if [[ "$N_MAJOR" == "5" || "$N_MAJOR" == "4" ]]; then
+        if [[ "$N_OBFS" == "http" || "$N_OBFS" == "tls" ]]; then
             printf '    obfs-opts:\n'
-            printf '      mode: %s\n' "$obfs"
-            [[ -n "$(db_get snell obfs_host "")" ]] && printf '      host: %s\n' "$(db_get snell obfs_host "")"
+            printf '      mode: %s\n' "$N_OBFS"
+            [[ -n "$N_OBFS_HOST" ]] && printf '      host: %s\n' "$N_OBFS_HOST"
         fi
-        # v4 只有 TCP，不声明 UDP；v5 才有
-        # 注意写成 if 而不是 `[[ ... ]] && printf`：后者在 v4 上返回 1，
-        # 会把整个函数（以及批量渲染）判成失败。
-        if [[ "$major" == "5" ]]; then
-            printf '    udp: true\n'
-        fi
+        # v4 只有 TCP，不声明 UDP；v5 才有（写成 if 而不是 &&，避免 v4 返回 1 把批量渲染判成失败）
+        if [[ "$N_MAJOR" == "5" ]]; then printf '    udp: true\n'; fi
     else
-        # mihomo 的 snell outbound 支持 version 1–6（v3/4/5/6 才支持 udp），v6 不会被内核拒绝；
-        # mode 是 v6 专属的可选参数（default|unshaped|unsafe-raw），写在非 v6 上会直接报错。
-        # 片段里省略 mode 是安全的：mihomo 省略时按 default 解析（transport/snell/v6.go 的
-        # ParseV6Mode("") 返回 V6ModeDefault），而本项目服务端配置固定写 mode = default
-        # （见 ocp_snell_write_config），两端一致。若把服务端 mode 改成 unshaped/unsafe-raw，
-        # 这里必须同步补 mode，否则握手失败。
+        # mihomo 支持 Snell v1-v6（v6 的 mode 可选，省略即 default，需与服务端一致）；v6 也可用 Surge 或 sing-box >= 1.14
         printf '  # mihomo 支持 Snell v1-v6（v6 的 mode 可选，省略即 default，需与服务端一致）；v6 也可用 Surge 或 sing-box >= 1.14\n'
         printf '    udp: true\n'
     fi
 }
 
 proto_snell_surge() {
-    local port psk host name major line obfs
-    if ! db_has snell; then
-        oc_err "Snell 未安装"
-        return 1
-    fi
-    ocp_snell_creds_ok || return 1
-    port="$(db_get snell port "")"
-    psk="$(db_get snell psk "")"
-    host="$(ocp_snell_ip)"
-    [[ -n "$host" ]] || {
-        oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"
-        return 1
-    }
-    name="$(ocp_snell_name)"
-    major="$(ocp_snell_db_major)"
-    # v6 用 mode；v5 用 obfs。reuse/ecn 是 Surge 侧优化项，对端不支持会自动忽略。
-    if [[ "$major" == "5" || "$major" == "4" ]]; then
-        line="$name = snell, $host, $port, psk=$psk, version=$major"
-        obfs="$(db_get snell obfs "off")"
-        [[ "$obfs" == "http" || "$obfs" == "tls" ]] && line+=", obfs=$obfs"
-        [[ -n "$(db_get snell obfs_host "")" && "$obfs" != "off" ]] && line+=", obfs-host=$(db_get snell obfs_host "")"
+    ocp_snell_load ip || return 1
+    local line
+    # v6 用 mode；v4/v5 用 obfs。reuse/ecn 是 Surge 侧优化项，对端不支持会自动忽略。
+    if [[ "$N_MAJOR" == "5" || "$N_MAJOR" == "4" ]]; then
+        line="$N_NAME = snell, $N_HOST, $N_PORT, psk=$N_PSK, version=$N_MAJOR"
+        [[ "$N_OBFS" == "http" || "$N_OBFS" == "tls" ]] && line+=", obfs=$N_OBFS"
+        [[ -n "$N_OBFS_HOST" && "$N_OBFS" != "off" ]] && line+=", obfs-host=$N_OBFS_HOST"
     else
-        line="$name = snell, $host, $port, psk=$psk, version=6, mode=default"
+        line="$N_NAME = snell, $N_HOST, $N_PORT, psk=$N_PSK, version=6, mode=default"
     fi
     line+=", reuse=true, tfo=true, ecn=true"
     printf '%s\n' "$line"
 }
 
 proto_snell_singbox() {
-    local port psk host name major
-    if ! db_has snell; then
-        oc_err "Snell 未安装"
-        return 1
-    fi
-    ocp_snell_creds_ok || return 1
-    port="$(db_get snell port "")"
-    psk="$(db_get snell psk "")"
-    host="$(ocp_snell_ip)"
-    [[ -n "$host" ]] || {
-        oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"
-        return 1
-    }
-    name="$(ocp_snell_name)"
-    # sing-box 自 1.14.0 起支持 Snell v6（outbound/snell：version + mode），
-    # 所以这里给合法对象，不需要像 mihomo 那样退回失败。
-    local major; major="$(ocp_snell_db_major)"
-    # sing-box 的 snell outbound 只支持 v4/v6，不认 v5（实测 1.14.4：
-    # version=5 直接 "unsupported version: 5"）。与其产出起不来的配置，不如报错。
-    if [[ "$major" == "5" ]]; then
+    ocp_snell_load ip || return 1
+    # sing-box 的 snell outbound 只支持 v4/v6，不认 v5（实测 1.14.4：version=5 直接 "unsupported version: 5"）
+    if [[ "$N_MAJOR" == "5" ]]; then
         _share_unsup "sing-box 不支持 Snell v5（仅支持 v4/v6）；请改用 Surge 或 Loon，或把节点切到 v4/v6"
         return 2
     fi
     # PSK 走环境变量传给 jq，不进 argv（同 OC-02 约定）
-    OC_JQ_PSK="$psk" jq -c -n \
-        --argjson port "$port" \
-        --argjson ver "$major" \
-        --arg server "$host" \
-        --arg tag "$name" \
-        '{
+    OC_JQ_PSK="$N_PSK" jq -c -n \
+        --argjson port "$N_PORT" --argjson ver "$N_MAJOR" --arg server "$N_HOST" --arg tag "$N_NAME" '
+        {
             type: "snell",
             tag: $tag,
             server: $server,
@@ -5788,32 +5509,21 @@ proto_snell_singbox() {
 #   名称 = Snell,服务器,端口,"PSK",version=5
 # 本脚本只装 v5/v6，所以只有 v5 能渲染；v6 Loon 还没实现，必须报错而不是产出
 # 一条起不来的节点。Loon 侧只实现了 obfs=http（没有 obfs-uri 之外的 tls 混淆）。
+# Loon 自 3.5.4(1017) 起支持 Snell v4/v5（官方文档 docs/Node，标题 Snell）：
+#   名称 = Snell,服务器,端口,"PSK",version=5
+# v6 尚未实现，必须报不支持而不是产出起不来的节点；Loon 只实现 obfs=http。
 proto_snell_loon() {
-    local port psk host name major line obfs
-    if ! db_has snell; then
-        oc_err "Snell 未安装"
-        return 1
-    fi
-    ocp_snell_creds_ok || return 1
-    port="$(db_get snell port "")"
-    psk="$(db_get snell psk "")"
-    host="$(ocp_snell_ip)"
-    [[ -n "$host" ]] || {
-        oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"
-        return 1
-    }
-    major="$(ocp_snell_db_major)"
-    if [[ "$major" != "4" && "$major" != "5" ]]; then
-        _share_unsup "Loon 只支持 Snell v4/v5，不支持 v${major}；该节点请用 Surge"
+    ocp_snell_load ip || return 1
+    if [[ "$N_MAJOR" != "4" && "$N_MAJOR" != "5" ]]; then
+        _share_unsup "Loon 只支持 Snell v4/v5，不支持 v${N_MAJOR}；该节点请用 Surge"
         return 2
     fi
-    name="$(oc_loon_name snell)"
-    line="${name} = Snell,${host},${port},\"${psk}\",version=${major}"
-    obfs="$(db_get snell obfs "off")"
-    case "$obfs" in
+    local line
+    line="$(oc_loon_name snell) = Snell,${N_HOST},${N_PORT},\"${N_PSK}\",version=${N_MAJOR}"
+    case "$N_OBFS" in
         http)
             line+=",obfs=http"
-            [[ -n "$(db_get snell obfs_host "")" ]] && line+=",obfs-host=$(db_get snell obfs_host "")"
+            [[ -n "$N_OBFS_HOST" ]] && line+=",obfs-host=${N_OBFS_HOST}"
             ;;
         tls)
             _share_unsup "Loon 只实现了 Snell 的 http 混淆，tls 混淆无法渲染；请改用 Surge 或关掉混淆"
@@ -5821,7 +5531,7 @@ proto_snell_loon() {
             ;;
     esac
     # v4 只有 TCP，不声明 UDP；v5 才有 UDP 转发
-    [[ "$major" == "5" ]] && line+=",udp=true"
+    [[ "$N_MAJOR" == "5" ]] && line+=",udp=true"
     printf '%s\n' "$line"
 }
 
@@ -5860,9 +5570,7 @@ OC_SSRUST_STLS_SNI="${OC_SSRUST_STLS_SNI:-cloudflare.com}"
 
 # ---------- 内部辅助 ----------
 
-ocp_ssrust_name() {
-    printf '%s' "${OC_PROTO_TITLE[ss_rust]:-SS-Rust}"
-}
+ocp_ssrust_name() { printf '%s' "${OC_PROTO_TITLE[ss_rust]:-SS-Rust}"; }
 
 # 渲染/重生成前统一校验凭据（OC-05）：主密码 + 启用 ShadowTLS 时的入口密码
 ocp_ssrust_creds_ok() {
@@ -5875,44 +5583,22 @@ ocp_ssrust_creds_ok() {
     return 0
 }
 
-ocp_ssrust_dir() {
-    oc_proto_dir ss_rust
-}
+ocp_ssrust_dir() { oc_proto_dir ss_rust; }
 
-ocp_ssrust_cfg() {
-    printf '%s/config.json' "$(ocp_ssrust_dir)"
-}
+ocp_ssrust_cfg() { printf '%s/config.json' "$(ocp_ssrust_dir)"; }
 
-ocp_ssrust_stls_cfg() {
-    printf '%s/shadowtls.json' "$(ocp_ssrust_dir)"
-}
+ocp_ssrust_stls_cfg() { printf '%s/shadowtls.json' "$(ocp_ssrust_dir)"; }
 
-ocp_ssrust_bin() {
-    printf '%s/ssserver' "$OC_BIN_DIR"
-}
+ocp_ssrust_bin() { printf '%s/ssserver' "$OC_BIN_DIR"; }
 
-ocp_ssrust_stls_bin() {
-    printf '%s/shadow-tls' "$OC_BIN_DIR"
-}
+ocp_ssrust_stls_bin() { printf '%s/shadow-tls' "$OC_BIN_DIR"; }
 
-ocp_ssrust_unit() {
-    oc_unit_name ss_rust
-}
+ocp_ssrust_unit() { oc_unit_name ss_rust; }
 
-ocp_ssrust_stls_unit() {
-    printf '%s' "$(oc_unit_name ss_rust)-shadowtls"
-}
-
-ocp_ssrust_default_port() {
-    local port
-    port="$(db_get ss_rust port "")"
-    printf '%s' "${port:-$(net_port_random)}"
-}
+ocp_ssrust_stls_unit() { printf '%s' "$(oc_unit_name ss_rust)-shadowtls"; }
 
 # 端口校验统一委托 lib/net.sh 的 _net_port_num（唯一权威实现，含去前导零）
-ocp_ssrust_port_ok() {
-    _net_port_num "${1:-}" >/dev/null
-}
+ocp_ssrust_port_ok() { _net_port_num "${1:-}" >/dev/null; }
 
 # OC_ARCH -> shadowsocks-rust release 的 target 段。
 # 一律选 musl 静态版：官方 gnu 版在 Ubuntu 24.04 上构建，要求 GLIBC_2.38+，
@@ -5938,26 +5624,8 @@ ocp_ssrust_stls_arch() {
     esac
 }
 
-# .tar.xz 解压需要 xz；os_dep_install 的 base 里没有它，这里按发行版补装。
-# GNU tar 会自动识别 xz 压缩，但前提是系统里存在 xz 可执行文件。
-ocp_ssrust_ensure_xz() {
-    command -v xz >/dev/null 2>&1 && return 0
-    oc_info "安装 xz（解开 .tar.xz 需要）..."
-    case "$(os_family)" in
-        debian) os_pkg_install xz-utils || return 1 ;;
-        rhel)   os_pkg_install xz || return 1 ;;
-        *)
-            oc_err "系统缺少 xz，且未识别的发行版，请手动安装 xz 后重试"
-            return 1
-            ;;
-    esac
-    command -v xz >/dev/null 2>&1
-}
-
 # 端口协商（TCP 与 UDP 都要，协议本身 tcp_and_udp）：统一走 oc_port_negotiate（OC-11）
-ocp_ssrust_ask_port() {
-    oc_port_negotiate ss_rust tcp,udp --prompt "SS-Rust 监听端口（TCP+UDP）"
-}
+ocp_ssrust_ask_port() { oc_port_negotiate ss_rust tcp,udp --prompt "SS-Rust 监听端口（TCP+UDP）"; }
 
 # ShadowTLS 入口端口：随机高位，重装沿用旧值；必须与 SS 端口不同
 ocp_ssrust_ask_stls_port() {
@@ -6105,13 +5773,7 @@ ocp_ssrust_write_config() {
         oc_err "生成 SS-Rust 配置失败（jq 出错）"
         return 1
     fi
-    chmod 600 "$tmp" 2>/dev/null || true
-    if ! mv -f -- "$tmp" "$cfg"; then
-        rm -f -- "$tmp"
-        oc_err "替换配置失败：$cfg"
-        return 1
-    fi
-    chmod 600 "$cfg" 2>/dev/null || true
+    oc_commit_secret "$tmp" "$cfg" || { oc_err "替换配置失败：$cfg"; return 1; }
 }
 
 # 写 ShadowTLS 配置：JSON 里带密码，600；密码经环境变量传给 jq，不进 argv
@@ -6153,13 +5815,7 @@ ocp_ssrust_write_stls_config() {
         oc_err "生成 ShadowTLS 配置失败（jq 出错）"
         return 1
     fi
-    chmod 600 "$tmp" 2>/dev/null || true
-    if ! mv -f -- "$tmp" "$cfg"; then
-        rm -f -- "$tmp"
-        oc_err "替换配置失败：$cfg"
-        return 1
-    fi
-    chmod 600 "$cfg" 2>/dev/null || true
+    oc_commit_secret "$tmp" "$cfg" || { oc_err "替换配置失败：$cfg"; return 1; }
 }
 
 # 从已有配置读端口：重装/改端口时用来撤旧端口规则，避免规则越积越多
@@ -6176,36 +5832,9 @@ ocp_ssrust_cfg_stls_port() {
         sed -n 's/.*:\([0-9][0-9]*\)$/\1/p' | head -n1
 }
 
-ocp_ssrust_ip() {
-    local ip
-    # 双栈输出时由外层设置 OC_IP_OVERRIDE 指定本次渲染用的地址
-    if [[ -n "${OC_IP_OVERRIDE:-}" ]]; then
-        printf '%s' "$OC_IP_OVERRIDE"
-        return 0
-    fi
-    # share 层已解析过地址列表且结果为空：这里不再各自重新探测（OC-07）
-    [[ "${OC_IPS_RESOLVED:-0}" == "1" ]] && return 0
-    ip="$(db_setting ip)"
-    if [[ -z "$ip" ]]; then
-        ip="$(net_primary_ip)"
-    fi
-    printf '%s' "$ip"
-}
-
-# IPv6 必须加方括号才能拼进 URI/Surge 行
-ocp_ssrust_host() {
-    local ip
-    ip="$(ocp_ssrust_ip)"
-    [[ -z "$ip" ]] && return 1
-    [[ "$ip" == *:* ]] && ip="[${ip}]"
-    printf '%s' "$ip"
-}
-
 # SIP002 userinfo：base64url(method:password) 且去掉 padding。
 # SS2022 密钥里会出现 + 和 /，URL-safe 编码才能安全放进 URI。
-ocp_ssrust_b64url() {
-    printf '%s' "$1" | base64 | tr -d '\r\n' | tr '+/' '-_' | tr -d '='
-}
+ocp_ssrust_b64url() { printf '%s' "$1" | base64 | tr -d '\r\n' | tr '+/' '-_' | tr -d '='; }
 
 # SIP002 userinfo，按加密方式选择编码（SIP022 有强制要求）：
 #   - SS2022（2022-*）：userinfo MUST NOT 用 Base64URL，必须明文且 method/password
@@ -6243,40 +5872,19 @@ ocp_ssrust_pct() {
 # 下载并安装 ssserver。<ver> 由调用方给出（含 v 的 tag 名由本函数自己拼）。
 # 不用 dl_gh：它拿 dl_latest_tag 去掉 v 的版本号去拼 /download/<ver>/，会 404。
 ocp_ssrust_fetch_ss() {
-    local ver="$1" arch bin asset url tmp
+    local ver="$1" arch bin asset
     arch="$(ocp_ssrust_arch)" || return 1
     bin="$(ocp_ssrust_bin)"
     asset="shadowsocks-v${ver}.${arch}.tar.xz"
-    url="https://github.com/shadowsocks/shadowsocks-rust/releases/download/v${ver}/${asset}"
-    tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-ssrust.XXXXXX")" || {
-        oc_err "创建临时目录失败"
-        return 1
-    }
     oc_info "下载 Shadowsocks-Rust v${ver}（${arch}）..."
-    # 每个资产都有同名 .sha256（内容 "<hex>  <asset>"）
-    if ! dl_verify_fetch "$url" "$tmp/ss.tar.xz" plain "$asset"; then
-        rm -rf -- "$tmp"
+    # 每个资产都有同名 .sha256（内容 "<hex>  <asset>"）；解压/补 xz 交给统一入口
+    if ! oc_dl_fetch_extract "$bin" \
+            "https://github.com/shadowsocks/shadowsocks-rust/releases/download/v${ver}/${asset}" \
+            "$asset" plain "" "" tarxz ssserver oneclick-ssrust-dl "压缩包内未找到 ssserver"; then
         oc_err "Shadowsocks-Rust 下载或校验失败（GitHub 可能不可达）"
         return 1
     fi
-    if ! dl_untar "$tmp/ss.tar.xz" "$tmp/x"; then
-        rm -rf -- "$tmp"
-        oc_err "Shadowsocks-Rust 解压失败（xz 不可用？）"
-        return 1
-    fi
-    if [[ ! -f "$tmp/x/ssserver" ]]; then
-        rm -rf -- "$tmp"
-        oc_err "压缩包内未找到 ssserver"
-        return 1
-    fi
-    if ! install -m 755 "$tmp/x/ssserver" "$bin"; then
-        rm -rf -- "$tmp"
-        oc_err "安装 ssserver 到 $bin 失败"
-        return 1
-    fi
-    rm -rf -- "$tmp"
-    # 硬校验：能执行才算装好。-h 会把 "GLIBC_x.y not found" 打到 stderr，
-    # 只看有无输出会误判，这里必须看退出码。
+    # 硬校验：能执行才算装好。-h 会把 "GLIBC_x.y not found" 打到 stderr，只看有无输出会误判，必须看退出码。
     if ! "$bin" -V >/dev/null 2>&1 && ! "$bin" -h >/dev/null 2>&1; then
         oc_err "ssserver 无法执行（架构不匹配或依赖缺失）：$bin"
         "$bin" -V 2>&1 | head -n3 >&2 || true
@@ -6286,28 +5894,18 @@ ocp_ssrust_fetch_ss() {
 
 # 下载并安装 shadow-tls（release 里是单个静态可执行文件，无压缩）
 ocp_ssrust_fetch_stls() {
-    local ver="$1" tar_arch bin asset url tmp
+    local ver="$1" tar_arch bin asset
     tar_arch="$(ocp_ssrust_stls_arch)" || return 1
     bin="$(ocp_ssrust_stls_bin)"
     asset="shadow-tls-${tar_arch}"
-    url="https://github.com/ihciah/shadow-tls/releases/download/v${ver}/${asset}"
-    tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-stls.XXXXXX")" || {
-        oc_err "创建临时目录失败"
-        return 1
-    }
     oc_info "下载 ShadowTLS v${ver}（${tar_arch}）..."
     # shadow-tls 的 release 不提供校验文件，只能做结构校验（ELF 魔数）
-    if ! dl_verify_fetch "$url" "$tmp/shadow-tls" none "$asset"; then
-        rm -rf -- "$tmp"
+    if ! oc_dl_fetch_extract "$bin" \
+            "https://github.com/ihciah/shadow-tls/releases/download/v${ver}/${asset}" \
+            "$asset" none "" "" raw "" oneclick-stls-dl; then
         oc_err "ShadowTLS 下载失败（GitHub 可能不可达，或镜像返回了错误页）"
         return 1
     fi
-    if ! install -m 755 "$tmp/shadow-tls" "$bin"; then
-        rm -rf -- "$tmp"
-        oc_err "安装 shadow-tls 到 $bin 失败"
-        return 1
-    fi
-    rm -rf -- "$tmp"
     if ! "$bin" -V >/dev/null 2>&1 && ! "$bin" --version >/dev/null 2>&1; then
         oc_warn "shadow-tls 已落盘但无法执行（架构或依赖问题）：$bin"
     fi
@@ -6326,73 +5924,46 @@ proto_ss_rust_meta() {
 proto_ss_rust_install() {
     local unit stl_unit bin stbin dir cfg stcfg ver stver
     local port method password timeout mode stls stls_port stls_pw stls_sni
-    local ip
     local -a kv=()
-
     oc_require_root
     [[ -n "${OC_ARCH:-}" ]] || os_detect
-
     # 1. 判重：以 installed 登记为准，只有残留配置视为上次未完成
-    if db_has ss_rust; then
-        if ! db_is_installed ss_rust; then
-            oc_warn "检测到上次未完成的 SS-Rust 安装（配置残留），本次将覆盖"
-        elif [[ "${OC_YES:-0}" == "1" ]]; then
-            oc_die "SS-Rust 已安装；非交互模式不覆盖，请先卸载（oneclick --uninstall ss_rust --yes）"
-        elif ! oc_confirm "SS-Rust 已安装，是否重新安装（覆盖配置）？" n; then
-            oc_info "已取消"
-            return 0
-        fi
-    fi
-
+    oc_install_guard ss_rust SS-Rust \
+        --yes-msg "SS-Rust 已安装；非交互模式不覆盖，请先卸载（oneclick --uninstall ss_rust --yes）" || return 0
     oc_title "安装 SS-Rust"
-
     unit="$(ocp_ssrust_unit)"
     stl_unit="$(ocp_ssrust_stls_unit)"
-
-    # 2. 上次中断可能留下 unit 而状态库没记录：先清掉，
-    #    否则下面端口占用检查会把自己上次的监听当成别人的端口
+    # 2. 上次中断可能留下 unit 而状态库没记录：先清掉，否则端口占用检查会把上次的监听当成别人的
     if ! db_has ss_rust; then
-        if [[ "$(svc_status "$stl_unit")" != "not-found" ]]; then
-            oc_warn "发现残留的 systemd 单元 $stl_unit，先清理"
-            svc_remove "$stl_unit"
-        fi
-        if [[ "$(svc_status "$unit")" != "not-found" ]]; then
-            oc_warn "发现残留的 systemd 单元 $unit，先清理"
-            svc_remove "$unit"
-        fi
+        local stale_u
+        for stale_u in "$stl_unit" "$unit"; do
+            if [[ "$(svc_status "$stale_u")" != "not-found" ]]; then
+                oc_warn "发现残留的 systemd 单元 $stale_u，先清理"; svc_remove "$stale_u"
+            fi
+        done
     fi
-
     # 3. 端口：先判占用（ss 的 tcp 与可选 udp），避免下载完才发现不可用
     port="$(ocp_ssrust_ask_port)" || return 1
-
-    # 4. 依赖：.tar.xz 需要 xz，base 里没有，先补
+    # 4. 依赖：.tar.xz 需要 xz，base 里没有，先补；架构先判（ss 与 shadow-tls 支持面不同）
     os_dep_install base || oc_die "基础依赖安装失败，无法继续"
-    ocp_ssrust_ensure_xz || oc_die "缺少 xz，无法解开 .tar.xz；请手动安装 xz 后重试"
-    # 架构先判（ss 与 shadow-tls 的支持面不同，早判早报错）
+    dl_ensure_xz || oc_die "缺少 xz，无法解开 .tar.xz；请手动安装 xz 后重试"
     ocp_ssrust_arch >/dev/null || return 1
-
-    # 4. 二进制：GitHub 版本取不到就用已知版本兜底并提示；下载失败但本机已有
-    #    可执行的 ssserver 才允许沿用（避免悄悄用上不支持的旧版本）
+    # 4. 二进制：GitHub 版本取不到就用已知版本兜底；下载失败但本机已有可执行的 ssserver 才沿用
     bin="$(ocp_ssrust_bin)"
     ver="${OC_SSRUST_VER:-}"
-    if [[ -z "$ver" ]]; then
-        ver="$(dl_latest_tag shadowsocks/shadowsocks-rust)"
-    fi
+    [[ -n "$ver" ]] || ver="$(dl_latest_tag shadowsocks/shadowsocks-rust)"
     ver="${ver#v}"   # dl_latest_tag 返回原始 tag（v1.25.0），拼 URL 由本函数补 v
     if [[ -z "$ver" ]]; then
-        ver="$OC_SSRUST_FALLBACK_VER"
-        oc_warn "取不到最新版本号（GitHub API 限流？），回退到已知版本 v${ver}"
+        ver="$OC_SSRUST_FALLBACK_VER"; oc_warn "取不到最新版本号（GitHub API 限流？），回退到已知版本 v${ver}"
     fi
     if ocp_ssrust_fetch_ss "$ver"; then
         oc_ok "ssserver 已安装：$bin（v${ver}）"
     elif [[ -x "$bin" ]]; then
-        oc_warn "下载失败，沿用本机已有的 ssserver（版本按状态库记录）"
-        ver="$(db_get ss_rust version "$ver")"
+        oc_warn "下载失败，沿用本机已有的 ssserver（版本按状态库记录）"; ver="$(db_get ss_rust version "$ver")"
     else
         oc_die "Shadowsocks-Rust 下载失败，且本机没有可用的 $bin"
     fi
-
-    # 5. 端口与凭据
+    # 5. 凭据：方法优先沿用旧值；密码形状与新方法不匹配时生成
     method="$(ocp_ssrust_pick_method)" || return 1
     password="$(db_get ss_rust password "")"
     if ! ocp_ssrust_pw_ok "$method" "$password" || ! oc_cred_ok ss_rust password "$password" "$method" 2>/dev/null; then
@@ -6404,8 +5975,7 @@ proto_ss_rust_install() {
     timeout="$(db_get ss_rust timeout "300")"
     mode="tcp_and_udp"
     oc_ok "加密方式：${method}；密码已就绪"
-
-    # 6. ShadowTLS（默认关）。重装时沿用上一次的选择，避免升级时把入口悄悄关掉
+    # 6. ShadowTLS（默认关）：重装沿用上一次的选择，避免升级时把入口悄悄关掉
     stls="no"
     if [[ "$(db_get ss_rust shadowtls "no")" == "yes" ]]; then
         if [[ "${OC_YES:-0}" == "1" ]] ||
@@ -6415,15 +5985,12 @@ proto_ss_rust_install() {
     elif oc_confirm "同时部署 ShadowTLS v3 伪装（额外 TCP 入口，客户端需支持）？" n; then
         stls="yes"
     fi
-
     if [[ "$stls" == "yes" ]]; then
         ocp_ssrust_stls_arch >/dev/null || return 1
         stls_port="$(ocp_ssrust_ask_stls_port "$port")" || return 1
         stls_sni="$(ocp_ssrust_ask_sni)" || return 1
         stls_pw="$(db_get ss_rust stls_password "")"
-        if ! oc_cred_ok ss_rust stls_password "$stls_pw" 2>/dev/null; then
-            stls_pw="$(os_random_token 16)"
-        fi
+        oc_cred_ok ss_rust stls_password "$stls_pw" 2>/dev/null || stls_pw="$(os_random_token 16)"
         [[ -n "$stls_pw" ]] || oc_die "生成 ShadowTLS 密码失败"
         oc_cred_ok ss_rust stls_password "$stls_pw" || oc_die "生成的 ShadowTLS 密码不合法，请重试"
         stbin="$(ocp_ssrust_stls_bin)"
@@ -6432,59 +5999,40 @@ proto_ss_rust_install() {
         else
             stver="${OC_SSRUST_STLS_VER:-}"
             [[ -z "$stver" ]] && stver="$(dl_latest_tag ihciah/shadow-tls)"
-            stver="${stver#v}"   # 同上：统一去掉 tag 的 v 前缀
+            stver="${stver#v}"
             if [[ -z "$stver" ]]; then
-                stver="$OC_SSRUST_STLS_FALLBACK_VER"
-                oc_warn "取不到 ShadowTLS 最新版本号，回退到已知版本 v${stver}"
+                stver="$OC_SSRUST_STLS_FALLBACK_VER"; oc_warn "取不到 ShadowTLS 最新版本号，回退到已知版本 v${stver}"
             fi
             ocp_ssrust_fetch_stls "$stver" ||
                 oc_die "ShadowTLS 下载失败；可先重装并选择不启用 ShadowTLS，或手动放到 $stbin"
             oc_ok "shadow-tls 已安装：$stbin（v${stver}）"
         fi
     fi
-
-    # 7. 写配置（600）。先记下旧配置端口，成功后撤旧端口规则
-    dir="$(ocp_ssrust_dir)"
-    cfg="$(ocp_ssrust_cfg)"
-    stcfg="$(ocp_ssrust_stls_cfg)"
+    # 7. 写配置（600）
+    dir="$(ocp_ssrust_dir)"; cfg="$(ocp_ssrust_cfg)"; stcfg="$(ocp_ssrust_stls_cfg)"
     mkdir -p "$dir" || oc_die "创建目录失败：$dir"
-    ocp_ssrust_write_config "$port" "$password" "$method" "$timeout" "$mode" ||
-        oc_die "写入 SS-Rust 配置失败"
+    ocp_ssrust_write_config "$port" "$password" "$method" "$timeout" "$mode" || oc_die "写入 SS-Rust 配置失败"
     oc_ok "配置已写入：$cfg"
     if [[ "$stls" == "yes" ]]; then
-        ocp_ssrust_write_stls_config "$stls_port" "$port" "$stls_sni" "$stls_pw" ||
-            oc_die "写入 ShadowTLS 配置失败"
+        ocp_ssrust_write_stls_config "$stls_port" "$port" "$stls_sni" "$stls_pw" || oc_die "写入 ShadowTLS 配置失败"
         oc_ok "配置已写入：$stcfg"
     fi
-
-    # 8. 服务：先后端 ssserver，再入口 shadow-tls（入口把流量转给 127.0.0.1:ss_port）。
-    #    重装时先 stop：svc_start 对已运行的服务是空操作，不停就会继续跑旧配置。
+    # 8. 服务：先后端 ssserver，再入口 shadow-tls（入口把流量转给 127.0.0.1:ss_port）
     svc_create "$unit" "$bin -c $cfg" "OneClick SS-Rust (Shadowsocks-Rust)"
-    if ! oc_service_cycle "$unit" start; then
-        oc_err "SS-Rust 启动失败，最近日志："
-        svc_logs "$unit" 30 >&2
-        oc_die "安装中止（配置保留在 $cfg，修正后可用 oneclick --regen ss_rust 重试）"
-    fi
-    oc_ok "服务已启动：$unit"
-
+    oc_install_start_unit "$unit" "SS-Rust" "安装中止（配置保留在 $cfg，修正后可用 oneclick --regen ss_rust 重试）"
     if [[ "$stls" == "yes" ]]; then
         svc_create "$stl_unit" "$stbin config --config $stcfg" "OneClick SS-Rust ShadowTLS" \
             "Environment=MONOIO_FORCE_LEGACY_DRIVER=1"
         if ! oc_service_cycle "$stl_unit" start; then
-            oc_err "ShadowTLS 启动失败，最近日志："
-            svc_logs "$stl_unit" 30 >&2
-            # 回滚入口单元，否则它会被 Restart=on-failure 反复拉起刷日志；
-            # SS 本体保留，直连链接仍然可用
-            svc_remove "$stl_unit"
-            oc_die "ShadowTLS 已回滚（SS-Rust 本体仍在运行）；可重装并在提问时选择不启用"
+            oc_err "ShadowTLS 启动失败，最近日志："; svc_logs "$stl_unit" 30 >&2
+            # 回滚入口单元，否则它会被 Restart=on-failure 反复拉起刷日志；SS 本体保留，直连仍可用
+            svc_remove "$stl_unit"; oc_die "ShadowTLS 已回滚（SS-Rust 本体仍在运行）；可重装并在提问时选择不启用"
         fi
         oc_ok "服务已启动：$stl_unit"
     elif [[ "$(svc_status "$stl_unit")" != "not-found" ]]; then
         # 重装时选择关掉 ShadowTLS：清掉旧单元，别让它继续占端口
-        svc_remove "$stl_unit"
-        oc_ok "已移除旧的 ShadowTLS 服务：$stl_unit"
+        svc_remove "$stl_unit"; oc_ok "已移除旧的 ShadowTLS 服务：$stl_unit"
     fi
-
     # 9. 状态库：一次批量写全，最后才 mark_installed
     kv=(port "$port" method "$method" password "$password" mode "$mode" timeout "$timeout" \
         version "$ver" shadowtls "$stls" created "$(os_now)")
@@ -6499,17 +6047,11 @@ proto_ss_rust_install() {
         db_del ss_rust stls_version
     fi
     db_mark_installed ss_rust
-    ip="$(net_primary_ip)"
-    [[ -n "$ip" ]] && db_setting ip "$ip"
-
+    oc_save_public_ip
     # 11. 收尾
     oc_hr
     oc_ok "SS-Rust 安装完成"
-    if [[ "$stls" == "yes" ]]; then
-        oc_kv "服务单元" "${unit}、${stl_unit}"
-    else
-        oc_kv "服务单元" "$unit"
-    fi
+    if [[ "$stls" == "yes" ]]; then oc_kv "服务单元" "${unit}、${stl_unit}"; else oc_kv "服务单元" "$unit"; fi
     oc_kv "配置文件" "$cfg"
     oc_kv "加密方式" "$method"
     oc_kv "密码" "$password"
@@ -6535,11 +6077,10 @@ proto_ss_rust_uninstall() {
         --done "SS-Rust 已卸载"
 }
 
-# 升级 SS-Rust 内核。ssserver 与 shadow-tls 各自独立升级：
-# ssserver 是本体，shadow-tls 只在启用伪装时存在。
-# ssserver 没有配置自检命令，靠重启存活验证；备份留到确认之后。
+# 升级 SS-Rust 内核（模板方法见 oc_upgrade_flow）。ssserver 与 shadow-tls 各自独立升级：
+# ssserver 是本体（走统一模板）；shadow-tls 只在启用伪装且二进制存在时升级，
+# 取不到 tag 只警告并跳过，不拖累本体升级结果。
 proto_ss_rust_upgrade() {
-    local bin stbin cfg stcfg unit stl_unit tar_arch tag digest tmp cur newver bak now
     local shadowtls
     oc_require_root
     [[ -n "${OC_ARCH:-}" ]] || os_detect
@@ -6547,372 +6088,223 @@ proto_ss_rust_upgrade() {
         oc_err "SS-Rust 未安装；请用 --install ss_rust"
         return 1
     fi
-    bin="$(ocp_ssrust_bin)"
-    stbin="$(ocp_ssrust_stls_bin)"
-    cfg="$(ocp_ssrust_cfg)"
-    stcfg="$(ocp_ssrust_stls_cfg)"
-    unit="$(ocp_ssrust_unit)"
-    local was_active=0
-    svc_is_active "$unit" && was_active=1
-    stl_unit="$(ocp_ssrust_stls_unit)"
-    local stl_was_active=0
     shadowtls="$(db_get ss_rust shadowtls "no")"
-    tar_arch="$(ocp_ssrust_arch)" || { oc_err "当前架构 ${OC_ARCH} 无 SS-Rust 构建"; return 1; }
 
-    # ---- 1. ssserver ----
-    cur="$(oc_bin_version "$bin" || true)"
-    tag="$(dl_latest_tag shadowsocks/shadowsocks-rust)"
-    [[ -n "$tag" ]] || { oc_err "取不到 shadowsocks-rust 最新版本号"; return 1; }
-    newver="${tag#v}"
-    if [[ -n "$cur" && "$cur" == "$newver" ]]; then
-        oc_ok "ssserver 已是最新：$cur"
-    else
-        oc_info "ssserver：${cur:-未知} → ${newver}"
-        local asset="shadowsocks-v${newver}.${tar_arch}.tar.xz"
-        tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-ss-up.XXXXXX")" || return 1
-        digest="$(dl_asset_digest shadowsocks/shadowsocks-rust "$tag" "$asset")"
-        if [[ -n "$digest" ]]; then
-            dl_verify_fetch "https://github.com/shadowsocks/shadowsocks-rust/releases/download/$tag/$asset" \
-                "$tmp/ss.tar.xz" none "$asset" "" "$digest" || { rm -rf "$tmp"; return 1; }
-        else
-            dl_verify_fetch "https://github.com/shadowsocks/shadowsocks-rust/releases/download/$tag/$asset" \
-                "$tmp/ss.tar.xz" plain "$asset" || { rm -rf "$tmp"; return 1; }
-        fi
-        ocp_ssrust_ensure_xz || { rm -rf "$tmp"; return 1; }
-        if ! dl_untar "$tmp/ss.tar.xz" "$tmp/x" || [[ ! -f "$tmp/x/ssserver" ]]; then
-            rm -rf "$tmp"; oc_err "压缩包内未找到 ssserver"; return 1
-        fi
-        bak="$(oc_upgrade_begin "$bin")" || { rm -rf "$tmp"; return 1; }
-        if ! oc_upgrade_install "$tmp/x/ssserver" "$bin"; then
-            rm -rf "$tmp"; oc_upgrade_rollback "$bak" "$bin"; return 1
-        fi
-        rm -rf "$tmp"
-        if ! oc_upgrade_service_restart "$unit" "$was_active"; then
-            oc_err "新版本 ssserver 启动失败，正在回滚："
-            svc_logs "$unit" 20 >&2
-            oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
-            oc_err "已回滚到 ${cur:-旧版本}"
-            return 1
-        fi
-        oc_upgrade_commit "$bak"
-        db_set ss_rust version "$newver"
-        now="$(oc_bin_version "$bin" || true)"
-        _oc_upgrade_report "ssserver" "$cur" "$now"
-    fi
+    # ---- 1. ssserver（本体）----
+    oc_upgrade_flow "ssserver" \
+        --key ss_rust --title "SS-Rust" --bin "$(ocp_ssrust_bin)" \
+        --repo shadowsocks/shadowsocks-rust \
+        --arch-fn ocp_ssrust_arch --arch-err "当前架构 ${OC_ARCH} 无 SS-Rust 构建" \
+        --asset-tpl 'shadowsocks-v{ver}.{arch}.tar.xz' \
+        --style plain --extract tarxz --member ssserver --tmp-prefix oneclick-ss-up \
+        --missing-err "压缩包内未找到 ssserver" \
+        --report ssserver --quiet-ok --db-field version || return 1
 
     # ---- 2. shadow-tls（仅启用时）----
-    if [[ "$shadowtls" == "yes" && -x "$stbin" ]]; then
-        svc_is_active "$stl_unit" && stl_was_active=1
-        local stcur sttag stnew stasset sttmp stbak stnow
-        stcur="$(oc_bin_version "$stbin" || true)"
-        sttag="$(dl_latest_tag ihciah/shadow-tls)"
-        if [[ -z "$sttag" ]]; then
-            oc_warn "取不到 shadow-tls 最新版本号，跳过其升级"
-        else
-            stnew="${sttag#v}"
-            if [[ -n "$stcur" && "$stcur" == "$stnew" ]]; then
-                oc_ok "shadow-tls 已是最新：$stcur"
-            else
-                oc_info "shadow-tls：${stcur:-未知} → ${stnew}"
-                local sarch; sarch="$(ocp_ssrust_stls_arch)" || return 1
-                stasset="shadow-tls-${sarch}"
-                sttmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-stls-up.XXXXXX")" || return 1
-                local stdigest; stdigest="$(dl_asset_digest ihciah/shadow-tls "$sttag" "$stasset")"
-                dl_verify_fetch "https://github.com/ihciah/shadow-tls/releases/download/$sttag/$stasset" \
-                    "$sttmp/shadow-tls" none "$stasset" "" "$stdigest" || { rm -rf "$sttmp"; return 1; }
-                stbak="$(oc_upgrade_begin "$stbin")" || { rm -rf "$sttmp"; return 1; }
-                if ! oc_upgrade_install "$sttmp/shadow-tls" "$stbin"; then
-                    rm -rf "$sttmp"; oc_upgrade_rollback "$stbak" "$stbin"; return 1
-                fi
-                rm -rf "$sttmp"
-                if ! oc_upgrade_service_restart "$stl_unit" "$stl_was_active"; then
-                    oc_err "新版本 shadow-tls 启动失败，正在回滚："
-                    svc_logs "$stl_unit" 20 >&2
-                    oc_upgrade_rollback "$stbak" "$stbin" && oc_upgrade_service_restart "$stl_unit" "$stl_was_active"
-                    oc_err "已回滚到 ${stcur:-旧版本}"
-                    return 1
-                fi
-                oc_upgrade_commit "$stbak"
-                stnow="$(oc_bin_version "$stbin" || true)"
-                _oc_upgrade_report "shadow-tls" "$stcur" "$stnow"
-            fi
-        fi
+    if [[ "$shadowtls" == "yes" && -x "$(ocp_ssrust_stls_bin)" ]]; then
+        ocp_ssrust_upgrade_stls || return 1
     fi
-
     oc_ok "SS-Rust 内核升级流程完成"
 }
 
-proto_ss_rust_status() {
-    proto_status_std ss_rust
+# shadow-tls 单二进制升级：取不到 tag 时警告跳过（返回 0）；下载/重启失败回滚并返回 1
+ocp_ssrust_upgrade_stls() {
+    local bin stcur tag newver asset sarch tmp digest bak now unit was_active=0
+    bin="$(ocp_ssrust_stls_bin)"
+    unit="$(ocp_ssrust_stls_unit)"
+    svc_is_active "$unit" && was_active=1
+    stcur="$(oc_bin_version "$bin" || true)"
+    tag="$(dl_latest_tag ihciah/shadow-tls)"
+    if [[ -z "$tag" ]]; then
+        oc_warn "取不到 shadow-tls 最新版本号，跳过其升级"
+        return 0
+    fi
+    newver="${tag#v}"
+    if [[ -n "$stcur" && "$stcur" == "$newver" ]]; then
+        oc_ok "shadow-tls 已是最新：$stcur"
+        return 0
+    fi
+    oc_info "shadow-tls：${stcur:-未知} → ${newver}"
+    sarch="$(ocp_ssrust_stls_arch)" || return 1
+    asset="shadow-tls-${sarch}"
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-stls-up.XXXXXX")" || return 1
+    digest="$(dl_asset_digest ihciah/shadow-tls "$tag" "$asset")"
+    if ! oc_dl_fetch_extract "$tmp/shadow-tls" \
+            "https://github.com/ihciah/shadow-tls/releases/download/$tag/$asset" \
+            "$asset" none "" "$digest" raw "" oneclick-stls; then
+        rm -rf "$tmp"; return 1
+    fi
+    bak="$(oc_upgrade_begin "$bin")" || { rm -rf "$tmp"; return 1; }
+    if ! oc_upgrade_install "$tmp/shadow-tls" "$bin"; then
+        rm -rf "$tmp"; oc_upgrade_rollback "$bak" "$bin"; return 1
+    fi
+    rm -rf "$tmp"
+    if ! oc_upgrade_service_restart "$unit" "$was_active"; then
+        oc_err "新版本 shadow-tls 启动失败，正在回滚："
+        svc_logs "$unit" 20 >&2
+        oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
+        oc_err "已回滚到 ${stcur:-旧版本}"
+        return 1
+    fi
+    oc_upgrade_commit "$bak"
+    now="$(oc_bin_version "$bin" || true)"
+    _oc_upgrade_report "shadow-tls" "$stcur" "$now"
+    return 0
+}
+
+proto_ss_rust_status() { proto_status_std ss_rust; }
+
+# 渲染公共装载（OC-11 二期）：已装/凭据校验 + 节点字段载入 N_* 全局
+# 用法：ocp_ssrust_load host|ip
+ocp_ssrust_load() {
+    if ! db_has ss_rust; then oc_err "SS-Rust 未安装"; return 1; fi
+    ocp_ssrust_creds_ok || return 1
+    N_PORT="$(db_get ss_rust port "")"; N_METHOD="$(db_get ss_rust method "$OC_SSRUST_METHOD")"
+    N_PW="$(db_get ss_rust password "")"
+    [[ -n "$N_PORT" && -n "$N_PW" ]] || { oc_err "状态库缺少 port/password，请重新安装"; return 1; }
+    if [[ "${1:-ip}" == "host" ]]; then
+        N_HOST="$(oc_server_host)" || { oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"; return 1; }
+    else
+        N_HOST="$(oc_server_ip)"
+        [[ -n "$N_HOST" ]] || { oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"; return 1; }
+    fi
+    N_NAME="$(ocp_ssrust_name)"
+    N_STLS="$(db_get ss_rust shadowtls "no")"
+    N_STLS_PORT="$(db_get ss_rust stls_port "")"
+    N_STLS_PW="$(db_get ss_rust stls_password "")"; N_STLS_SNI="$(db_get ss_rust stls_sni "")"
+    N_STLS_OK=0
+    if [[ "$N_STLS" == "yes" && -n "$N_STLS_PORT" && -n "$N_STLS_PW" && -n "$N_STLS_SNI" ]]; then N_STLS_OK=1; fi
 }
 
 proto_ss_rust_link() {
-    local port method password host name userinfo stls stls_port stls_pw stls_sni
-    if ! db_has ss_rust; then
-        oc_err "SS-Rust 未安装"
-        return 1
+    ocp_ssrust_load host || return 1
+    local userinfo; userinfo="$(ocp_ssrust_userinfo "$N_METHOD" "$N_PW")"
+    if [[ "$N_STLS_OK" == "1" ]]; then
+        # SIP002 的 plugin 参数：分号原样写，客户端自己解析 shadow-tls 参数
+        printf 'ss://%s@%s:%s?plugin=shadow-tls;host=%s;password=%s#%s\n' \
+            "$userinfo" "$N_HOST" "$N_STLS_PORT" "$N_STLS_SNI" "$N_STLS_PW" "$N_NAME"
+        # 公网 SS 端口本身也开着（UDP 中继要靠它），再给一条直连兜底
+        printf 'ss://%s@%s:%s#%s-direct\n' "$userinfo" "$N_HOST" "$N_PORT" "${N_NAME// /-}"
+        return 0
     fi
-    ocp_ssrust_creds_ok || return 1
-    port="$(db_get ss_rust port "")"
-    method="$(db_get ss_rust method "$OC_SSRUST_METHOD")"
-    password="$(db_get ss_rust password "")"
-    [[ -n "$port" && -n "$password" ]] || {
-        oc_err "状态库缺少 port/password，请重新安装"
-        return 1
-    }
-    host="$(ocp_ssrust_host)" || {
-        oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"
-        return 1
-    }
-    name="$(ocp_ssrust_name)"
-    userinfo="$(ocp_ssrust_userinfo "$method" "$password")"
-    stls="$(db_get ss_rust shadowtls "no")"
-    if [[ "$stls" == "yes" ]]; then
-        stls_port="$(db_get ss_rust stls_port "")"
-        stls_pw="$(db_get ss_rust stls_password "")"
-        stls_sni="$(db_get ss_rust stls_sni "")"
-        if [[ -n "$stls_port" && -n "$stls_pw" && -n "$stls_sni" ]]; then
-            # SIP002 的 plugin 参数：分号原样写，客户端自己解析 shadow-tls 参数
-            printf 'ss://%s@%s:%s?plugin=shadow-tls;host=%s;password=%s#%s\n' \
-                "$userinfo" "$host" "$stls_port" "$stls_sni" "$stls_pw" "$name"
-            # 公网 SS 端口本身也开着（UDP 中继要靠它），再给一条直连兜底
-            printf 'ss://%s@%s:%s#%s-direct\n' \
-                "$userinfo" "$host" "$port" "${name// /-}"
-            return 0
-        fi
-    fi
-    printf 'ss://%s@%s:%s#%s\n' "$userinfo" "$host" "$port" "${name// /-}"
+    printf 'ss://%s@%s:%s#%s\n' "$userinfo" "$N_HOST" "$N_PORT" "${N_NAME// /-}"
 }
 
 proto_ss_rust_regen() {
     local unit stl_unit bin stbin dir cfg stcfg
-    local port method password timeout mode shadowtls
-    local stls_port stls_pw stls_sni
+    local port method password timeout mode shadowtls stls_port stls_pw stls_sni
     oc_require_root
-    if ! db_has ss_rust; then
-        oc_err "SS-Rust 未安装，无法重生成配置"
-        return 1
-    fi
-
-    port="$(db_get ss_rust port "")"
-    method="$(db_get ss_rust method "$OC_SSRUST_METHOD")"
-    password="$(db_get ss_rust password "")"
-    timeout="$(db_get ss_rust timeout "300")"
-    mode="$(db_get ss_rust mode "tcp_and_udp")"
-    shadowtls="$(db_get ss_rust shadowtls "no")"
-    stls_port="$(db_get ss_rust stls_port "")"
-    stls_pw="$(db_get ss_rust stls_password "")"
+    if ! db_has ss_rust; then oc_err "SS-Rust 未安装，无法重生成配置"; return 1; fi
+    port="$(db_get ss_rust port "")"; method="$(db_get ss_rust method "$OC_SSRUST_METHOD")"
+    password="$(db_get ss_rust password "")"; timeout="$(db_get ss_rust timeout "300")"
+    mode="$(db_get ss_rust mode "tcp_and_udp")"; shadowtls="$(db_get ss_rust shadowtls "no")"
+    stls_port="$(db_get ss_rust stls_port "")"; stls_pw="$(db_get ss_rust stls_password "")"
     stls_sni="$(db_get ss_rust stls_sni "")"
-
-    ocp_ssrust_port_ok "$port" || {
-        oc_err "状态库里的端口不合法：${port:-空}（请重新安装）"
-        return 1
-    }
-    [[ -n "$password" ]] || {
-        oc_err "状态库里的密码为空，请重新安装或先换凭据"
-        return 1
-    }
-
+    ocp_ssrust_port_ok "$port" || { oc_err "状态库里的端口不合法：${port:-空}（请重新安装）"; return 1; }
+    [[ -n "$password" ]] || { oc_err "状态库里的密码为空，请重新安装或先换凭据"; return 1; }
     # 菜单「换凭据」对 SS-Rust 写的是 os_random_token 20 的普通串，而 SS2022 要求
     # base64 且解码后 16/32 字节。这里检测到不兼容就自动生成新密钥并写回状态库，
     # 否则 ssserver 会直接起不来（菜单那边只提示"请检查日志"）。
     if ! ocp_ssrust_pw_ok "$method" "$password"; then
         password="$(ocp_ssrust_pw_gen "$method")"
         if ! ocp_ssrust_pw_ok "$method" "$password"; then
-            oc_err "method=${method} 的密码生成失败（openssl 不可用？）"
-            return 1
+            oc_err "method=${method} 的密码生成失败（openssl 不可用？）"; return 1
         fi
         db_set ss_rust password "$password"
         oc_warn "原密码与 method=${method} 不兼容，已自动生成新密码：${password}（请同步更新客户端）"
     fi
     # AEAD/stream 的现用密码也要过安全字符集（OC-05）：含逗号/引号/空白会吐出坏节点
     oc_cred_ok ss_rust password "$password" "$method" || {
-        oc_err "状态库里的密码不合法，请用「换凭据」重设"
-        return 1
+        oc_err "状态库里的密码不合法，请用「换凭据」重设"; return 1
     }
-
     bin="$(ocp_ssrust_bin)"
-    [[ -x "$bin" ]] || {
-        oc_err "缺少 $bin，请重新安装"
-        return 1
-    }
-
-    dir="$(ocp_ssrust_dir)"
-    cfg="$(ocp_ssrust_cfg)"
-    stcfg="$(ocp_ssrust_stls_cfg)"
-    mkdir -p "$dir" || {
-        oc_err "创建目录失败：$dir"
-        return 1
-    }
+    [[ -x "$bin" ]] || { oc_err "缺少 $bin，请重新安装"; return 1; }
+    dir="$(ocp_ssrust_dir)"; cfg="$(ocp_ssrust_cfg)"; stcfg="$(ocp_ssrust_stls_cfg)"
+    mkdir -p "$dir" || { oc_err "创建目录失败：$dir"; return 1; }
     ocp_ssrust_write_config "$port" "$password" "$method" "$timeout" "$mode" || {
-        oc_err "写入 SS-Rust 配置失败"
-        return 1
+        oc_err "写入 SS-Rust 配置失败"; return 1
     }
-
-    unit="$(ocp_ssrust_unit)"
-    stl_unit="$(ocp_ssrust_stls_unit)"
-
+    unit="$(ocp_ssrust_unit)"; stl_unit="$(ocp_ssrust_stls_unit)"
     if [[ "$shadowtls" == "yes" ]]; then
         stbin="$(ocp_ssrust_stls_bin)"
-        [[ -x "$stbin" ]] || {
-            oc_err "ShadowTLS 已启用但缺少 $stbin，请重新安装"
-            return 1
-        }
-        ocp_ssrust_port_ok "$stls_port" || {
-            oc_err "状态库里的 ShadowTLS 端口不合法：${stls_port:-空}"
-            return 1
-        }
-        [[ -n "$stls_pw" && -n "$stls_sni" ]] || {
-            oc_err "状态库缺少 ShadowTLS 密码/SNI，请重新安装"
-            return 1
-        }
-        oc_cred_ok ss_rust stls_password "$stls_pw" || {
-            oc_err "状态库里的 ShadowTLS 密码不合法，请重新安装"
-            return 1
-        }
+        [[ -x "$stbin" ]] || { oc_err "ShadowTLS 已启用但缺少 $stbin，请重新安装"; return 1; }
+        ocp_ssrust_port_ok "$stls_port" || { oc_err "状态库里的 ShadowTLS 端口不合法：${stls_port:-空}"; return 1; }
+        [[ -n "$stls_pw" && -n "$stls_sni" ]] || { oc_err "状态库缺少 ShadowTLS 密码/SNI，请重新安装"; return 1; }
+        oc_cred_ok ss_rust stls_password "$stls_pw" || { oc_err "状态库里的 ShadowTLS 密码不合法，请重新安装"; return 1; }
         ocp_ssrust_write_stls_config "$stls_port" "$port" "$stls_sni" "$stls_pw" || {
-            oc_err "写入 ShadowTLS 配置失败"
-            return 1
+            oc_err "写入 ShadowTLS 配置失败"; return 1
         }
     fi
-
-    # 单元文件可能被删（恢复备份/手工清理）：regen 顺手重建，
-    # 这样菜单里的"改端口/换凭据"在任何情况下都能生效。
+    # 单元文件可能被删（恢复备份/手工清理）：regen 顺手重建，改端口/换凭据才能生效
     svc_create "$unit" "$bin -c $cfg" "OneClick SS-Rust (Shadowsocks-Rust)"
     if ! oc_service_cycle "$unit" restart; then
-        oc_err "重启后 SS-Rust 未运行，最近日志："
-        svc_logs "$unit" 30 >&2
-        return 1
+        oc_err "重启后 SS-Rust 未运行，最近日志："; svc_logs "$unit" 30 >&2; return 1
     fi
-
     if [[ "$shadowtls" == "yes" ]]; then
         svc_create "$stl_unit" "$stbin config --config $stcfg" "OneClick SS-Rust ShadowTLS" \
             "Environment=MONOIO_FORCE_LEGACY_DRIVER=1"
         if ! oc_service_cycle "$stl_unit" restart; then
-            oc_err "重启后 ShadowTLS 未运行，最近日志："
-            svc_logs "$stl_unit" 30 >&2
-            return 1
+            oc_err "重启后 ShadowTLS 未运行，最近日志："; svc_logs "$stl_unit" 30 >&2; return 1
         fi
     elif [[ "$(svc_status "$stl_unit")" != "not-found" ]]; then
         # 状态库里已关掉 ShadowTLS，但旧单元还在：清掉，别让它继续占端口
-        svc_remove "$stl_unit"
-        oc_ok "已移除旧的 ShadowTLS 服务：$stl_unit"
+        svc_remove "$stl_unit"; oc_ok "已移除旧的 ShadowTLS 服务：$stl_unit"
     fi
-
     oc_ok "配置已重生成并重启：$cfg"
     proto_ss_rust_status | head -n1
     return 0
 }
 
 proto_ss_rust_clash() {
-    local port method password host name shadowtls stls_port stls_pw stls_sni
-    if ! db_has ss_rust; then
-        oc_err "SS-Rust 未安装"
-        return 1
+    ocp_ssrust_load ip || return 1
+    if [[ "$N_STLS_OK" == "1" ]]; then
+        printf '  - name: "%s"\n' "$N_NAME"
+        printf '    type: ss\n'
+        printf '    server: "%s"\n' "$N_HOST"
+        printf '    port: %s\n' "$N_STLS_PORT"
+        printf '    cipher: %s\n' "$N_METHOD"
+        printf '    password: "%s"\n' "$N_PW"
+        printf '    udp: true\n'
+        printf '    plugin: shadow-tls\n'
+        printf '    plugin-opts:\n'
+        printf '      host: %s\n' "$N_STLS_SNI"
+        printf '      password: "%s"\n' "$N_STLS_PW"
+        printf '      version: 3\n'
+        return 0
     fi
-    ocp_ssrust_creds_ok || return 1
-    port="$(db_get ss_rust port "")"
-    method="$(db_get ss_rust method "$OC_SSRUST_METHOD")"
-    password="$(db_get ss_rust password "")"
-    host="$(ocp_ssrust_ip)"
-    [[ -n "$host" ]] || {
-        oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"
-        return 1
-    }
-    name="$(ocp_ssrust_name)"
-    shadowtls="$(db_get ss_rust shadowtls "no")"
-    if [[ "$shadowtls" == "yes" ]]; then
-        stls_port="$(db_get ss_rust stls_port "")"
-        stls_pw="$(db_get ss_rust stls_password "")"
-        stls_sni="$(db_get ss_rust stls_sni "")"
-        if [[ -n "$stls_port" && -n "$stls_pw" && -n "$stls_sni" ]]; then
-            printf '  - name: "%s"\n' "$name"
-            printf '    type: ss\n'
-            printf '    server: "%s"\n' "$host"
-            printf '    port: %s\n' "$stls_port"
-            printf '    cipher: %s\n' "$method"
-            printf '    password: "%s"\n' "$password"
-            printf '    udp: true\n'
-            printf '    plugin: shadow-tls\n'
-            printf '    plugin-opts:\n'
-            printf '      host: %s\n' "$stls_sni"
-            printf '      password: "%s"\n' "$stls_pw"
-            printf '      version: 3\n'
-            return 0
-        fi
-    fi
-    printf '  - name: "%s"\n' "$name"
+    printf '  - name: "%s"\n' "$N_NAME"
     printf '    type: ss\n'
-    printf '    server: "%s"\n' "$host"
-    printf '    port: %s\n' "$port"
-    printf '    cipher: %s\n' "$method"
-    printf '    password: "%s"\n' "$password"
+    printf '    server: "%s"\n' "$N_HOST"
+    printf '    port: %s\n' "$N_PORT"
+    printf '    cipher: %s\n' "$N_METHOD"
+    printf '    password: "%s"\n' "$N_PW"
     printf '    udp: true\n'
 }
 
 proto_ss_rust_surge() {
-    local port method password host name shadowtls stls_port stls_pw stls_sni
-    if ! db_has ss_rust; then
-        oc_err "SS-Rust 未安装"
-        return 1
-    fi
-    ocp_ssrust_creds_ok || return 1
-    port="$(db_get ss_rust port "")"
-    method="$(db_get ss_rust method "$OC_SSRUST_METHOD")"
-    password="$(db_get ss_rust password "")"
-    host="$(ocp_ssrust_ip)"
-    [[ -n "$host" ]] || {
-        oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"
-        return 1
-    }
-    name="$(ocp_ssrust_name)"
-    shadowtls="$(db_get ss_rust shadowtls "no")"
-    if [[ "$shadowtls" == "yes" ]]; then
-        stls_port="$(db_get ss_rust stls_port "")"
-        stls_pw="$(db_get ss_rust stls_password "")"
-        stls_sni="$(db_get ss_rust stls_sni "")"
-        if [[ -n "$stls_port" && -n "$stls_pw" && -n "$stls_sni" ]]; then
-            # Surge 侧顺序沿用上游 ss-rust.sh：入口端口 + shadow-tls-* 参数 + udp-port 指回 SS
-            printf '%s = ss, %s, %s, encrypt-method=%s, password=%s, tfo=false, udp-relay=true, ecn=true, shadow-tls-password=%s, shadow-tls-sni=%s, shadow-tls-version=3, udp-port=%s\n' \
-                "$name" "$host" "$stls_port" "$method" "$password" \
-                "$stls_pw" "$stls_sni" "$port"
-            return 0
-        fi
+    ocp_ssrust_load ip || return 1
+    if [[ "$N_STLS_OK" == "1" ]]; then
+        # Surge 侧顺序沿用上游 ss-rust.sh：入口端口 + shadow-tls-* 参数 + udp-port 指回 SS
+        printf '%s = ss, %s, %s, encrypt-method=%s, password=%s, tfo=false, udp-relay=true, ecn=true, shadow-tls-password=%s, shadow-tls-sni=%s, shadow-tls-version=3, udp-port=%s\n' \
+            "$N_NAME" "$N_HOST" "$N_STLS_PORT" "$N_METHOD" "$N_PW" "$N_STLS_PW" "$N_STLS_SNI" "$N_PORT"
+        return 0
     fi
     printf '%s = ss, %s, %s, encrypt-method=%s, password=%s, tfo=false, udp-relay=true, ecn=true\n' \
-        "$name" "$host" "$port" "$method" "$password"
+        "$N_NAME" "$N_HOST" "$N_PORT" "$N_METHOD" "$N_PW"
 }
 
 proto_ss_rust_singbox() {
-    local port method password host name shadowtls
-    if ! db_has ss_rust; then
-        oc_err "SS-Rust 未安装"
-        return 1
-    fi
-    ocp_ssrust_creds_ok || return 1
-    port="$(db_get ss_rust port "")"
-    method="$(db_get ss_rust method "$OC_SSRUST_METHOD")"
-    password="$(db_get ss_rust password "")"
-    host="$(ocp_ssrust_ip)"
-    [[ -n "$host" ]] || {
-        oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"
-        return 1
-    }
-    name="$(ocp_ssrust_name)"
-    shadowtls="$(db_get ss_rust shadowtls "no")"
-    if [[ "$shadowtls" == "yes" ]]; then
+    ocp_ssrust_load ip || return 1
+    if [[ "$N_STLS" == "yes" ]]; then
         # sing-box 的 ShadowTLS 要 shadowtls + shadowsocks 两段 outbound（detour 串联），
         # 单个片段表达不了。这里给出直连 SS 出站（SS 端口本身 tcp+udp 都开放），
         # 并把需要手写的两段提示到 stderr——不影响片段本身是合法 JSON。
         oc_warn "sing-box 的 ShadowTLS 需 shadowtls + shadowsocks 两段 outbound（detour 串联），单片段无法表达；本片段为直连 SS 出站，要伪装请用 Clash/Surge 或手写两段"
     fi
     # 密码走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
-    OC_JQ_PASSWORD="$password" jq -c -n \
-        --argjson port "$port" \
-        --arg server "$host" \
-        --arg method "$method" \
-        --arg tag "$name" \
-        '{
+    OC_JQ_PASSWORD="$N_PW" jq -c -n \
+        --argjson port "$N_PORT" --arg server "$N_HOST" --arg method "$N_METHOD" --arg tag "$N_NAME" '
+        {
             type: "shadowsocks",
             tag: $tag,
             server: $server,
@@ -6924,36 +6316,17 @@ proto_ss_rust_singbox() {
 
 # Loon 片段：SS 行是 `名称=shadowsocks,主机,端口,加密方式,"密码"`；开 ShadowTLS 时
 # 连 ShadowTLS 入口端口，UDP 用 udp-port 指回 SS 自己的端口（Sub-Store 的 loon producer 同款写法）。
+# Loon 片段：SS 行是 `名称=shadowsocks,主机,端口,加密方式,"密码"`；开 ShadowTLS 时
+# 连 ShadowTLS 入口端口，UDP 用 udp-port 指回 SS 自己的端口（Sub-Store 的 loon producer 同款写法）。
 proto_ss_rust_loon() {
-    local port method password host name shadowtls stls_port stls_pw stls_sni
-    if ! db_has ss_rust; then
-        oc_err "SS-Rust 未安装"
-        return 1
-    fi
-    ocp_ssrust_creds_ok || return 1
-    port="$(db_get ss_rust port "")"
-    method="$(db_get ss_rust method "$OC_SSRUST_METHOD")"
-    password="$(db_get ss_rust password "")"
-    host="$(ocp_ssrust_ip)"
-    [[ -n "$host" ]] || {
-        oc_err "取不到公网 IP，请检查网络或手动设置 settings.ip"
-        return 1
-    }
-    [[ -n "$port" && -n "$password" ]] || return 1
-    name="$(oc_loon_name ss_rust)"
-    shadowtls="$(db_get ss_rust shadowtls "no")"
-    if [[ "$shadowtls" == "yes" ]]; then
-        stls_port="$(db_get ss_rust stls_port "")"
-        stls_pw="$(db_get ss_rust stls_password "")"
-        stls_sni="$(db_get ss_rust stls_sni "")"
-        if [[ -n "$stls_port" && -n "$stls_pw" && -n "$stls_sni" ]]; then
-            printf '%s = Shadowsocks,%s,%s,%s,"%s",shadow-tls-password=\"%s\",shadow-tls-sni=%s,shadow-tls-version=3,udp-port=%s,udp=true\n' \
-                "$name" "$host" "$stls_port" "$method" "$password" "$stls_pw" "$stls_sni" "$port"
-            return 0
-        fi
+    ocp_ssrust_load ip || return 1
+    if [[ "$N_STLS_OK" == "1" ]]; then
+        printf '%s = Shadowsocks,%s,%s,%s,"%s",shadow-tls-password=\"%s\",shadow-tls-sni=%s,shadow-tls-version=3,udp-port=%s,udp=true\n' \
+            "$(oc_loon_name ss_rust)" "$N_HOST" "$N_STLS_PORT" "$N_METHOD" "$N_PW" "$N_STLS_PW" "$N_STLS_SNI" "$N_PORT"
+        return 0
     fi
     printf '%s = Shadowsocks,%s,%s,%s,"%s",udp=true\n' \
-        "$name" "$host" "$port" "$method" "$password"
+        "$(oc_loon_name ss_rust)" "$N_HOST" "$N_PORT" "$N_METHOD" "$N_PW"
 }
 
 # ===== src/proto/anytls.sh =====
@@ -6980,32 +6353,16 @@ declare -gA OC_SINGBOX_SHA256=(
 
 # ---------- 内部辅助 ----------
 
-ocp_anytls_dir() {
-    oc_proto_dir anytls
-}
+ocp_anytls_dir() { oc_proto_dir anytls; }
 
-ocp_anytls_cfg() {
-    printf '%s/config.json' "$(oc_proto_dir anytls)"
-}
+ocp_anytls_cfg() { printf '%s/config.json' "$(oc_proto_dir anytls)"; }
 
-ocp_anytls_bin() {
-    printf '%s/sing-box' "${OC_BIN_DIR}"
-}
+ocp_anytls_bin() { printf '%s/sing-box' "${OC_BIN_DIR}"; }
 
-ocp_anytls_default_port() {
-    local port
-    port="$(db_get anytls port "")"
-    printf '%s' "${port:-$(net_port_random)}"
-}
-
-ocp_anytls_name() {
-    printf '%s' "${OC_PROTO_TITLE[anytls]:-AnyTLS}"
-}
+ocp_anytls_name() { printf '%s' "${OC_PROTO_TITLE[anytls]:-AnyTLS}"; }
 
 # 端口校验统一委托 lib/net.sh 的 _net_port_num（唯一权威实现，含去前导零）
-ocp_anytls_port_ok() {
-    _net_port_num "${1:-}" >/dev/null
-}
+ocp_anytls_port_ok() { _net_port_num "${1:-}" >/dev/null; }
 
 # sing-box 资产架构别名：amd64/arm64/armv7（无 i386）
 ocp_anytls_arch() {
@@ -7028,36 +6385,14 @@ ocp_anytls_sb_version() {
 
 # 下载钉死版本的 sing-box 官方 tar.gz 并装到 OC_BIN_DIR
 ocp_anytls_fetch_singbox() {
-    local ver="${OC_SINGBOX_VER}" arch asset tmpdir bin
+    local ver="${OC_SINGBOX_VER}" arch asset
     arch="$(ocp_anytls_arch)" || return 1
     asset="sing-box-${ver}-linux-${arch}.tar.gz"
-    tmpdir="$(mktemp -d)" || return 1
-    # 校验顺序：GitHub release API 的 digest（任意版本都能取，先取一次传进去复用，
-    # 避免 dl_verify_fetch 内部再打一次 API）
-    #   → 代码内静态表（API 不可用时的离线兜底）
-    #   → 结构校验（魔数，仅挡镜像错误页）
-    local known_sha
-    known_sha="$(dl_asset_digest SagerNet/sing-box "v${ver}" "$asset")"
-    if ! dl_verify_fetch "https://github.com/SagerNet/sing-box/releases/download/v${ver}/${asset}" \
-            "$tmpdir/sing-box.tar.gz" none "$asset" "${OC_SINGBOX_SHA256[$asset]:-}" "$known_sha"; then
-        rm -rf -- "$tmpdir"
-        return 1
-    fi
-    if ! dl_untar "$tmpdir/sing-box.tar.gz" "$tmpdir/x"; then
-        rm -rf -- "$tmpdir"
-        return 1
-    fi
-    bin="$tmpdir/x/sing-box-${ver}-linux-${arch}/sing-box"
-    if [[ ! -f "$bin" ]]; then
-        bin="$(find "$tmpdir/x" -type f -name sing-box 2>/dev/null | head -1)"
-    fi
-    if [[ -z "$bin" || ! -f "$bin" ]]; then
-        rm -rf -- "$tmpdir"
-        return 1
-    fi
-    cp -f -- "$bin" "$(ocp_anytls_bin)" || { rm -rf -- "$tmpdir"; return 1; }
-    chmod 755 "$(ocp_anytls_bin)"
-    rm -rf -- "$tmpdir"
+    oc_dl_fetch_extract "$(ocp_anytls_bin)" \
+        "https://github.com/SagerNet/sing-box/releases/download/v${ver}/${asset}" \
+        "$asset" none "${OC_SINGBOX_SHA256[$asset]:-}" \
+        "$(dl_asset_digest SagerNet/sing-box "v${ver}" "$asset")" \
+        tar sing-box oneclick-sb-dl "压缩包内未找到 sing-box 可执行文件"
 }
 
 # 写 sing-box 配置（/etc/oneclick/anytls/config.json，600）；内容无变化时不重写
@@ -7097,14 +6432,7 @@ ocp_anytls_write_config() {
         rm -f -- "$tmp"
         return 1
     fi
-    chmod 600 "$tmp" 2>/dev/null || true
-    if [[ -f "$cfg" ]] && cmp -s "$tmp" "$cfg"; then
-        rm -f -- "$tmp"
-        chmod 600 "$cfg" 2>/dev/null || true
-        return 0
-    fi
-    mv -f -- "$tmp" "$cfg" || { rm -f -- "$tmp"; return 1; }
-    chmod 600 "$cfg" 2>/dev/null || true
+    oc_commit_secret "$tmp" "$cfg" --keep-same || return 1
 }
 
 ocp_anytls_write_unit() {
@@ -7123,47 +6451,8 @@ ocp_anytls_check_config() {
     fi
 }
 
-# 对外 IP：优先 db 里缓存的 settings.ip，避免每次外联探测。
-# 探测失败返回空串，由调用方报错——绝不能兜底成 0.0.0.0 静默产出坏节点。
-ocp_anytls_ip() {
-    local ip
-    # 双栈输出时由外层设置 OC_IP_OVERRIDE 指定本次渲染用的地址
-    if [[ -n "${OC_IP_OVERRIDE:-}" ]]; then
-        printf '%s' "$OC_IP_OVERRIDE"
-        return 0
-    fi
-    # share 层已解析过地址列表且结果为空：这里不再各自重新探测（OC-07）
-    [[ "${OC_IPS_RESOLVED:-0}" == "1" ]] && return 0
-    ip="$(db_setting ip)"
-    if [[ -z "$ip" ]]; then
-        ip="$(net_primary_ip)"
-    fi
-    printf '%s' "$ip"
-}
-
-# 主机名片段：取不到 IP 返回 1（调用方据此报错，不产出坏节点）；
-# IPv6 必须加方括号才能拼进 URI/Surge/Loon 行。
-ocp_anytls_host() {
-    local ip
-    ip="$(ocp_anytls_ip)"
-    [[ -z "$ip" ]] && return 1
-    [[ "$ip" == *:* ]] && ip="[${ip}]"
-    printf '%s' "$ip"
-}
-
-# 自签证书才跳过校验；acme/existing 为真实证书
-ocp_anytls_insecure() {
-    if [[ "$(db_get anytls tls_mode self)" == "self" ]]; then
-        printf '1'
-    else
-        printf '0'
-    fi
-}
-
 # 渲染/重生成前统一校验凭据字符集（OC-05）：坏密码拒绝渲染而不是吐坏节点
-ocp_anytls_creds_ok() {
-    oc_cred_ok anytls password "$(db_get anytls password "")"
-}
+ocp_anytls_creds_ok() { oc_cred_ok anytls password "$(db_get anytls password "")"; }
 
 # ---------- SPEC §10 契约函数 ----------
 
@@ -7176,112 +6465,50 @@ proto_anytls_meta() {
 }
 
 proto_anytls_install() {
-    local unit port mode sni_hint crt_file key_file sni pw have arch
-
+    local unit port crt_file key_file sni pw mode have arch
     oc_require_root
     [[ -n "${OC_ARCH:-}" ]] || os_detect
-
     # 1. 判重：以 installed 登记为准，只有残留配置视为上次未完成
-    if db_has anytls; then
-        if ! db_is_installed anytls; then
-            oc_warn "检测到上次未完成的 AnyTLS 安装（配置残留），本次将覆盖"
-        elif [[ "${OC_YES:-0}" == "1" ]]; then
-            oc_die "AnyTLS 已安装；非交互模式不覆盖，请先卸载后重装"
-        elif ! oc_confirm "AnyTLS 已安装，是否重新安装（覆盖配置）？" n; then
-            oc_info "已取消"
-            return 0
-        fi
-    fi
-
+    oc_install_guard anytls AnyTLS || return 0
     # 2. 端口（TCP，先判占用再下载）：统一走 oc_port_negotiate（OC-11）
-    if ! port="$(oc_port_negotiate anytls tcp --prompt "AnyTLS 监听端口")"; then
-        oc_die "AnyTLS 端口协商失败，安装已中止"
-    fi
-
+    port="$(oc_port_negotiate anytls tcp --prompt "AnyTLS 监听端口")" || oc_die "AnyTLS 端口协商失败，安装已中止"
     # 3. 依赖与二进制（sing-box 复用，版本不一致才重下）
-    case "${OC_ARCH:-}" in
-        amd64|arm64|armv7l) ;;
-        i386) oc_die "AnyTLS 不支持 i386（sing-box 未提供 linux-386 构建）" ;;
-        *) oc_die "AnyTLS 不支持当前架构：${OC_ARCH:-未知}（支持 amd64/arm64/armv7l）" ;;
-    esac
+    oc_arch_require "amd64 arm64 armv7l" "AnyTLS 不支持当前架构：${OC_ARCH:-未知}（支持 amd64/arm64/armv7l；i386 无 sing-box 构建）"
     arch="$(ocp_anytls_arch)"
     os_dep_install base || oc_die "基础依赖安装失败，无法继续"
-
     have="$(ocp_anytls_sb_version || true)"
     if [[ "$have" == "$OC_SINGBOX_VER" ]]; then
         oc_ok "复用已安装的 sing-box ${have}：$(ocp_anytls_bin)"
     else
         oc_info "下载 sing-box ${OC_SINGBOX_VER}（SagerNet/sing-box，linux-${arch}）..."
-        if ! ocp_anytls_fetch_singbox; then
-            oc_die "sing-box 下载失败；请检查网络或设置 GitHub 镜像后重试（也可手动放二进制到 $(ocp_anytls_bin)）"
-        fi
+        ocp_anytls_fetch_singbox || oc_die "sing-box 下载失败；请检查网络或设置 GitHub 镜像后重试（也可手动放二进制到 $(ocp_anytls_bin)）"
         have="$(ocp_anytls_sb_version || true)"
         [[ -n "$have" ]] || oc_die "sing-box 已落盘但无法执行（架构不匹配或缺少依赖），请检查 $(ocp_anytls_bin)"
         oc_ok "sing-box 已安装：$(ocp_anytls_bin)（${have}）"
     fi
-
-    # 4. 证书（先拿证书，失败不写半截配置）
-    # 方式选择交给 cert_ensure 统一处理（编号菜单），这里不重复问，
-    # 否则会先弹一个要打英文单词的提示，再弹真正的菜单。
-    mode="${OC_ARG_CERT_MODE:-}"
-    case "$mode" in
-        ''|self|acme|existing) ;;
-        *) oc_die "无效的证书方式：${mode}（可选 self/acme/existing）" ;;
-    esac
-    sni_hint="${OC_ARG_SNI:-${OC_ARG_DOMAIN:-}}"
-    if ! cert_ensure "$sni_hint" "$mode"; then
-        oc_die "证书准备失败，安装已中止（未写入任何配置）"
-    fi
-    crt_file="${CERT_PATH:-}"
-    key_file="${KEY_PATH:-}"
-    sni="${SNI:-}"
-    mode="${CERT_MODE:-$mode}"
-    if [[ -z "$crt_file" || -z "$key_file" || ! -f "$crt_file" || ! -f "$key_file" ]]; then
-        oc_die "证书文件缺失（cert=${crt_file:-空} key=${key_file:-空}），安装已中止"
-    fi
+    # 4. 证书（先拿证书，失败不写半截配置）：方式选择交给 cert_ensure 编号菜单
+    oc_install_cert_ensure
+    crt_file="$CERT_PATH"; key_file="$KEY_PATH"; sni="$SNI"; mode="$CERT_MODE"
     # 5. 凭据
     pw="$(os_random_token 16)"
-    if [[ ${#pw} -lt 16 ]]; then
-        pw="$(os_random_hex 16)"
-    fi
+    [[ ${#pw} -ge 16 ]] || pw="$(os_random_hex 16)"
     [[ -n "$pw" ]] || oc_die "随机密码生成失败"
-
-    # 6. 写配置并校验
-    ocp_anytls_write_config "$port" "$pw" "$sni" "$crt_file" "$key_file" ||
-        oc_die "写入配置失败：$(ocp_anytls_cfg)"
+    # 6. 写配置并校验；7. 服务（enable → stop → start → 轮询判活）；8. 证书使用者登记
+    ocp_anytls_write_config "$port" "$pw" "$sni" "$crt_file" "$key_file" || oc_die "写入配置失败：$(ocp_anytls_cfg)"
     ocp_anytls_check_config || oc_die "配置校验未通过，安装已中止：$(ocp_anytls_cfg)"
     oc_ok "配置已写入：$(ocp_anytls_cfg)"
-
-    # 7. 服务（enable → stop → start → 轮询判活）
-    unit="$(oc_unit_name anytls)"
-    ocp_anytls_write_unit
-    if ! oc_service_cycle "$unit" start; then
-        oc_err "AnyTLS 启动失败，最近日志："
-        svc_logs "$unit" 30
-        oc_die "服务未能启动；请检查证书路径、TCP ${port} 是否被占用后重试"
-    fi
-    oc_ok "服务已启动：${unit}"
-    # 登记证书使用者：ACME 续期后据此自动重启本服务
-    # 先摘掉旧登记（重装可能换了域名），再按当前域名登记
-    cert_unregister_user "$unit" 2>/dev/null || true
-    cert_register_user "$sni" "$unit" 2>/dev/null || true
-
+    unit="$(oc_unit_name anytls)"; ocp_anytls_write_unit
+    oc_install_start_unit "$unit" "AnyTLS" "服务未能启动；请检查证书路径、TCP ${port} 是否被占用后重试"
+    oc_cert_register_unit "$sni" "$unit"
     # 9. 落库（一次批量写；sing-box 二进制共享，卸载时保留）
     db_set_many anytls \
         port "$port" password "$pw" sni "$sni" tls_mode "$mode" \
-        tls_cert "$crt_file" tls_key "$key_file" \
-        singbox_ver "$OC_SINGBOX_VER" created "$(os_now)"
+        tls_cert "$crt_file" tls_key "$key_file" singbox_ver "$OC_SINGBOX_VER" created "$(os_now)"
     db_mark_installed anytls
-    local pubip
-    pubip="$(net_primary_ip)"
-    [[ -n "$pubip" ]] && db_setting ip "$pubip"
-
+    oc_save_public_ip
     # 10. 收尾
     oc_ok "AnyTLS 安装完成"
-    if [[ "${OC_YES:-0}" == "1" ]]; then
-        proto_anytls_link
-        return 0
-    fi
+    if [[ "${OC_YES:-0}" == "1" ]]; then proto_anytls_link; return 0; fi
     oc_hr
     oc_kv "协议" "AnyTLS（sing-box ${OC_SINGBOX_VER}）"
     oc_kv "端口(TCP)" "${port}"
@@ -7302,192 +6529,92 @@ proto_anytls_uninstall() {
 }
 
 # 升级 sing-box 内核（AnyTLS 的服务端）。sing-box 有 `check` 子命令，
-# 所以可以先用新二进制校验现有配置，再重启。
+# 所以可以先用新二进制校验现有配置，再重启。模板方法见 oc_upgrade_flow（OC-11 二期）。
 proto_anytls_upgrade() {
-    local bin cfg unit asset tag digest tmp cur newver bak now
-    oc_require_root
-    [[ -n "${OC_ARCH:-}" ]] || os_detect
-    if ! db_is_installed anytls; then
-        oc_err "AnyTLS 未安装；请用 --install anytls"
-        return 1
-    fi
-    bin="$(ocp_anytls_bin)"
-    cfg="$(ocp_anytls_cfg)"
-    unit="$(oc_unit_name anytls)"
-    local was_active=0
-    svc_is_active "$unit" && was_active=1
-    case "${OC_ARCH:-}" in
-        amd64|arm64|armv7l) ;;
-        *) oc_err "当前架构 ${OC_ARCH} 无 sing-box 构建"; return 1 ;;
-    esac
-    local arch; arch="$(ocp_anytls_arch)" || return 1
-
-    cur="$(oc_bin_version "$bin" || true)"
-    tag="$(dl_latest_tag SagerNet/sing-box)"
-    [[ -n "$tag" ]] || { oc_err "取不到 sing-box 最新版本号（网络或 API 限流）"; return 1; }
-    newver="${tag#v}"
-    if [[ -n "$cur" && "$cur" == "$newver" ]]; then
-        oc_ok "sing-box 已是最新：$cur"
-        return 0
-    fi
-    oc_info "sing-box：${cur:-未知} → ${newver}"
-
-    asset="sing-box-${newver}-linux-${arch}.tar.gz"
-    tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-sb-up.XXXXXX")" || return 1
-    digest="$(dl_asset_digest SagerNet/sing-box "$tag" "$asset")"
-    dl_verify_fetch "https://github.com/SagerNet/sing-box/releases/download/$tag/$asset" \
-        "$tmp/sb.tar.gz" none "$asset" "${OC_SINGBOX_SHA256[$asset]:-}" "$digest" || { rm -rf "$tmp"; return 1; }
-    if ! dl_untar "$tmp/sb.tar.gz" "$tmp/x"; then
-        rm -rf "$tmp"; oc_err "sing-box 解压失败"; return 1
-    fi
-    local newbin
-    newbin="$(find "$tmp/x" -type f -name sing-box 2>/dev/null | head -1)"
-    if [[ -z "$newbin" || ! -f "$newbin" ]]; then
-        rm -rf "$tmp"; oc_err "压缩包内未找到 sing-box 可执行文件"; return 1
-    fi
-
-    bak="$(oc_upgrade_begin "$bin")" || { rm -rf "$tmp"; return 1; }
-    if ! oc_upgrade_install "$newbin" "$bin"; then
-        rm -rf "$tmp"; oc_upgrade_rollback "$bak" "$bin"; return 1
-    fi
-    rm -rf "$tmp"
-
-    # 关卡一：新版本能否解析现有配置
-    if ! "$bin" check -c "$cfg" >/dev/null 2>&1; then
-        oc_err "新版本 sing-box 无法通过现有配置校验，正在回滚："
-        "$bin" check -c "$cfg" 2>&1 | tail -n 10 >&2
-        oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
-        oc_err "已回滚到 ${cur:-旧版本}"
-        return 1
-    fi
-
-    # 关卡二：重启后存活
-    if ! oc_upgrade_service_restart "$unit" "$was_active"; then
-        oc_err "新版本 sing-box 启动失败，正在回滚："
-        svc_logs "$unit" 20 >&2
-        oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
-        oc_err "已回滚到 ${cur:-旧版本}"
-        return 1
-    fi
-
-    oc_upgrade_commit "$bak"
-    db_set anytls singbox_ver "$newver"
-    now="$(oc_bin_version "$bin" || true)"
-    _oc_upgrade_report "sing-box" "$cur" "$now"
-    oc_ok "AnyTLS 内核已升级并重启"
+    oc_upgrade_flow "sing-box" \
+        --key anytls --title "AnyTLS" --bin "$(ocp_anytls_bin)" --cfg "$(ocp_anytls_cfg)" \
+        --repo SagerNet/sing-box --arch-fn ocp_anytls_arch \
+        --arch-err "当前架构 ${OC_ARCH} 无 sing-box 构建" \
+        --asset-tpl 'sing-box-{ver}-linux-{arch}.tar.gz' \
+        --style none --extract tar --member sing-box --tmp-prefix oneclick-sb-up \
+        --missing-err "压缩包内未找到 sing-box 可执行文件" \
+        --static-fn ocp_anytls_static_sha --check-fn oc_check_singbox_config \
+        --report sing-box --ok-msg "AnyTLS 内核已升级并重启" --db-field singbox_ver
 }
 
-proto_anytls_status() {
-    proto_status_std anytls
+# 钉死版本的静态哈希查询（--static-fn 回调：$1=asset）
+ocp_anytls_static_sha() { printf '%s' "${OC_SINGBOX_SHA256[$1]:-}"; }
+
+proto_anytls_status() { proto_status_std anytls; }
+
+# 渲染公共装载（OC-11 二期）：校验凭据并把节点字段载入 N_* 全局（单线程渲染安全）
+# 用法：ocp_anytls_load host|ip；成功后可用 N_PW/N_PORT/N_SNI/N_NAME/N_INS/N_HOST
+ocp_anytls_load() {
+    N_PW="$(db_get anytls password "")"; N_PORT="$(db_get anytls port "")"
+    [[ -n "$N_PW" && -n "$N_PORT" ]] || return 1
+    ocp_anytls_creds_ok || return 1
+    N_SNI="$(db_get anytls sni bing.com)"
+    N_NAME="$(ocp_anytls_name)"
+    N_INS="$(oc_tls_insecure anytls)"
+    if [[ "${1:-ip}" == "host" ]]; then
+        N_HOST="$(oc_server_host)" || return 1
+    else
+        N_HOST="$(oc_server_ip)"; [[ -n "$N_HOST" ]] || return 1
+    fi
 }
 
 proto_anytls_link() {
-    local pw port sni host q
-    pw="$(db_get anytls password "")"
-    port="$(db_get anytls port "")"
-    [[ -n "$pw" && -n "$port" ]] || return 1
-    ocp_anytls_creds_ok || return 1
-    sni="$(db_get anytls sni bing.com)"
-    host="$(ocp_anytls_host)" || return 1
-    q="sni=${sni}"
-    if [[ "$(ocp_anytls_insecure)" == "1" ]]; then
-        q+="&insecure=1"
-    fi
-    printf 'anytls://%s@%s:%s?%s#%s\n' "$pw" "$host" "$port" "$q" "$(ocp_anytls_name)"
+    ocp_anytls_load host || return 1
+    local q="sni=${N_SNI}"
+    [[ "$N_INS" == "1" ]] && q+="&insecure=1"
+    printf 'anytls://%s@%s:%s?%s#%s\n' "$N_PW" "$N_HOST" "$N_PORT" "$q" "$N_NAME"
 }
 
 proto_anytls_regen() {
     local unit port pw sni crt_file key_file
-    oc_require_root
-    if ! db_is_installed anytls; then
-        oc_err "AnyTLS 未安装，无法重生成配置"
-        return 1
-    fi
-    port="$(db_get anytls port "")"
-    pw="$(db_get anytls password "")"
+    oc_regen_begin anytls AnyTLS || return 1
+    port="$(db_get anytls port "")"; pw="$(db_get anytls password "")"
     sni="$(db_get anytls sni bing.com)"
-    crt_file="$(db_get anytls tls_cert "")"
-    key_file="$(db_get anytls tls_key "")"
-
-    # regen 是可恢复操作：预期失败一律 oc_err + return 1，让菜单/CLI 拿到退出码
-    # 并走回滚（oc_die 会 exit 整个进程，菜单里的失败提示与回滚都执行不到）
+    crt_file="$(db_get anytls tls_cert "")"; key_file="$(db_get anytls tls_key "")"
+    # regen 是可恢复操作：预期失败一律 oc_err + return 1，让菜单/CLI 拿到退出码并走回滚
     ocp_anytls_port_ok "$port" || { oc_err "数据库中的端口无效：${port:-空}"; return 1; }
     ocp_anytls_creds_ok || { oc_err "数据库中的密码不合法，请重新安装或先换凭据"; return 1; }
     if [[ -z "$crt_file" || -z "$key_file" || ! -f "$crt_file" || ! -f "$key_file" ]]; then
         oc_err "数据库记录的证书不存在（cert=${crt_file:-空} key=${key_file:-空}），请重新安装以重新签发"
         return 1
     fi
-
-    ocp_anytls_write_config "$port" "$pw" "$sni" "$crt_file" "$key_file" || {
-        oc_err "写入配置失败：$(ocp_anytls_cfg)"
-        return 1
-    }
+    ocp_anytls_write_config "$port" "$pw" "$sni" "$crt_file" "$key_file" || { oc_err "写入配置失败：$(ocp_anytls_cfg)"; return 1; }
     ocp_anytls_check_config || { oc_err "配置校验未通过：$(ocp_anytls_cfg)"; return 1; }
     ocp_anytls_write_unit
-    unit="$(oc_unit_name anytls)"
-    if ! oc_service_cycle "$unit" restart; then
-        oc_err "重启后服务未运行，最近日志："
-        svc_logs "$unit" 30
-        return 1
-    fi
+    oc_regen_restart "$(oc_unit_name anytls)" || return 1
     oc_ok "配置已重生成并重启：$(ocp_anytls_cfg)"
 }
 
 proto_anytls_clash() {
-    local pw port sni ip
-    pw="$(db_get anytls password "")"
-    port="$(db_get anytls port "")"
-    [[ -n "$pw" && -n "$port" ]] || return 1
-    ocp_anytls_creds_ok || return 1
-    sni="$(db_get anytls sni bing.com)"
-    ip="$(ocp_anytls_ip)"
-    [[ -n "$ip" ]] || return 1
-
-    printf '  - name: "%s"\n' "$(ocp_anytls_name)"
+    ocp_anytls_load ip || return 1
+    printf '  - name: "%s"\n' "$N_NAME"
     printf '    type: anytls\n'
-    printf '    server: "%s"\n' "$ip"
-    printf '    port: %s\n' "$port"
-    printf '    password: "%s"\n' "$pw"
-    printf '    sni: "%s"\n' "$sni"
-    if [[ "$(ocp_anytls_insecure)" == "1" ]]; then
-        printf '    skip-cert-verify: true\n'
-    fi
+    printf '    server: "%s"\n' "$N_HOST"
+    printf '    port: %s\n' "$N_PORT"
+    printf '    password: "%s"\n' "$N_PW"
+    printf '    sni: "%s"\n' "$N_SNI"
+    if [[ "$N_INS" == "1" ]]; then printf '    skip-cert-verify: true\n'; fi
     printf '    udp: true\n'
 }
 
 proto_anytls_surge() {
-    local pw port sni line host
-    pw="$(db_get anytls password "")"
-    port="$(db_get anytls port "")"
-    [[ -n "$pw" && -n "$port" ]] || return 1
-    ocp_anytls_creds_ok || return 1
-    sni="$(db_get anytls sni bing.com)"
-    host="$(ocp_anytls_ip)"
-    [[ -n "$host" ]] || return 1
-    line="$(ocp_anytls_name) = anytls, ${host}, ${port}, password=${pw}, sni=${sni}"
-    if [[ "$(ocp_anytls_insecure)" == "1" ]]; then
-        line+=", skip-cert-verify=true"
-    fi
+    ocp_anytls_load ip || return 1
+    local line="$N_NAME = anytls, ${N_HOST}, ${N_PORT}, password=${N_PW}, sni=${N_SNI}"
+    if [[ "$N_INS" == "1" ]]; then line+=", skip-cert-verify=true"; fi
     printf '%s\n' "$line"
 }
 
 proto_anytls_singbox() {
-    local pw port sni ins host name
-    pw="$(db_get anytls password "")"
-    port="$(db_get anytls port "")"
-    [[ -n "$pw" && -n "$port" ]] || return 1
-    ocp_anytls_creds_ok || return 1
-    sni="$(db_get anytls sni bing.com)"
-    ins="$(ocp_anytls_insecure)"
-    host="$(ocp_anytls_ip)"
-    [[ -n "$host" ]] || return 1
-    # tag 与 Clash/Surge/Loon 侧节点名保持一致
-    name="$(ocp_anytls_name)"
-
+    ocp_anytls_load ip || return 1
     # 密码走环境变量传给 jq，不进 argv（--arg 会让它出现在 ps -ef 里）
-    OC_JQ_PW="$pw" jq -n \
-        --argjson port "$port" --arg server "$host" --arg tag "$name" \
-        --arg sni "$sni" --argjson insecure "$ins" '
+    OC_JQ_PW="$N_PW" jq -n \
+        --argjson port "$N_PORT" --arg server "$N_HOST" --arg tag "$N_NAME" \
+        --arg sni "$N_SNI" --argjson insecure "$N_INS" '
         {
             type: "anytls",
             tag: $tag,
@@ -7502,18 +6629,13 @@ proto_anytls_singbox() {
 }
 
 # Loon 片段：AnyTLS 在 Loon 里类型名是小写 anytls，SNI 参数叫 tls-name。
+# Loon 片段：AnyTLS 在 Loon 里类型名是小写 anytls，SNI 参数叫 tls-name。
 proto_anytls_loon() {
-    local pw port sni line host
-    pw="$(db_get anytls password "")"
-    port="$(db_get anytls port "")"
-    [[ -n "$pw" && -n "$port" ]] || return 1
-    ocp_anytls_creds_ok || return 1
-    sni="$(db_get anytls sni bing.com)"
-    host="$(ocp_anytls_ip)"
-    [[ -n "$host" ]] || return 1
-    line="$(oc_loon_name anytls) = AnyTLS,${host},${port},\"${pw}\""
-    line+=",sni=${sni}"
-    [[ "$(ocp_anytls_insecure)" == "1" ]] && line+=",skip-cert-verify=true"
+    ocp_anytls_load ip || return 1
+    local line
+    line="$(oc_loon_name anytls) = AnyTLS,${N_HOST},${N_PORT},\"${N_PW}\""
+    line+=",sni=${N_SNI}"
+    [[ "$N_INS" == "1" ]] && line+=",skip-cert-verify=true"
     line+=",udp=true"
     printf '%s\n' "$line"
 }
@@ -7543,51 +6665,29 @@ declare -gA OC_MIERU_SHA256=(
 
 # ---------- 内部辅助 ----------
 
-ocp_mieru_dir() {
-    oc_proto_dir mieru
-}
+ocp_mieru_dir() { oc_proto_dir mieru; }
 
-ocp_mieru_cfg() {
-    printf '%s/server_config.json' "$(oc_proto_dir mieru)"
-}
+ocp_mieru_cfg() { printf '%s/server_config.json' "$(oc_proto_dir mieru)"; }
 
 # 客户端配置模板：官方客户端「导入 JSON」用（mierus:// 链接不带 socks5Port，
 # 全新设备直接导入会失败，所以额外落一份完整 template）
-ocp_mieru_client_cfg() {
-    printf '%s/client.json' "$(oc_proto_dir mieru)"
-}
+ocp_mieru_client_cfg() { printf '%s/client.json' "$(oc_proto_dir mieru)"; }
 
-ocp_mieru_bin() {
-    printf '%s/mita' "${OC_BIN_DIR}"
-}
+ocp_mieru_bin() { printf '%s/mita' "${OC_BIN_DIR}"; }
 
 # 启动脚本：mita run 会读已保存的配置并把代理拉起来（有配置即 RUNNING，配置空/非法则
 # 停在 IDLE），所以正常路径不需要额外动作；这段脚本作为「配置写坏时立刻暴露」的兜底，
 # 由 ExecStartPost 调用：已 RUNNING 直接 exit 0，仍是 IDLE 就补一次 start，30 秒不到
 # RUNNING 就 exit 1，好让 systemd 把服务标成 failed 而不是静默空转。
-ocp_mieru_start_script() {
-    printf '%s/start-proxy.sh' "$(oc_proto_dir mieru)"
-}
+ocp_mieru_start_script() { printf '%s/start-proxy.sh' "$(oc_proto_dir mieru)"; }
 
-ocp_mieru_default_port() {
-    local port
-    port="$(db_get mieru port "")"
-    printf '%s' "${port:-$(net_port_random)}"
-}
-
-ocp_mieru_name() {
-    printf '%s' "${OC_PROTO_TITLE[mieru]:-Mieru}"
-}
+ocp_mieru_name() { printf '%s' "${OC_PROTO_TITLE[mieru]:-Mieru}"; }
 
 # 端口校验统一委托 lib/net.sh 的 _net_port_num（唯一权威实现，含去前导零）
-ocp_mieru_port_ok() {
-    _net_port_num "${1:-}" >/dev/null
-}
+ocp_mieru_port_ok() { _net_port_num "${1:-}" >/dev/null; }
 
 # 渲染/重生成前统一校验密码字符集（OC-05）：Clash/Loon 里裸插进双引号字段
-ocp_mieru_creds_ok() {
-    oc_cred_ok mieru password "$(db_get mieru password "")"
-}
+ocp_mieru_creds_ok() { oc_cred_ok mieru password "$(db_get mieru password "")"; }
 
 # mita 资产架构别名：只有 amd64 / arm64
 ocp_mieru_arch() {
@@ -7607,30 +6707,14 @@ ocp_mieru_bin_version() {
 
 # 下载钉死版本的 mita 官方 tar.gz 并装到 OC_BIN_DIR
 ocp_mieru_fetch() {
-    local ver="${OC_MIERU_VER}" arch asset tmpdir bin known_sha
+    local ver="${OC_MIERU_VER}" arch asset
     arch="$(ocp_mieru_arch)" || return 1
     asset="mita_${ver}_linux_${arch}.tar.gz"
-    tmpdir="$(mktemp -d)" || return 1
-    # 校验顺序：release API 的 digest（只取一次并传进去复用）→ 代码内静态表 →
-    # 结构校验（仅挡镜像错误页）
-    known_sha="$(dl_asset_digest enfein/mieru "v${ver}" "$asset")"
-    if ! dl_verify_fetch "https://github.com/enfein/mieru/releases/download/v${ver}/${asset}" \
-            "$tmpdir/mita.tar.gz" none "$asset" "${OC_MIERU_SHA256[$asset]:-}" "$known_sha"; then
-        rm -rf -- "$tmpdir"
-        return 1
-    fi
-    if ! dl_untar "$tmpdir/mita.tar.gz" "$tmpdir/x"; then
-        rm -rf -- "$tmpdir"
-        return 1
-    fi
-    bin="$(find "$tmpdir/x" -type f -name mita 2>/dev/null | head -1)"
-    if [[ -z "$bin" || ! -f "$bin" ]]; then
-        rm -rf -- "$tmpdir"
-        return 1
-    fi
-    cp -f -- "$bin" "$(ocp_mieru_bin)" || { rm -rf -- "$tmpdir"; return 1; }
-    chmod 755 "$(ocp_mieru_bin)"
-    rm -rf -- "$tmpdir"
+    oc_dl_fetch_extract "$(ocp_mieru_bin)" \
+        "https://github.com/enfein/mieru/releases/download/v${ver}/${asset}" \
+        "$asset" none "${OC_MIERU_SHA256[$asset]:-}" \
+        "$(dl_asset_digest enfein/mieru "v${ver}" "$asset")" \
+        tar mita oneclick-mita-dl "压缩包内未找到 mita 可执行文件"
 }
 
 # 写服务端配置（/etc/oneclick/mieru/server_config.json，600）；内容无变化时不重写
@@ -7658,14 +6742,7 @@ ocp_mieru_write_config() {
         rm -f -- "$tmp"
         return 1
     fi
-    chmod 600 "$tmp" 2>/dev/null || true
-    if [[ -f "$cfg" ]] && cmp -s "$tmp" "$cfg"; then
-        rm -f -- "$tmp"
-        chmod 600 "$cfg" 2>/dev/null || true
-        return 0
-    fi
-    mv -f -- "$tmp" "$cfg" || { rm -f -- "$tmp"; return 1; }
-    chmod 600 "$cfg" 2>/dev/null || true
+    oc_commit_secret "$tmp" "$cfg" --keep-same || return 1
 }
 
 # 写客户端配置模板（含 socks5Port，官方客户端能直接导入）
@@ -7698,9 +6775,7 @@ ocp_mieru_write_client_config() {
         rm -f -- "$tmp"
         return 1
     fi
-    chmod 600 "$tmp" 2>/dev/null || true
-    mv -f -- "$tmp" "$cfg" || { rm -f -- "$tmp"; return 1; }
-    chmod 600 "$cfg" 2>/dev/null || true
+    oc_commit_secret "$tmp" "$cfg" || return 1
 }
 
 # 写启动脚本：等守护进程就绪 → start → 确认 RUNNING（最多 30 秒）
@@ -7871,30 +6946,6 @@ ocp_mieru_wait_running() {
     )
 }
 
-# 对外 IP：优先 db 里缓存的 settings.ip，避免每次外联探测
-ocp_mieru_ip() {
-    local ip
-    if [[ -n "${OC_IP_OVERRIDE:-}" ]]; then
-        printf '%s' "$OC_IP_OVERRIDE"
-        return 0
-    fi
-    # share 层已解析过地址列表且结果为空：这里不再各自重新探测（OC-07）
-    [[ "${OC_IPS_RESOLVED:-0}" == "1" ]] && return 0
-    ip="$(db_setting ip)"
-    if [[ -z "$ip" ]]; then
-        ip="$(net_primary_ip)"
-    fi
-    printf '%s' "$ip"
-}
-
-# 主机名片段：取不到 IP 返回 1（调用方据此报错，不产出坏节点）
-ocp_mieru_host() {
-    local ip
-    ip="$(ocp_mieru_ip)"
-    [[ -z "$ip" ]] && return 1
-    printf '%s' "$ip"
-}
-
 # RFC3986 百分号编码（mierus:// 里账号密码是裸拼的，换过随机凭据可能有特殊字符）
 ocp_mieru_pct() {
     local s="$1" out="" c i
@@ -7920,64 +6971,36 @@ proto_mieru_meta() {
 }
 
 proto_mieru_install() {
-    local unit port pw user have arch dir ip host
-    user="oneclick"
-
+    local unit port pw user="oneclick" have arch dir host
     oc_require_root
     [[ -n "${OC_ARCH:-}" ]] || os_detect
-
-    if db_has mieru; then
-        if ! db_is_installed mieru; then
-            oc_warn "检测到上次未完成的 Mieru 安装（配置残留），本次将覆盖"
-        elif [[ "${OC_YES:-0}" == "1" ]]; then
-            oc_die "Mieru 已安装；非交互模式不覆盖，请先卸载后重装"
-        elif ! oc_confirm "Mieru 已安装，是否重新安装（覆盖配置）？" n; then
-            oc_info "已取消"
-            return 0
-        fi
-    fi
-
+    oc_install_guard mieru Mieru --yes-msg "Mieru 已安装；非交互模式不覆盖，请先卸载后重装" || return 0
     # 1. 端口（先判占用再下载）：统一走 oc_port_negotiate（OC-11）
-    if ! port="$(oc_port_negotiate mieru tcp --prompt "Mieru 监听端口")"; then
-        oc_die "Mieru 端口协商失败，安装已中止"
-    fi
-
+    port="$(oc_port_negotiate mieru tcp --prompt "Mieru 监听端口")" || oc_die "Mieru 端口协商失败，安装已中止"
     # 2. 架构（mita 只有 amd64 / arm64 两套 linux 构建）
-    case "${OC_ARCH:-}" in
-        amd64|arm64) ;;
-        *) oc_die "Mieru 不支持当前架构：${OC_ARCH:-未知}（mita 仅提供 linux amd64/arm64）" ;;
-    esac
+    oc_arch_require "amd64 arm64" "Mieru 不支持当前架构：${OC_ARCH:-未知}（mita 仅提供 linux amd64/arm64）"
     arch="$(ocp_mieru_arch)"
     os_dep_install base || oc_die "基础依赖安装失败，无法继续"
-
     # 3. 二进制
     have="$(ocp_mieru_bin_version || true)"
     if [[ "$have" == "$OC_MIERU_VER" ]]; then
         oc_ok "复用已安装的 mita ${have}：$(ocp_mieru_bin)"
     else
         oc_info "下载 mita ${OC_MIERU_VER}（enfein/mieru，linux-${arch}）..."
-        if ! ocp_mieru_fetch; then
-            oc_die "mita 下载失败；请检查网络或设置 GitHub 镜像后重试（也可手动放二进制到 $(ocp_mieru_bin)）"
-        fi
+        ocp_mieru_fetch || oc_die "mita 下载失败；请检查网络或设置 GitHub 镜像后重试（也可手动放二进制到 $(ocp_mieru_bin)）"
         have="$(ocp_mieru_bin_version || true)"
         [[ -n "$have" ]] || oc_die "mita 已落盘但无法执行（架构不匹配或缺少依赖），请检查 $(ocp_mieru_bin)"
         oc_ok "mita 已安装：$(ocp_mieru_bin)（${have}）"
     fi
-
     # 4. 凭据（密码上限 64 字节；hex 32 字符最稳，且不用再做 URL 编码）
     pw="$(os_random_hex 16)"
     [[ -n "$pw" ]] || oc_die "随机密码生成失败"
-
     # 5. 配置、启动脚本、unit
     dir="$(ocp_mieru_dir)"
-    if ! ocp_mieru_write_config "$port" "$pw" "$user"; then
-        oc_die "写入配置失败：$(ocp_mieru_cfg)"
-    fi
+    ocp_mieru_write_config "$port" "$pw" "$user" || oc_die "写入配置失败：$(ocp_mieru_cfg)"
     ocp_mieru_write_start_script || oc_die "写入启动脚本失败：$(ocp_mieru_start_script)"
     oc_ok "配置已写入：$(ocp_mieru_cfg)"
-
-    unit="$(oc_unit_name mieru)"
-    ocp_mieru_write_unit
+    unit="$(oc_unit_name mieru)"; ocp_mieru_write_unit
     # 重装必须先 stop；上一次若撞过 StartLimitBurst，--reset-failed 先清计数再 start
     if ! oc_service_cycle "$unit" start --reset-failed; then
         oc_err "Mieru 守护进程未启动，最近日志："
@@ -7990,26 +7013,19 @@ proto_mieru_install() {
         oc_die "代理启动失败（配置：$(ocp_mieru_cfg)，启动日志：${dir}/start.log）"
     fi
     oc_ok "服务已启动：${unit}（代理 RUNNING）"
-
     # 6. 落库（一次批量写）
     db_set_many mieru port "$port" password "$pw" username "$user" \
         mtu 1400 ver "$OC_MIERU_VER" created "$(os_now)"
     db_mark_installed mieru
-    ip="$(net_primary_ip)"
-    [[ -n "$ip" ]] && db_setting ip "$ip"
-
+    oc_save_public_ip
     # 客户端模板（拿不到公网 IP 就不写，稍后 regen 会补）
-    host="$(ocp_mieru_ip)"
+    host="$(oc_server_ip)"
     if [[ -n "$host" ]]; then
         ocp_mieru_write_client_config "$host" "$port" "$pw" "$user" "oneclick" >/dev/null 2>&1 || true
     fi
-
     # 7. 收尾
     oc_ok "Mieru 安装完成"
-    if [[ "${OC_YES:-0}" == "1" ]]; then
-        proto_mieru_link
-        return 0
-    fi
+    if [[ "${OC_YES:-0}" == "1" ]]; then proto_mieru_link; return 0; fi
     oc_hr
     oc_kv "协议" "Mieru（mita ${OC_MIERU_VER}）"
     oc_kv "端口(TCP)" "${port}"
@@ -8038,61 +7054,53 @@ proto_mieru_status() {
 # 分享链接：官方 mierus:// 人类可读格式。
 # 注意该格式不带 socks5Port，官方客户端在全新设备上直接导入会要求补本地端口；
 # install 另写的 client.json 可直接导入。
-proto_mieru_link() {
-    local user pw port host name
-    user="$(db_get mieru username oneclick)"
-    pw="$(db_get mieru password "")"
-    port="$(db_get mieru port "")"
-    [[ -n "$pw" && -n "$port" ]] || return 1
+# 渲染公共装载（OC-11 二期）：凭据校验 + 节点字段载入 N_* 全局
+# 用法：ocp_mieru_load host|ip
+ocp_mieru_load() {
+    N_USER="$(db_get mieru username oneclick)"
+    N_PW="$(db_get mieru password "")"; N_PORT="$(db_get mieru port "")"
+    [[ -n "$N_PW" && -n "$N_PORT" ]] || return 1
     ocp_mieru_creds_ok || return 1
-    host="$(ocp_mieru_host)" || return 1
-    # URI 的 authority 里 IPv6 必须加方括号（Clash/Loon 字段里则保持裸地址）
-    [[ "$host" == *:* ]] && host="[${host}]"
-    name="$(ocp_mieru_name)"
-    # 参数顺序与官方文档示例一致（handshake-mode/mtu/multiplexing/port/profile/protocol），
-    # 并且不加 #fragment：官方解析器只按 query 取值，profile 就是节点名。
+    N_NAME="$(ocp_mieru_name)"
+    if [[ "${1:-ip}" == "host" ]]; then
+        N_HOST="$(oc_server_host)" || return 1
+    else
+        N_HOST="$(oc_server_ip)"; [[ -n "$N_HOST" ]] || return 1
+    fi
+}
+
+proto_mieru_link() {
+    # 参数顺序与官方文档示例一致，且不加 #fragment（官方解析器只按 query 取值，profile 就是节点名）
+    ocp_mieru_load host || return 1
     printf 'mierus://%s:%s@%s?mtu=1400&multiplexing=MULTIPLEXING_LOW&port=%s&profile=%s&protocol=TCP\n' \
-        "$(ocp_mieru_pct "$user")" "$(ocp_mieru_pct "$pw")" "$host" "$port" "$name"
+        "$(ocp_mieru_pct "$N_USER")" "$(ocp_mieru_pct "$N_PW")" "$N_HOST" "$N_PORT" "$N_NAME"
 }
 
 proto_mieru_regen() {
     local unit port pw user host
-    oc_require_root
-    if ! db_is_installed mieru; then
-        oc_err "Mieru 未安装，无法重生成配置"
-        return 1
-    fi
-    port="$(db_get mieru port "")"
-    pw="$(db_get mieru password "")"
+    oc_regen_begin mieru Mieru || return 1
+    port="$(db_get mieru port "")"; pw="$(db_get mieru password "")"
     user="$(db_get mieru username oneclick)"
-
     # regen 是可恢复操作：预期失败一律 oc_err + return 1，让菜单/CLI 拿到退出码
     ocp_mieru_port_ok "$port" || { oc_err "数据库中的端口无效：${port:-空}"; return 1; }
     port=$((10#$port))
     ocp_mieru_creds_ok || { oc_err "数据库中的密码不合法，请重新安装或换凭据"; return 1; }
     [[ ${#pw} -le 64 ]] || { oc_err "密码超过 64 字节上限，请换一个更短的凭据"; return 1; }
 
-    ocp_mieru_write_config "$port" "$pw" "$user" || {
-        oc_err "写入配置失败：$(ocp_mieru_cfg)"
-        return 1
-    }
+    ocp_mieru_write_config "$port" "$pw" "$user" || { oc_err "写入配置失败：$(ocp_mieru_cfg)"; return 1; }
     unit="$(oc_unit_name mieru)"
     ocp_mieru_write_start_script || { oc_err "写入启动脚本失败"; return 1; }
     ocp_mieru_write_unit
     # 配置变了必须重启：mita 只在 start 时读配置，restart 会重新跑 ExecStartPost，
     # 由它把代理拉回 RUNNING；--reset-failed 先清启动限流计数。
     if ! oc_service_cycle "$unit" restart --reset-failed; then
-        oc_err "重启后 mita 守护进程未运行，最近日志："
-        svc_logs "$unit" 30
-        return 1
+        oc_err "重启后 mita 守护进程未运行，最近日志："; svc_logs "$unit" 30; return 1
     fi
     if ! ocp_mieru_wait_running 30; then
-        oc_err "重启后代理未进入 RUNNING，最近日志："
-        svc_logs "$unit" 30
-        return 1
+        oc_err "重启后代理未进入 RUNNING，最近日志："; svc_logs "$unit" 30; return 1
     fi
     # 客户端模板跟着刷新（端口/密码可能变了）
-    host="$(ocp_mieru_ip)"
+    host="$(oc_server_ip)"
     if [[ -n "$host" ]]; then
         ocp_mieru_write_client_config "$host" "$port" "$pw" "$user" "oneclick" >/dev/null 2>&1 || true
     fi
@@ -8101,22 +7109,14 @@ proto_mieru_regen() {
 
 # mihomo 自 v1.19.0 起支持 mieru 出站（字段名以 mihomo 文档 Wiki 为准）
 proto_mieru_clash() {
-    local user pw port ip
-    user="$(db_get mieru username oneclick)"
-    pw="$(db_get mieru password "")"
-    port="$(db_get mieru port "")"
-    [[ -n "$pw" && -n "$port" ]] || return 1
-    ocp_mieru_creds_ok || return 1
-    ip="$(ocp_mieru_ip)"
-    [[ -n "$ip" ]] || return 1
-
-    printf '  - name: "%s"\n' "$(ocp_mieru_name)"
+    ocp_mieru_load ip || return 1
+    printf '  - name: "%s"\n' "$N_NAME"
     printf '    type: mieru\n'
-    printf '    server: "%s"\n' "$ip"
-    printf '    port: %s\n' "$port"
+    printf '    server: "%s"\n' "$N_HOST"
+    printf '    port: %s\n' "$N_PORT"
     printf '    transport: TCP\n'
-    printf '    username: "%s"\n' "$user"
-    printf '    password: "%s"\n' "$pw"
+    printf '    username: "%s"\n' "$N_USER"
+    printf '    password: "%s"\n' "$N_PW"
     printf '    multiplexing: MULTIPLEXING_LOW\n'
 }
 
@@ -8137,98 +7137,27 @@ proto_mieru_singbox() {
 # 服务器填 mita 的 TCP 监听地址。udp=true 表示业务 UDP 数据报也走这条 TCP 转发，
 # 与 mihomo 侧的 multiplexing 是同一个能力（mita 把 UDP 复用在 TCP 流里）。
 proto_mieru_loon() {
-    local user pw port host line
-    user="$(db_get mieru username oneclick)"
-    pw="$(db_get mieru password "")"
-    port="$(db_get mieru port "")"
-    [[ -n "$pw" && -n "$port" ]] || return 1
-    ocp_mieru_creds_ok || return 1
-    host="$(ocp_mieru_ip)"
-    [[ -n "$host" ]] || return 1
-    line="$(oc_loon_name mieru) = mieru,${host},${port},\"${user}\",\"${pw}\""
-    line+=",udp=true"
-    printf '%s\n' "$line"
+    ocp_mieru_load ip || return 1
+    printf '%s = mieru,%s,%s,"%s","%s",udp=true\n' "$(oc_loon_name mieru)" "$N_HOST" "$N_PORT" "$N_USER" "$N_PW"
 }
 
-# 升级 mita。两道关卡：新二进制能否执行 → 重启后代理是否回到 RUNNING。
+# 升级 mita（模板方法见 oc_upgrade_flow）。两道关卡：新二进制能否执行；
+# 重启后守护进程存活且代理回到 RUNNING（仅升级前在运行时检查）。
+ocp_mieru_upgrade_running() { ocp_mieru_wait_running 20; }
+
+ocp_mieru_static_sha() { printf '%s' "${OC_MIERU_SHA256[$1]:-}"; }
+
 proto_mieru_upgrade() {
-    local bin cfg unit asset tag digest tmp cur newver bak now
-    oc_require_root
-    [[ -n "${OC_ARCH:-}" ]] || os_detect
-    if ! db_is_installed mieru; then
-        oc_err "Mieru 未安装；请用 --install mieru"
-        return 1
-    fi
-    bin="$(ocp_mieru_bin)"
-    cfg="$(ocp_mieru_cfg)"
-    unit="$(oc_unit_name mieru)"
-    local was_active=0
-    svc_is_active "$unit" && was_active=1
-    # 之前若撞过 StartLimitBurst，升级里的 restart 会被 systemd 直接拒，先清计数
-    ocp_mieru_reset_failed
-    local arch
-    arch="$(ocp_mieru_arch)" || { oc_err "当前架构 ${OC_ARCH} 无 mita 构建"; return 1; }
-
-    cur="$(ocp_mieru_bin_version || true)"
-    tag="$(dl_latest_tag enfein/mieru)"
-    [[ -n "$tag" ]] || { oc_err "取不到 mieru 最新版本号（网络或 API 限流）"; return 1; }
-    newver="${tag#v}"
-    if [[ -n "$cur" && "$cur" == "$newver" ]]; then
-        oc_ok "mita 已是最新：$cur"
-        return 0
-    fi
-    oc_info "mita：${cur:-未知} → ${newver}"
-
-    asset="mita_${newver}_linux_${arch}.tar.gz"
-    tmp="$(mktemp -d "${TMPDIR:-/tmp}/oneclick-mita-up.XXXXXX")" || return 1
-    digest="$(dl_asset_digest enfein/mieru "$tag" "$asset")"
-    if ! dl_verify_fetch "https://github.com/enfein/mieru/releases/download/$tag/$asset" \
-            "$tmp/mita.tar.gz" none "$asset" "${OC_MIERU_SHA256[$asset]:-}" "$digest"; then
-        rm -rf "$tmp"; return 1
-    fi
-    if ! dl_untar "$tmp/mita.tar.gz" "$tmp/x"; then
-        rm -rf "$tmp"; oc_err "mita 解压失败"; return 1
-    fi
-    local newbin
-    newbin="$(find "$tmp/x" -type f -name mita 2>/dev/null | head -1)"
-    if [[ -z "$newbin" || ! -f "$newbin" ]]; then
-        rm -rf "$tmp"; oc_err "压缩包内未找到 mita 可执行文件"; return 1
-    fi
-
-    bak="$(oc_upgrade_begin "$bin")" || { rm -rf "$tmp"; return 1; }
-    if ! oc_upgrade_install "$newbin" "$bin"; then
-        rm -rf "$tmp"; oc_upgrade_rollback "$bak" "$bin"; return 1
-    fi
-    rm -rf "$tmp"
-
-    # 关卡一：新二进制能跑起来（mita 没有离线配置校验子命令）
-    if ! "$bin" version >/dev/null 2>&1; then
-        oc_err "新版本 mita 无法执行，正在回滚"
-        oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
-        return 1
-    fi
-
-    # 关卡二：重启后代理回到 RUNNING（配置格式随版本变化会在这里暴露）
-    if ! oc_upgrade_service_restart "$unit" "$was_active"; then
-        oc_err "新版本 mita 启动失败，正在回滚："
-        svc_logs "$unit" 20 >&2
-        oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
-        oc_err "已回滚到 ${cur:-旧版本}"
-        return 1
-    fi
-    if [[ "$was_active" == "1" ]] && ! ocp_mieru_wait_running 20; then
-        oc_err "新版本代理未进入 RUNNING，正在回滚："
-        svc_logs "$unit" 20 >&2
-        oc_upgrade_rollback "$bak" "$bin" && oc_upgrade_service_restart "$unit" "$was_active"
-        oc_err "已回滚到 ${cur:-旧版本}"
-        return 1
-    fi
-
-    oc_upgrade_commit "$bak"
-    db_set mieru ver "$newver"
-    now="$(ocp_mieru_bin_version || true)"
-    _oc_upgrade_report "mita" "$cur" "$now"
-    oc_ok "Mieru 内核已升级并重启"
+    oc_upgrade_flow "mita" \
+        --key mieru --title "Mieru" --bin "$(ocp_mieru_bin)" \
+        --repo enfein/mieru --pre-fn ocp_mieru_reset_failed \
+        --arch-fn ocp_mieru_arch --arch-err "当前架构 ${OC_ARCH} 无 mita 构建" \
+        --asset-tpl 'mita_{ver}_linux_{arch}.tar.gz' \
+        --style none --extract tar --member mita --tmp-prefix oneclick-mita-up \
+        --missing-err "压缩包内未找到 mita 可执行文件" \
+        --static-fn ocp_mieru_static_sha --check-fn oc_check_bin_version \
+        --extra-gate-fn ocp_mieru_upgrade_running --extra-gate-active-only \
+        --report mita --ok-msg "Mieru 内核已升级并重启" --db-field ver
 }
 
 # ===== src/99-menu.sh =====

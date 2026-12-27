@@ -831,9 +831,9 @@ EOS
     # OC_IP_OVERRIDE 必须优先于 db 里的 settings.ip
     write_db '{"installed":[],"settings":{"ip":"1.2.3.4"}}'
     OC_IP_OVERRIDE="9.9.9.9"
-    [ "$(ocp_anytls_ip)" = "9.9.9.9" ] || { echo "override 未生效：$(ocp_anytls_ip)"; return 1; }
+    [ "$(oc_server_ip)" = "9.9.9.9" ] || { echo "override 未生效：$(oc_server_ip)"; return 1; }
     unset OC_IP_OVERRIDE
-    [ "$(ocp_anytls_ip)" = "1.2.3.4" ] || { echo "恢复后应读 db：$(ocp_anytls_ip)"; return 1; }
+    [ "$(oc_server_ip)" = "1.2.3.4" ] || { echo "恢复后应读 db：$(oc_server_ip)"; return 1; }
 }
 
 @test "share_dual_emits_one_fragment_per_address" {
@@ -2378,14 +2378,22 @@ EOF
 
 @test "proto_upgrade_paths_do_not_verify_digest_twice" {
     local src="${BATS_TEST_DIRNAME}/../src"
-    # 升级/安装路径已把 digest 作为第 6 参传进 dl_verify_fetch，不再下载后 dl_verify_sha 二次校验
+    # 升级/安装路径已把 digest 作为第 6 参传进 dl_verify_fetch / oc_dl_fetch_extract，
+    # 不再下载后 dl_verify_sha 二次校验（OC-08）；OC-11 二期后统一骨架在 proto_common.sh。
     local f
-    for f in vless_reality hysteria2 ss_rust anytls mieru; do
+    for f in vless_reality hysteria2 ss_rust anytls mieru snell; do
         ! grep -q 'dl_verify_sha "\$tmp' "$src/proto/$f.sh" || { echo "$f.sh 仍有重复的 dl_verify_sha"; return 1; }
-        grep -q 'dl_verify_fetch' "$src/proto/$f.sh" || { echo "$f.sh 缺 dl_verify_fetch"; return 1; }
+        grep -qE 'oc_dl_fetch_extract|oc_upgrade_flow' "$src/proto/$f.sh" || { echo "$f.sh 未走统一下载/升级骨架"; return 1; }
+    done
+    for f in vless_reality hysteria2 anytls mieru; do
+        grep -q 'oc_upgrade_flow' "$src/proto/$f.sh" || { echo "$f.sh 升级未走 oc_upgrade_flow 模板"; return 1; }
     done
     local body; body="$(declare -f dl_verify_fetch)"
     [[ "$body" == *'known_digest'* ]] || { echo "dl_verify_fetch 缺 known-digest 参数"; return 1; }
+    local dl; dl="$(declare -f oc_dl_fetch_extract)"
+    [[ "$dl" == *'dl_verify_fetch'* ]] || { echo "oc_dl_fetch_extract 未复用 dl_verify_fetch"; return 1; }
+    local flow; flow="$(declare -f oc_upgrade_flow)"
+    [[ "$flow" == *'dl_asset_digest'* && "$flow" == *'oc_dl_fetch_extract'* ]] || { echo "oc_upgrade_flow 未复用 digest/统一解包"; return 1; }
 }
 
 # ---------- OC-07 IP 解析一次注入 + ip6 负缓存 ----------
@@ -2834,7 +2842,7 @@ EOS
     for k in anytls hysteria2 snell ss_rust vless_reality mieru; do
         grep -q 'proto_uninstall_std' "$src/$k.sh" || { echo "$k 未迁移 uninstall"; return 1; }
         grep -q 'proto_status_std' "$src/$k.sh" || { echo "$k 未迁移 status"; return 1; }
-        grep -q 'oc_service_cycle' "$src/$k.sh" || { echo "$k 未迁移服务周期"; return 1; }
+        grep -qE 'oc_service_cycle|oc_install_start_unit|oc_regen_restart' "$src/$k.sh" || { echo "$k 未迁移服务周期"; return 1; }
         grep -q 'oc_port_negotiate' "$src/$k.sh" || { echo "$k 未迁移端口协商"; return 1; }
     done
     # 安装/重生成路径不再有固定 sleep 1（mieru 启动脚本 heredoc 里的运行期轮询除外）
@@ -3058,4 +3066,209 @@ EOS
     grep -qx 'disable=SC2148' "$root/.shellcheckrc" || { echo "缺 SC2148 分层抑制"; return 1; }
     grep -qx 'disable=SC2016' "$root/.shellcheckrc" || { echo "缺 SC2016 分层抑制"; return 1; }
     ! grep -qE '^[[:space:]]*disable=.*SC2034' "$root/.shellcheckrc" || { echo "SC2034 不该全局抑制（应文件/函数级标注）"; return 1; }
+}
+
+# ===========================================================================
+# 2026-12-27 一个月修复回归（OC-11 二期：upgrade 模板方法 + install 骨架）
+# ===========================================================================
+
+@test "upgrade_flow_rejects_uninstalled_and_reports_latest" {
+    oc_require_root() { return 0; }
+    os_detect() { OC_ARCH=amd64; }
+    write_db '{"installed":[],"settings":{}}'
+    run oc_upgrade_flow "demo" --key mieru --title "Mieru" --repo o/r --asset-tpl 'x'
+    [ "$status" -ne 0 ] || { echo "未安装应失败"; return 1; }
+    [[ "$output" == *"Mieru 未安装"* ]] || { echo "缺未安装提示：$output"; return 1; }
+
+    write_db '{"installed":["mieru"],"settings":{},"mieru":{"port":"2090"}}'
+    OC_ARCH=amd64
+    svc_is_active() { return 1; }
+    oc_bin_version() { printf '1.2.3'; }
+    dl_latest_tag() { printf 'v1.2.3'; }
+    oc_dl_fetch_extract() { echo SHOULD_NOT_DOWNLOAD >&2; return 1; }
+    run oc_upgrade_flow "mita" --key mieru --title "Mieru" --repo enfein/mieru --asset-tpl 'x'
+    [ "$status" -eq 0 ] || { echo "已最新应返回 0：$output"; return 1; }
+    [[ "$output" == *"已是最新：1.2.3"* ]] || { echo "缺已最新提示：$output"; return 1; }
+    [[ "$output" != *"SHOULD_NOT_DOWNLOAD"* ]] || { echo "已最新仍触发下载"; return 1; }
+}
+
+@test "upgrade_flow_rolls_back_on_check_failure_and_restores_old_bin" {
+    write_db '{"installed":["demo"],"settings":{}}'
+    local dir="$BATS_TEST_TMPDIR/updemo"
+    local tbin="$dir/tool" log="$BATS_TEST_TMPDIR/updemo.log"
+    mkdir -p "$dir"; printf 'OLD' > "$tbin"; chmod 755 "$tbin"; : > "$log"
+    export UP_LOG="$log"
+    OC_ARCH=amd64
+    oc_require_root() { return 0; }
+    os_detect() { OC_ARCH=amd64; }
+    svc_is_active() { return 0; }
+    svc_logs() { echo "logs $1" >> "$UP_LOG"; }
+    svc_restart() { echo "restart $1" >> "$UP_LOG"; return 0; }
+    sleep() { :; }
+    dl_latest_tag() { printf 'v9.9.9'; }
+    dl_asset_digest() { printf ''; }
+    dl_verify_fetch() { printf 'NEW' > "$2"; return 0; }
+    oc_bin_version() {
+        case "$(cat "$1" 2>/dev/null)" in OLD) printf '1.0.0' ;; NEW) printf '9.9.9' ;; *) return 1 ;; esac
+    }
+    db_set() { echo "dbset $*" >> "$UP_LOG"; }
+    fake_check() {
+        echo "check $1 $2" >> "$UP_LOG"
+        echo "simulated check error"
+        return 1
+    }
+    run oc_upgrade_flow "demo" --key demo --title "Demo" --bin "$tbin" --cfg "/tmp/demo.cfg" \
+        --repo o/r --asset-tpl 'demo-{ver}.bin' --extract raw --member "" \
+        --tmp-prefix oneclick-test-up --check-fn fake_check --db-field ver \
+        --ok-msg "Demo 已升级"
+    [ "$status" -ne 0 ] || { echo "自检失败应返回非零"; return 1; }
+    [ "$(cat "$tbin")" = "OLD" ] || { echo "未回滚旧二进制：$(cat "$tbin")"; return 1; }
+    [ -z "$(find "$dir" -name '*.bak.*' -o -name '*.new.*' 2>/dev/null)" ] || { echo "遗留备份/临时文件：$(find "$dir")"; return 1; }
+    [[ "$output" == *"已回滚到 1.0.0"* ]] || { echo "缺回滚提示：$output"; return 1; }
+    [[ "$output" == *"simulated check error"* ]] || { echo "缺自检诊断输出：$output"; return 1; }
+    ! grep -q '^dbset ' "$log" || { echo "自检失败后仍写库：$(cat "$log")"; return 1; }
+    grep -q '^restart oneclick-demo$' "$log" || { echo "回滚后未重启旧服务：$(cat "$log")"; return 1; }
+    grep -q '^check .* /tmp/demo.cfg$' "$log" || { echo "check-fn 未收到 bin/cfg：$(cat "$log")"; return 1; }
+}
+
+@test "upgrade_flow_rolls_back_on_restart_failure" {
+    write_db '{"installed":["demo"],"settings":{}}'
+    local dir="$BATS_TEST_TMPDIR/updemo2"
+    local tbin="$dir/tool" log="$BATS_TEST_TMPDIR/updemo2.log"
+    mkdir -p "$dir"; printf 'OLD' > "$tbin"; chmod 755 "$tbin"; : > "$log"
+    export UP_LOG="$log"
+    OC_ARCH=amd64
+    oc_require_root() { return 0; }
+    os_detect() { OC_ARCH=amd64; }
+    svc_is_active() { return 0; }
+    svc_logs() { echo "logs $1" >> "$UP_LOG"; }
+    dl_latest_tag() { printf 'v9.9.9'; }
+    dl_asset_digest() { printf ''; }
+    dl_verify_fetch() { printf 'NEW' > "$2"; return 0; }
+    oc_bin_version() {
+        case "$(cat "$1" 2>/dev/null)" in OLD) printf '1.0.0' ;; NEW) printf '9.9.9' ;; *) return 1 ;; esac
+    }
+    # 新版本重启失败；回滚后旧版本重启成功
+    oc_upgrade_service_restart() {
+        echo "restart $1 $(cat "$tbin" 2>/dev/null)" >> "$UP_LOG"
+        [[ "$(cat "$tbin" 2>/dev/null)" == "OLD" ]]
+    }
+    run oc_upgrade_flow "demo" --key demo --title "Demo" --bin "$tbin" \
+        --repo o/r --asset-tpl 'demo-{ver}.bin' --extract raw --member "" \
+        --tmp-prefix oneclick-test-up2 --ok-msg "Demo 已升级"
+    [ "$status" -ne 0 ] || { echo "重启失败应返回非零"; return 1; }
+    [ "$(cat "$tbin")" = "OLD" ] || { echo "重启失败未回滚旧二进制"; return 1; }
+    [[ "$output" == *"启动失败，正在回滚"* && "$output" == *"已回滚到 1.0.0"* ]] || { echo "回滚文案不对：$output"; return 1; }
+    [ "$(grep -c '^restart ' "$log")" -eq 2 ] || { echo "应先试新版本再回滚重启旧版本：$(cat "$log")"; return 1; }
+    [ "$(grep '^restart ' "$log" | sed -n '1p')" = "restart oneclick-demo NEW" ] || { echo "首次重启的不是新版本：$(cat "$log")"; return 1; }
+    [ "$(grep '^restart ' "$log" | sed -n '2p')" = "restart oneclick-demo OLD" ] || { echo "回滚后重启的不是旧版本：$(cat "$log")"; return 1; }
+}
+
+@test "upgrade_flow_success_commits_sets_db_and_extra_gate_is_active_only" {
+    write_db '{"installed":["demo"],"settings":{}}'
+    local dir="$BATS_TEST_TMPDIR/updemo3"
+    local tbin="$dir/tool" log="$BATS_TEST_TMPDIR/updemo3.log"
+    mkdir -p "$dir"; printf 'OLD' > "$tbin"; chmod 755 "$tbin"; : > "$log"
+    export UP_LOG="$log"
+    OC_ARCH=amd64
+    oc_require_root() { return 0; }
+    os_detect() { OC_ARCH=amd64; }
+    svc_is_active() { return 1; }        # was_active=0
+    svc_logs() { echo "logs $1" >> "$UP_LOG"; }
+    oc_upgrade_service_restart() { echo "restart $1 $2" >> "$UP_LOG"; return 0; }
+    dl_latest_tag() { printf 'v9.9.9'; }
+    dl_asset_digest() { printf ''; }
+    dl_verify_fetch() { printf 'NEW' > "$2"; return 0; }
+    oc_bin_version() {
+        case "$(cat "$1" 2>/dev/null)" in OLD) printf '1.0.0' ;; NEW) printf '9.9.9' ;; *) return 1 ;; esac
+    }
+    db_set() { echo "dbset $*" >> "$UP_LOG"; }
+    gate() { echo "gate" >> "$UP_LOG"; return 1; }
+    run oc_upgrade_flow "demo" --key demo --title "Demo" --bin "$tbin" \
+        --repo o/r --asset-tpl 'demo-{ver}.bin' --extract raw --member "" \
+        --tmp-prefix oneclick-test-up3 --db-field ver \
+        --extra-gate-fn gate --extra-gate-active-only --ok-msg "Demo 已升级"
+    [ "$status" -eq 0 ] || { echo "升级应成功：$output"; return 1; }
+    [ "$(cat "$tbin")" = "NEW" ] || { echo "新二进制未落位"; return 1; }
+    [ -z "$(find "$dir" -name '*.bak.*' -o -name '*.new.*' 2>/dev/null)" ] || { echo "commit 后遗留备份"; return 1; }
+    grep -q '^dbset demo ver 9.9.9$' "$log" || { echo "未写回 db 字段：$(cat "$log")"; return 1; }
+    ! grep -q '^gate$' "$log" || { echo "was_active=0 时不该跑 active-only 附加检查"; return 1; }
+    [[ "$output" == *"Demo 已升级"* ]] || { echo "缺成功文案：$output"; return 1; }
+
+    # was_active=1 且附加检查失败 → 回滚
+    printf 'OLD' > "$tbin"; chmod 755 "$tbin"; : > "$log"
+    svc_is_active() { return 0; }
+    run oc_upgrade_flow "demo" --key demo --title "Demo" --bin "$tbin" \
+        --repo o/r --asset-tpl 'demo-{ver}.bin' --extract raw --member "" \
+        --tmp-prefix oneclick-test-up3b --db-field ver \
+        --extra-gate-fn gate --extra-gate-active-only --ok-msg "Demo 已升级"
+    [ "$status" -ne 0 ] || { echo "附加检查失败应回滚"; return 1; }
+    [ "$(cat "$tbin")" = "OLD" ] || { echo "附加检查失败未还原旧版"; return 1; }
+    ! grep -q '^dbset ' "$log" || { echo "回滚后仍写库"; return 1; }
+    [[ "$output" == *"已回滚到 1.0.0"* ]] || { echo "缺回滚提示：$output"; return 1; }
+}
+
+@test "dl_fetch_extract_handles_raw_zip_and_missing_member" {
+    local d="$BATS_TEST_TMPDIR/dle" src="$BATS_TEST_TMPDIR/dle_src"
+    mkdir -p "$d" "$src"; printf 'BIN' > "$src/payload"
+    dl_verify_fetch() { cp -f "$DL_SRC" "$2"; }
+    DL_SRC="$src/payload" run oc_dl_fetch_extract "$d/rawbin" "https://x/y" "y" none "" "" raw ""
+    [ "$status" -eq 0 ] && [ "$(cat "$d/rawbin")" = "BIN" ] && [ -x "$d/rawbin" ] || { echo "raw 落盘不对：$output"; return 1; }
+
+    dl_unzip() { mkdir -p "$2"; printf 'Z' > "$2/tool"; }
+    DL_SRC="$src/payload" run oc_dl_fetch_extract "$d/zipbin" "https://x/y.zip" "y.zip" none "" "" zip tool
+    [ "$status" -eq 0 ] && [ "$(cat "$d/zipbin")" = "Z" ] || { echo "zip 提取不对：$output"; return 1; }
+    DL_SRC="$src/payload" run oc_dl_fetch_extract "$d/miss" "https://x/y.zip" "y.zip" none "" "" zip no-such-tool
+    [ "$status" -ne 0 ] || { echo "缺 member 应失败"; return 1; }
+    [[ "$output" == *"未找到 no-such-tool"* ]] || { echo "缺缺失提示：$output"; return 1; }
+    [ ! -e "$d/miss" ] || { echo "失败仍落盘"; return 1; }
+}
+
+@test "install_guard_dedup_semantics_equivalent_to_old_inline_blocks" {
+    # 未装：直接继续
+    write_db '{"installed":[],"settings":{}}'
+    run oc_install_guard demo Demo
+    [ "$status" -eq 0 ] || { echo "未安装应继续"; return 1; }
+    # 残留配置（未登记 installed）：警告并覆盖
+    write_db '{"installed":[],"settings":{},"demo":{"port":"1"}}'
+    run oc_install_guard demo Demo
+    [ "$status" -eq 0 ] && [[ "$output" == *"上次未完成的 Demo 安装"* && "$output" == *"本次将覆盖"* ]] || { echo "残留覆盖提示不对：$output"; return 1; }
+    # 已安装 + --yes：拒绝（oc_die），自定义文案透传
+    write_db '{"installed":["demo"],"settings":{},"demo":{"port":"1"}}'
+    oc_die() { echo "DIE: $1"; return 1; }
+    OC_YES=1 run oc_install_guard demo Demo --yes-msg "Demo 已安装（--yes 模式不覆盖；请先 --uninstall）"
+    [ "$status" -ne 0 ] || { echo "--yes 应拒绝覆盖"; return 1; }
+    [[ "$output" == *"--yes 模式不覆盖"* ]] || { echo "--yes 文案未透传：$output"; return 1; }
+    # 已安装 + 交互默认 n：取消返回 1；确认返回 0
+    OC_YES=0
+    oc_confirm() { return 1; }
+    run oc_install_guard demo Demo
+    [ "$status" -eq 1 ] && [[ "$output" == *"已取消"* ]] || { echo "取消语义不对：$output"; return 1; }
+    oc_confirm() { return 0; }
+    run oc_install_guard demo Demo
+    [ "$status" -eq 0 ] || { echo "确认重装应继续"; return 1; }
+}
+
+@test "proto_install_and_upgrade_share_skeletons" {
+    local src="${BATS_TEST_DIRNAME}/../src"
+    local k common="$src/lib/proto_common.sh"
+    for k in anytls hysteria2 mieru snell ss_rust vless_reality; do
+        grep -q 'oc_install_guard' "$src/proto/$k.sh" || { echo "$k 未用统一判重骨架"; return 1; }
+        grep -q 'db_set_many' "$src/proto/$k.sh" || { echo "$k 未批量落库"; return 1; }
+        grep -q 'db_mark_installed' "$src/proto/$k.sh" || { echo "$k 未 mark_installed"; return 1; }
+        grep -q 'oc_save_public_ip' "$src/proto/$k.sh" || { echo "$k 未用统一公网 IP 落库"; return 1; }
+        grep -q 'oc_dl_fetch_extract' "$src/proto/$k.sh" || { echo "$k 未用统一下载解包入口"; return 1; }
+    done
+    for fn in oc_install_guard oc_install_cert_ensure oc_install_start_unit oc_dl_fetch_extract \
+              oc_upgrade_flow oc_arch_require oc_regen_begin oc_regen_restart oc_commit_secret \
+              oc_server_ip oc_server_host oc_tls_insecure oc_save_public_ip oc_check_singbox_config \
+              oc_check_xray_config oc_check_bin_version; do
+        grep -q "^${fn}()" "$common" || { echo "proto_common 缺 $fn"; return 1; }
+    done
+    # 各协议私有 *_ip/_host/_insecure 重复实现已收敛到 proto_common
+    ! grep -q 'ocp_.*_ip()' "$src"/proto/*.sh || { echo "proto 仍有重复的 *_ip 实现"; return 1; }
+    ! grep -q 'ocp_.*_insecure()' "$src"/proto/*.sh || { echo "proto 仍有重复的 *_insecure 实现"; return 1; }
+    # 6 协议目录净减目标（周修复基线 4767 行 → 目标 ≤3500，本次实际 3267）
+    local lines; lines="$(cat "$src"/proto/*.sh | wc -l | tr -d ' ')"
+    [ "$lines" -le 3500 ] || { echo "proto 目录仍有 ${lines} 行（目标 ≤3500）"; return 1; }
 }

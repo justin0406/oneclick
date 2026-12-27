@@ -174,6 +174,21 @@ dl_gh() {
     dl_fetch "https://github.com/$repo/releases/download/$tag/$asset" "$out"
 }
 
+# dl_ensure_xz —— .tar.xz 解压需要 xz（os_dep_install 的 base 里没有），按发行族补装
+dl_ensure_xz() {
+    command -v xz >/dev/null 2>&1 && return 0
+    oc_info "安装 xz（解开 .tar.xz 需要）..."
+    case "$(os_family)" in
+        debian) os_pkg_install xz-utils || return 1 ;;
+        rhel)   os_pkg_install xz || return 1 ;;
+        *)
+            oc_err "系统缺少 xz，且未识别的发行版，请手动安装 xz 后重试"
+            return 1
+            ;;
+    esac
+    command -v xz >/dev/null 2>&1
+}
+
 # dl_unzip <zip> <destdir>
 dl_unzip() {
     local zip="$1" dest="$2"
